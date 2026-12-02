@@ -5,9 +5,9 @@ import { startServer, type Client, type TestServer } from "./harness";
 import { apiError } from "./harness/errors";
 
 /**
- * Avatars, the workspace logo and space icons: what `saveImage` and
- * `removeImage` (src/server/lib/files.ts) keep, and `GET /images/:name`
- * (src/server/routes/files.ts), which serves them to anyone.
+ * Avatars, the workspace logo and space icons: what `save_image` and
+ * `remove_image` (src/server/src/files.rs) keep, and `GET /images/:name`
+ * (src/server/src/routes/files.rs), which serves them to anyone.
  */
 
 let t: TestServer;

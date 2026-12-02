@@ -4,7 +4,7 @@ import { apiError } from "./harness/errors";
 
 /**
  * What anyone holding a share key can read, without a session
- * (src/server/routes/shares.ts, lib/shares.ts, lib/content.ts `publicDoc`):
+ * (src/server/src/routes/shares.rs, shares.rs, content.rs `public_doc`):
  * `GET /public/shares/:key`, `/public/shares/:key/pages/:page` and
  * `/public/shares/:key/search`.
  */

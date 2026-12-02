@@ -3,7 +3,7 @@ import { startServer, type Client, type TestServer } from "./harness";
 import { apiError } from "./harness/errors";
 
 /**
- * Managing shares as a member (src/server/routes/shares.ts, lib/shares.ts):
+ * Managing shares as a member (src/server/src/routes/shares.rs, shares.rs):
  * `GET|POST /pages/:id/share`, `POST /pages/:id/share/delete` and
  * `GET /spaces/:id/shares`. What the public sees is in public-shares.test.ts.
  */

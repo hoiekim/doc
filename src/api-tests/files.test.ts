@@ -6,8 +6,8 @@ import { rawRequest } from "./harness/raw-http";
 import { apiError } from "./harness/errors";
 
 /**
- * `POST /files`: uploading a file to a page (src/server/routes/files.ts,
- * lib/files.ts `mimeFor`, lib/storage.ts `safeFileName` and the local driver).
+ * `POST /files`: uploading a file to a page (src/server/src/routes/files.rs,
+ * files.rs `mime_for`, storage.rs `safe_file_name` and the local driver).
  * Serving is in files-serving.test.ts, the S3 driver in storage-s3.test.ts.
  */
 

@@ -6,8 +6,8 @@ import { apiError } from "./harness/errors";
 
 /**
  * `GET /files/:id/:name`: serving a page's file from the local storage driver
- * (src/server/routes/files.ts, lib/files.ts `serveObject`, lib/shares.ts
- * `shareAllowsPage`). Uploading is in files.test.ts.
+ * (src/server/src/routes/files.rs, files.rs `serve_object`, shares.rs
+ * `share_allows_page`). Uploading is in files.test.ts.
  */
 
 let t: TestServer;

@@ -27,7 +27,7 @@ export default [
     },
   },
   {
-    files: ["src/**/*.test.ts", "src/server/test-helpers.ts", "src/api-tests/**/*.ts"],
+    files: ["src/**/*.test.ts", "src/api-tests/**/*.ts"],
     rules: { "@typescript-eslint/no-explicit-any": "off" },
   },
   { ignores: ["build/**", "node_modules/**", "coverage/**", "data/**", "target/**"] },

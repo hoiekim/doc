@@ -3,9 +3,8 @@
 A self-hosted, real-time collaborative wiki that fits in a small machine. Write pages together with live
 cursors, organize them in spaces and nested trees, comment inline, and publish pages to the web.
 
-The server is a single process with no runtime dependencies beyond Postgres. It exists twice, with the
-same API: in Rust (`src/server-rs`), which the published image runs, and in Bun (`src/server`), which needs
-only Bun itself. Either idles at well under 128 MB of memory.
+The server is a single Rust process with no runtime dependencies beyond Postgres, and idles at well under
+128 MB of memory.
 
 ## Features
 
@@ -63,11 +62,9 @@ services:
 Open the app and create the first account; it becomes the workspace owner. Database migrations run
 automatically on start. All settings are listed in [`.env.example`](.env.example).
 
-The published image runs the Rust server (`Dockerfile.rust`). It reads its settings from the environment
-only: pass them as above or with `env_file:`, not as a `.env` file inside the container. It cannot reach
-Postgres over TLS: with `sslmode=require` (or `verify-ca`, `verify-full`) in `DATABASE_URL` it refuses to
-start. `Dockerfile` builds the same app with the Bun server; either image runs on the same database, and one
-can replace the other in a rolling deploy.
+The server reads its settings from the environment only: pass them as above or with `env_file:`, not as a
+`.env` file inside the container. It cannot reach Postgres over TLS: with `sslmode=require` (or `verify-ca`,
+`verify-full`) in `DATABASE_URL` it refuses to start.
 
 Put the app behind a reverse proxy that terminates TLS and forwards WebSocket upgrades on `/api/ws`, and
 set `TRUST_PROXY=true` so rate limiting sees real client IPs.
@@ -177,11 +174,13 @@ since nothing can re-check them any more.
 
 ## Development
 
-Requirements: [Bun](https://bun.sh) and a local Postgres.
+Requirements: [Bun](https://bun.sh), Rust (through `rustup`, which installs the version
+`rust-toolchain.toml` pins) and a local Postgres.
 
 ```sh
 bun install
 cp .env.example .env        # point DATABASE_URL at a local database
+set -a; . ./.env; set +a    # the server reads the environment only, not .env
 bun run dev                 # API on :3000, web app on :5173
 ```
 
@@ -190,33 +189,20 @@ Set `APP_URL=http://localhost:5173` while developing through the Vite dev server
 ```sh
 bun run lint
 bun run typecheck
-TEST_DATABASE_URL=postgres://localhost:5432/doc_test bun run test   # the test database is wiped
+bun run test                # src/common and the web app
+bun run test:server         # the server's own tests (cargo test)
 bun run build && bun run start
 ```
 
-The API suite in `src/api-tests` starts a built server as a process of its own and tests every endpoint
-through HTTP and WebSocket only. The same files run against the Bun server and against the Rust server
-(below); they wipe the test database too:
+The API suite in `src/api-tests` builds the server, starts it as a process of its own and tests every
+endpoint through HTTP and WebSocket only. It wipes the test database:
 
 ```sh
-TEST_DATABASE_URL=postgres://localhost:5432/doc_test bun run test:api        # the Bun server
-TEST_DATABASE_URL=postgres://localhost:5432/doc_test bun run test:api:rust   # the Rust server (needs cargo)
+TEST_DATABASE_URL=postgres://localhost:5432/doc_test bun run test:api
 ```
 
-## The Rust server
-
-`src/server-rs` is the same backend written in Rust, side by side with `src/server`, and the one the published
-image runs: the same API, database, migrations, storage and environment variables. It is held to the Bun
-server's behaviour by the API suite and
-by fixtures generated from the TypeScript; `src/server-rs/README.md` says how, and lists the few known
-differences (the main one: it cannot connect to Postgres over TLS).
-
-```sh
-bun run build-client && bun run build-server-rs
-./target/release/doc-server                      # or: docker build -f Dockerfile.rust .
-```
-
-The binary reads the environment only; unlike Bun it does not load `.env` (`set -a; . ./.env; set +a` first).
+`src/server/README.md` says how the server is held to its behaviour, and lists its limits (the main one: it
+cannot connect to Postgres over TLS).
 
 ## Architecture
 
@@ -226,15 +212,15 @@ The binary reads the environment only; unlike Bun it does not load `.env` (`set 
 - `src/client/editor` — the browser editing view: rendering, selection mapping, input and IME handling,
   clipboard, node views.
 - `src/client/app` — the React web app.
-- `src/server` — HTTP API (`docs/api.md`), WebSocket collaboration (`src/server/realtime`), Postgres
-  access through `Bun.SQL`, migrations in `src/server/db/migrations`.
-- `src/server-rs` — the same server in Rust (see above).
-- `src/api-tests` — the API suite both servers pass.
+- `src/server` — the server in Rust: HTTP API (`docs/api.md`), WebSocket collaboration
+  (`src/server/src/realtime`), Postgres access through `tokio-postgres`, migrations in
+  `src/server/migrations`.
+- `src/api-tests` — the API suite the server passes.
 
 Collaboration uses a central authority: the server holds each open document and a version number and
 accepts a batch of changes only when it was made against the current version; clients rebase their
 pending changes on top of the ones they missed. Only the copy of the server that holds the realtime lease
-(`src/server/realtime/leader.ts`) does this, so a document never has two authorities. As a backstop, a
+(`src/server/src/realtime/leader.rs`) does this, so a document never has two authorities. As a backstop, a
 save applies only on top of the version it loaded; otherwise the page's editors restart from what is stored.
 
 ## License

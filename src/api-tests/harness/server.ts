@@ -5,31 +5,16 @@ import path from "node:path";
 import { Client, type ClientOptions } from "./client";
 import { startFakeSmtp, type FakeSmtp, type ReceivedMail } from "./smtp";
 
-/**
- * Which backend the suite runs against: `bun` (src/server, the default) or
- * `rust` (src/server-rs). Chosen with `API_TEST_SERVER`.
- */
-export type Target = "bun" | "rust";
-
-export const target: Target = process.env.API_TEST_SERVER === "rust" ? "rust" : "bun";
-
 const repoRoot = path.resolve(import.meta.dir, "..", "..", "..");
 
-/** The built Rust server (`cargo build --release -p doc-server`). */
-export const rustBinary = process.env.API_TEST_RUST_BIN ?? path.join(repoRoot, "target", "release", "doc-server");
-
-/**
- * Whether both servers can be started: the Bun one always can (it is bundled
- * from source); the Rust one once it is built.
- */
-export const bothServers = existsSync(rustBinary);
-
+/** The built server (`cargo build --release -p doc-server`). */
+const serverBinary = process.env.API_TEST_BINARY ?? path.join(repoRoot, "target", "release", "doc-server");
 
 export const databaseUrl = process.env.TEST_DATABASE_URL ?? "postgres:///doc_test?host=/tmp";
 
 /**
  * Bun.SQL does not understand libpq's `?host=/socket/dir` form, so it is
- * translated into an explicit socket path (as `src/server/db` does).
+ * translated into an explicit socket path.
  */
 const connectionOptions = (url: string): SQL.Options => {
   const parsed = new URL(url);
@@ -77,20 +62,17 @@ interface Layout {
   cmdWithoutStatic: string[];
 }
 
-const layouts = new Map<Target, Promise<Layout>>();
-const layoutDirs: string[] = [];
+let layout: Promise<Layout> | null = null;
+let layoutDir: string | null = null;
 
 /**
- * Lays the server out as a deployment does: `<dir>/server/<executable>` with
- * the built web app in `<dir>/client`. For Bun the executable is the bundle
- * `bun run build-server` makes; for Rust it is the `doc-server` binary.
+ * Lays the server out as a deployment does: `<dir>/server/doc-server` with
+ * the built web app in `<dir>/client`.
  */
-const prepare = (which: Target): Promise<Layout> => {
-  const known = layouts.get(which);
-  if (known) return known;
-  const prepared = (async () => {
+const prepare = (): Promise<Layout> =>
+  (layout ??= (async () => {
     const dir = mkdtempSync(path.join(tmpdir(), "doc-api-tests-"));
-    layoutDirs.push(dir);
+    layoutDir = dir;
     const bare = path.join(dir, "bare", "server");
     mkdirSync(path.join(dir, "server"), { recursive: true });
     mkdirSync(bare, { recursive: true });
@@ -100,34 +82,15 @@ const prepare = (which: Target): Promise<Layout> => {
       mkdirSync(path.dirname(file), { recursive: true });
       writeFileSync(file, content);
     }
-    if (which === "rust") {
-      const built = rustBinary;
-      if (!existsSync(built)) {
-        throw new Error(`The Rust server is not built: ${built} does not exist. Run \`cargo build --release\` first.`);
-      }
-      for (const where of [path.join(dir, "server"), bare]) {
-        copyFileSync(built, path.join(where, "doc-server"));
-        chmodSync(path.join(where, "doc-server"), 0o755);
-      }
-      return { cmd: [path.join(dir, "server", "doc-server")], staticDir, cmdWithoutStatic: [path.join(bare, "doc-server")] };
+    if (!existsSync(serverBinary)) {
+      throw new Error(`The server is not built: ${serverBinary} does not exist. Run \`cargo build --release\` first.`);
     }
-    const result = await Bun.build({
-      entrypoints: [path.join(repoRoot, "src", "server", "start.ts")],
-      target: "bun",
-      outdir: path.join(dir, "server"),
-      naming: "bundle.js",
-    });
-    if (!result.success) throw new Error(`Bundling the Bun server failed:\n${result.logs.join("\n")}`);
-    copyFileSync(path.join(dir, "server", "bundle.js"), path.join(bare, "bundle.js"));
-    return {
-      cmd: [process.execPath, path.join(dir, "server", "bundle.js")],
-      staticDir,
-      cmdWithoutStatic: [process.execPath, path.join(bare, "bundle.js")],
-    };
-  })();
-  layouts.set(which, prepared);
-  return prepared;
-};
+    for (const where of [path.join(dir, "server"), bare]) {
+      copyFileSync(serverBinary, path.join(where, "doc-server"));
+      chmodSync(path.join(where, "doc-server"), 0o755);
+    }
+    return { cmd: [path.join(dir, "server", "doc-server")], staticDir, cmdWithoutStatic: [path.join(bare, "doc-server")] };
+  })());
 
 const freePort = (): number => {
   const probe = Bun.serve({ port: 0, fetch: () => new Response() });
@@ -147,15 +110,9 @@ export interface StartOptions {
   smtp?: FakeSmtp;
   /** Don't wait for the server to answer; for servers expected to refuse to start. */
   expectExit?: boolean;
-  /**
-   * Which server to start, for the tests that run the two side by side.
-   * Every other test leaves it to `API_TEST_SERVER`.
-   */
-  target?: Target;
 }
 
 export interface TestServer {
-  target: Target;
   /** `http://localhost:<port>` */
   base: string;
   port: number;
@@ -190,7 +147,7 @@ const running = new Set<TestServer>();
 
 process.on("exit", () => {
   for (const server of running) void server.stop("SIGKILL");
-  for (const dir of layoutDirs) rmSync(dir, { recursive: true, force: true });
+  if (layoutDir) rmSync(layoutDir, { recursive: true, force: true });
 });
 
 const collect = async (stream: ReadableStream<Uint8Array> | null | undefined, into: string[], label = "server") => {
@@ -217,8 +174,7 @@ const collect = async (stream: ReadableStream<Uint8Array> | null | undefined, in
  * `X-Forwarded-For`.
  */
 export const startServer = async (options: StartOptions = {}): Promise<TestServer> => {
-  const which = options.target ?? target;
-  const prepared = await prepare(which);
+  const prepared = await prepare();
   const connection = sql();
   if (!options.keepDatabase) {
     await connection.unsafe("DROP SCHEMA IF EXISTS public CASCADE; CREATE SCHEMA public;");
@@ -267,7 +223,6 @@ export const startServer = async (options: StartOptions = {}): Promise<TestServe
 
   let stopping: Promise<number> | null = null;
   const server: TestServer = {
-    target: which,
     base,
     port,
     sql: connection,
@@ -348,12 +303,12 @@ export const startServer = async (options: StartOptions = {}): Promise<TestServe
     await res?.body?.cancel();
     if (exitCode !== null) {
       running.delete(server);
-      throw new Error(`the ${which} server exited with ${exitCode} before answering:\n${logs.join("\n")}`);
+      throw new Error(`the server exited with ${exitCode} before answering:\n${logs.join("\n")}`);
     }
     if (Date.now() > deadline) {
       await server.stop("SIGKILL");
       running.delete(server);
-      throw new Error(`the ${target} server did not answer within 20 s:\n${logs.join("\n")}`);
+      throw new Error(`the server did not answer within 20 s:\n${logs.join("\n")}`);
     }
     await Bun.sleep(25);
   }

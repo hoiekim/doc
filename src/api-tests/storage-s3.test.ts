@@ -6,7 +6,7 @@ import { readZip } from "./harness/zip";
 import { apiError } from "./harness/errors";
 
 /**
- * `STORAGE_DRIVER=s3` (src/server/lib/storage.ts): the server keeps files and
+ * `STORAGE_DRIVER=s3` (src/server/src/storage_s3.rs): the server keeps files and
  * images in an S3-compatible store. The store is the fake of harness/s3.ts,
  * which checks every request's signature and is the oracle for what ended up
  * stored. The tests say nothing about how a server uploads (one PUT or parts,
@@ -161,7 +161,6 @@ describe("uploads end up in the bucket", () => {
     expect(file.name).toBe(name);
     expect(s3.keys()).toContain(`files/${file.id}/${name}`);
     expect((await get(owner, file.url)).text()).toBe("x");
-    // Longer names in such scripts are not tried: the Bun server answers 200 for them without storing anything.
   });
 
   test("when a long name is cut, the extension is measured in UTF-16 units and the name in code points", async () => {

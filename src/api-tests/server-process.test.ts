@@ -94,7 +94,7 @@ describe("starting", () => {
   }, 30_000);
 
   test("two copies started at once on a completely empty database: the database is migrated once, and a copy that lost the race starts when tried again", async () => {
-    // Bug in the Bun server (reported, not pinned as wanted): creating the list of applied migrations is not
+    // Bug in the server (reported, not pinned as wanted): creating the list of applied migrations is not
     // covered by the migration lock, so one of the two copies may exit with "startup failed". Both coming up
     // is what should happen and is accepted here; what is pinned is that the losing copy fails cleanly.
     await emptyDatabase();
