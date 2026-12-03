@@ -86,7 +86,7 @@ describe("an upload that does not say how long it is", () => {
     });
     const res = await owner.raw("POST", "/me/avatar", { body, headers: { "Content-Type": `multipart/form-data; boundary=${boundary}` } });
     expect(res.status).toBe(413);
-    // The two servers word it differently: one stops at the size of a form, the other reads on and weighs the image.
+    // Only the code is checked: the server stops reading at the size of a form, before it could weigh the image.
     expect((await res.json()).error.code).toBe("payload_too_large");
     expect((await owner.get("/me")).body.data.user.avatarUrl).toBeNull();
     expect((await owner.get("/health")).status).toBe(200);
