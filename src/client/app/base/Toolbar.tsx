@@ -10,7 +10,7 @@ import {
   type FilterOperator,
   type Property,
   type View,
-} from "common/bases";
+} from "client/common/bases";
 import { Icon } from "../components/Icon";
 import { Menu, Popover, cx, useConfirm, type MenuItem } from "../components/ui";
 import { ChoiceBadge, PersonPicker, TYPE_ICONS } from "./cells";

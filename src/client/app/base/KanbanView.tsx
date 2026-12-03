@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
-import { NO_VALUE, type Row } from "common/bases";
-import { keyBetween } from "common/positions";
+import { NO_VALUE, type Row } from "client/common/bases";
+import { keyBetween } from "client/common/positions";
 import { Icon } from "../components/Icon";
 import { Menu, cx, type MenuItem } from "../components/ui";
 import { ChoiceBadge, CellView } from "./cells";

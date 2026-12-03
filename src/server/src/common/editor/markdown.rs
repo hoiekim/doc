@@ -1,5 +1,5 @@
-//! Port of the serializer half of `src/common/editor/markdown.ts`: everything
-//! up to and including `docToMarkdown`.
+//! Port of the serializer half of `src/client/common/editor/markdown.ts`:
+//! everything up to and including `docToMarkdown`.
 //!
 //! The parser (`markdownToDoc`, `looksLikeMarkdown` and what they use) runs
 //! only in the browser, for paste and import, and is not ported.

@@ -1,5 +1,5 @@
 import { useEffect, useState, type FormEvent, type ReactNode } from "react";
-import type { AuthConfig, PublicWorkspace } from "common/api-types";
+import type { AuthConfig, PublicWorkspace } from "client/common/api-types";
 import { api } from "../api";
 import { Link, useLocation } from "../router";
 import { Button, Field, Input, errorMessage } from "../components/ui";

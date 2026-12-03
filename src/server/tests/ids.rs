@@ -1,5 +1,5 @@
-//! The cases of `src/common/ids.test.ts` that apply to a server, and the
-//! shapes of the other ids. (The two other TypeScript tests guard the
+//! The cases of `src/client/common/ids.test.ts` that apply to a server, and
+//! the shapes of the other ids. (The two other TypeScript tests guard the
 //! browser against `crypto.randomUUID`, which has no counterpart here.)
 
 use std::collections::HashSet;

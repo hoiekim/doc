@@ -1,6 +1,6 @@
 import { Fragment, useCallback, useEffect, useState } from "react";
 import { createPortal } from "react-dom";
-import type { Notification } from "common/api-types";
+import type { Notification } from "client/common/api-types";
 import { api } from "../api";
 import { navigate, pageUrl } from "../router";
 import { realtime } from "../realtime";

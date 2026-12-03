@@ -59,7 +59,7 @@ fn hrefs_match() {
     assert!(found > 100, "{found}");
 }
 
-/// `common/text.test.ts`.
+/// `client/common/text.test.ts`.
 #[test]
 fn ported_test_cases() {
     let p = |content: Value| json!({ "type": "paragraph", "content": content });

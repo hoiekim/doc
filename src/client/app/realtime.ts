@@ -1,6 +1,6 @@
-import type { RealtimeEvent } from "common/api-types";
-import type { Node } from "common/editor/model";
-import type { Step } from "common/editor/steps";
+import type { RealtimeEvent } from "client/common/api-types";
+import type { Node } from "client/common/editor/model";
+import type { Step } from "client/common/editor/steps";
 
 export interface PresenceUser {
   clientId: string;

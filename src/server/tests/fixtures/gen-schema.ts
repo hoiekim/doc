@@ -3,7 +3,7 @@
 //
 //   bun src/server/tests/fixtures/gen-schema.ts
 import path from "node:path";
-import { marks, nodes, schema } from "common/editor/doc-schema";
+import { marks, nodes, schema } from "client/common/editor/doc-schema";
 
 const names = Object.keys(nodes);
 const markNames = Object.keys(marks);

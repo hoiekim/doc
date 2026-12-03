@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import type { RecentPage, Space } from "common/api-types";
+import type { RecentPage, Space } from "client/common/api-types";
 import { api } from "../api";
 import { navigate, pageUrl } from "../router";
 import { useApp, treeCache } from "../store";

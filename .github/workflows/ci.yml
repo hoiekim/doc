@@ -74,12 +74,13 @@ jobs:
         run: bun install --frozen-lockfile
 
       # The toolchain is pinned (rust-toolchain.toml): the server matches the
-      # TypeScript of src/common only with that standard library's Unicode tables.
+      # web app's TypeScript (src/client/common) only with that standard
+      # library's Unicode tables.
       - name: Install the pinned Rust toolchain
         run: rustup toolchain install "$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)" --profile minimal
 
-      # The server's own tests compare its ports of src/common with fixtures
-      # generated from the TypeScript (src/server/tests/fixtures).
+      # The server's own tests compare its ports of src/client/common with
+      # fixtures generated from the TypeScript (src/server/tests/fixtures).
       - name: Test the server
         run: cargo test --locked -p doc-server
 

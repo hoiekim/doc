@@ -1,4 +1,4 @@
-//! Port of `src/common/editor/doc-schema.ts`: the node and mark types of a document.
+//! Port of `src/client/common/editor/doc-schema.ts`: the node and mark types of a document.
 
 use std::sync::OnceLock;
 

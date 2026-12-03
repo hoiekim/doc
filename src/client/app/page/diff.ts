@@ -1,4 +1,4 @@
-import type { Node } from "common/editor/model";
+import type { Node } from "client/common/editor/model";
 
 export type DiffPart = { kind: "same" | "added" | "removed"; text: string };
 

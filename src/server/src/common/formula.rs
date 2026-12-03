@@ -1,4 +1,4 @@
-//! Port of `src/common/formula.ts`.
+//! Port of `src/client/common/formula.ts`.
 //!
 //! Formula language for base properties.
 //!

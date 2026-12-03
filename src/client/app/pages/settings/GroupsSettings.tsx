@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import type { Group, Member, User } from "common/api-types";
+import type { Group, Member, User } from "client/common/api-types";
 import { api } from "../../api";
 import { Link, navigate } from "../../router";
 import { useApp } from "../../store";

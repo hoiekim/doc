@@ -1,4 +1,4 @@
-//! Port of `src/common/editor/html.ts`.
+//! Port of `src/client/common/editor/html.ts`.
 //!
 //! Serializes documents to HTML strings without a DOM, for export, clipboard
 //! `text/html` and public pages. The element shapes match what the editor

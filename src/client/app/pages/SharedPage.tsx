@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import type { PublicPage, PublicShare, TreeItem } from "common/api-types";
-import { emptyDoc } from "common/editor/doc-schema";
+import type { PublicPage, PublicShare, TreeItem } from "client/common/api-types";
+import { emptyDoc } from "client/common/editor/doc-schema";
 import { Editor } from "../../editor/editor";
 import { createNodeViews } from "../../editor/nodeviews";
 import { api } from "../api";

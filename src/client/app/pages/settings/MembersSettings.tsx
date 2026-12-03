@@ -1,6 +1,6 @@
 import { copyText } from "../../../editor/clipboard";
 import { useCallback, useEffect, useState } from "react";
-import type { Group, Invitation, Member, WorkspaceRole } from "common/api-types";
+import type { Group, Invitation, Member, WorkspaceRole } from "client/common/api-types";
 import { api } from "../../api";
 import { useApp } from "../../store";
 import { Avatar, Button, Field, IconButton, MenuButton, Modal, Spinner, errorMessage, timeAgo, useConfirm, useToast } from "../../components/ui";

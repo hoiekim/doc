@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import type { Base, Row } from "common/bases";
+import type { Base, Row } from "client/common/bases";
 import { connect, doc, startServer, type Client, type TestServer } from "./harness";
 import {
   addProperty,

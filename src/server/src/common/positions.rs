@@ -1,4 +1,4 @@
-//! Port of `src/common/positions.ts`.
+//! Port of `src/client/common/positions.ts`.
 //!
 //! Fractional ordering keys over the digits `0-9A-Za-z`, compared bytewise
 //! (`COLLATE "C"`). Well-formed keys have a variable-length integer part whose

@@ -4,7 +4,7 @@
  * the shapes every one of those files asserts.
  */
 import { expect } from "bun:test";
-import type { Base, Property, Row, RowsPage, View } from "common/bases";
+import type { Base, Property, Row, RowsPage, View } from "client/common/bases";
 import type { ApiResponse, Client } from "./client";
 import type { Message, Socket } from "./ws";
 

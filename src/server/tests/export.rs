@@ -180,8 +180,9 @@ fn parsed_markdown_serializes_back() {
     }
 }
 
-/// The assertions of `common/editor/markdown.test.ts` that are about the
-/// serializer, and the serialization ones of the original's export route tests.
+/// The assertions of `client/common/editor/markdown.test.ts` that are about
+/// the serializer, and the serialization ones of the original's export route
+/// tests.
 #[test]
 fn ported_test_cases() {
     // "escapes special characters": the parser reads the text back unchanged,

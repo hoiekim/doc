@@ -1,5 +1,5 @@
 import { useState, type ReactNode } from "react";
-import type { Choice, Property } from "common/bases";
+import type { Choice, Property } from "client/common/bases";
 import { Spinner, errorMessage, useConfirm, useToast } from "../components/ui";
 import { CalendarView } from "./CalendarView";
 import { nextColor } from "./cells";
@@ -9,7 +9,7 @@ import { RowModal } from "./RowModal";
 import { TableView } from "./TableView";
 import { Toolbar } from "./Toolbar";
 import { useBase } from "./useBase";
-import { shortId } from "common/ids";
+import { shortId } from "client/common/ids";
 import { Icon } from "../components/Icon";
 import { Link } from "../router";
 

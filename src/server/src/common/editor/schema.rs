@@ -1,4 +1,4 @@
-//! Port of `src/common/editor/schema.ts`.
+//! Port of `src/client/common/editor/schema.ts`.
 
 use std::collections::HashMap;
 

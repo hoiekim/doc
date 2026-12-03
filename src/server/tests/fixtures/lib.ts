@@ -2,10 +2,10 @@
 // (gen-export.ts, gen-text.ts, gen-unicode.ts).
 import { createHash } from "node:crypto";
 import path from "node:path";
-import { docToHtml, type HtmlOptions } from "common/editor/html";
-import { docToMarkdown } from "common/editor/markdown";
-import type { Node } from "common/editor/model";
-import { docLinks, docMentionedUserIds, docText } from "common/text";
+import { docToHtml, type HtmlOptions } from "client/common/editor/html";
+import { docToMarkdown } from "client/common/editor/markdown";
+import type { Node } from "client/common/editor/model";
+import { docLinks, docMentionedUserIds, docText } from "client/common/text";
 
 /** A document tree that need not be well typed: odd shapes are the point. */
 export type Tree = Record<string, unknown>;

@@ -1,5 +1,5 @@
 import { useEffect, useSyncExternalStore, type AnchorHTMLAttributes, type MouseEvent } from "react";
-import { titleSlug } from "common/text";
+import { titleSlug } from "client/common/text";
 
 const listeners = new Set<() => void>();
 const notify = () => listeners.forEach((l) => l());

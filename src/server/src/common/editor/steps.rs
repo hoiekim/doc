@@ -1,4 +1,4 @@
-//! Port of `src/common/editor/steps.ts`, as far as the server needs it.
+//! Port of `src/client/common/editor/steps.ts`, as far as the server needs it.
 //!
 //! Steps are the unit of change. Every edit — local or remote — is a list of
 //! steps; they are plain JSON so they travel over the wire:

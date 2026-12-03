@@ -1,4 +1,4 @@
-//! Port of `src/common/editor/sanitize.ts`.
+//! Port of `src/client/common/editor/sanitize.ts`.
 
 use std::sync::OnceLock;
 

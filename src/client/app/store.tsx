@@ -1,5 +1,5 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from "react";
-import type { AuthConfig, Favorites, Space, User, Workspace, TreeItem } from "common/api-types";
+import type { AuthConfig, Favorites, Space, User, Workspace, TreeItem } from "client/common/api-types";
 import { api } from "./api";
 import { realtime } from "./realtime";
 

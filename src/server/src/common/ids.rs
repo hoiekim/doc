@@ -1,4 +1,4 @@
-//! Port of `src/common/ids.ts`.
+//! Port of `src/client/common/ids.ts`.
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;

@@ -1,6 +1,6 @@
 import { copyText } from "../../editor/clipboard";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { PageDetails, TreeItem } from "common/api-types";
+import type { PageDetails, TreeItem } from "client/common/api-types";
 import { api, ApiError } from "../api";
 import { navigate, pageUrl, slugIdFrom, useLocation } from "../router";
 import { useApp, treeCache } from "../store";
@@ -23,8 +23,8 @@ import { PageDetails as PageDetailsPanel } from "./PageDetails";
 import { Backlinks } from "./Backlinks";
 import { BaseView } from "../base/BaseView";
 import type { PresenceUser } from "../realtime";
-import { docToMarkdown } from "common/editor/markdown";
-import { contentSize, textBetween } from "common/editor/tokens";
+import { docToMarkdown } from "client/common/editor/markdown";
+import { contentSize, textBetween } from "client/common/editor/tokens";
 
 type Panel = "comments" | "toc" | "details" | null;
 

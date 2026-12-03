@@ -1,8 +1,8 @@
-import type { Node } from "common/editor/model";
-import { setColumnWidth, tableContext, toGrid } from "common/editor/table";
-import { $ } from "common/editor/resolved";
-import { isEmpty, Transaction } from "common/editor/state";
-import { nodeSize } from "common/editor/tokens";
+import type { Node } from "client/common/editor/model";
+import { setColumnWidth, tableContext, toGrid } from "client/common/editor/table";
+import { $ } from "client/common/editor/resolved";
+import { isEmpty, Transaction } from "client/common/editor/state";
+import { nodeSize } from "client/common/editor/tokens";
 import type { Editor } from "./editor";
 import type { NodeViewFactory } from "./desc";
 import { h } from "./render";

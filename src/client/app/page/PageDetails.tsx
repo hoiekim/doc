@@ -1,6 +1,6 @@
 import { useEffect, useState, type RefObject } from "react";
-import type { Page, TreeItemWithSpace } from "common/api-types";
-import { contentSize, textBetween } from "common/editor/tokens";
+import type { Page, TreeItemWithSpace } from "client/common/api-types";
+import { contentSize, textBetween } from "client/common/editor/tokens";
 import { api } from "../api";
 import { Icon } from "../components/Icon";
 import { Avatar, IconButton, Spinner, formatDateTime } from "../components/ui";

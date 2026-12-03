@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import type { TrashItem } from "common/api-types";
+import type { TrashItem } from "client/common/api-types";
 import { api } from "../api";
 import { navigate, pageUrl } from "../router";
 import { useApp, treeCache } from "../store";

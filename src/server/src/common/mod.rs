@@ -1,4 +1,4 @@
-//! Ports of the parts of `src/common` the server uses.
+//! Ports of the parts of `src/client/common` the server uses.
 
 pub mod bases;
 pub mod editor;

@@ -4,9 +4,9 @@ import { apiError } from "./harness/errors";
 
 /**
  * Every kind of node and mark of the editor's documents
- * (src/common/editor/doc-schema.ts) through both export serializers:
- * `docToMarkdown` (src/common/editor/markdown.ts) and `docToHtml`
- * (src/common/editor/html.ts), in every variant they branch on.
+ * (src/client/common/editor/doc-schema.ts) through both export serializers:
+ * `docToMarkdown` (src/client/common/editor/markdown.ts) and `docToHtml`
+ * (src/client/common/editor/html.ts), in every variant they branch on.
  *
  * Each case is a document stored with `POST /pages` (which removes unsafe URLs
  * but does not enforce the document schema, so odd attribute values and

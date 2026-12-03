@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import type { TreeItemWithSpace } from "common/api-types";
+import type { TreeItemWithSpace } from "client/common/api-types";
 import { api } from "../api";
 import { Link, pageUrl } from "../router";
 import { Icon } from "../components/Icon";

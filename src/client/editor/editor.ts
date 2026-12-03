@@ -1,7 +1,7 @@
-import type { Node } from "common/editor/model";
-import { $ } from "common/editor/resolved";
-import { nodeSize } from "common/editor/tokens";
-import { schema } from "common/editor/doc-schema";
+import type { Node } from "client/common/editor/model";
+import { $ } from "client/common/editor/resolved";
+import { nodeSize } from "client/common/editor/tokens";
+import { schema } from "client/common/editor/doc-schema";
 import {
   chain,
   deleteBackward,
@@ -19,10 +19,10 @@ import {
   toggleList,
   indentBlocks,
   type Command,
-} from "common/editor/commands";
-import { History } from "common/editor/history";
-import { applyTransaction, createState, isEmpty, selFrom, Transaction, type EditorState } from "common/editor/state";
-import { textblockStartAfter } from "common/editor/commands";
+} from "client/common/editor/commands";
+import { History } from "client/common/editor/history";
+import { applyTransaction, createState, isEmpty, selFrom, Transaction, type EditorState } from "client/common/editor/state";
+import { textblockStartAfter } from "client/common/editor/commands";
 import type { NodeViewFactory } from "./desc";
 import { EditorView } from "./view";
 import { markRenderers, nodeRenderers } from "./render";

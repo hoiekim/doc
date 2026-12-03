@@ -1,10 +1,10 @@
 import { copyData, copyText } from "./clipboard";
-import type { Attrs, Node } from "common/editor/model";
-import { docToHtml } from "common/editor/html";
-import { cleanUrl } from "common/editor/sanitize";
-import { Transaction } from "common/editor/state";
-import { nodeSize } from "common/editor/tokens";
-import { embedFor } from "common/embed";
+import type { Attrs, Node } from "client/common/editor/model";
+import { docToHtml } from "client/common/editor/html";
+import { cleanUrl } from "client/common/editor/sanitize";
+import { Transaction } from "client/common/editor/state";
+import { nodeSize } from "client/common/editor/tokens";
+import { embedFor } from "client/common/embed";
 import type { NodeView, NodeViewFactory } from "./desc";
 import type { Editor } from "./editor";
 import { h } from "./render";

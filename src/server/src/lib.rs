@@ -5,8 +5,9 @@
 //! a file-by-file port of a TypeScript server for Bun, and its modules keep
 //! the names of those files. Where a comment here speaks of "the original" or
 //! "the TypeScript" of a server module, it means that implementation, whose
-//! observable behaviour the API suite pins. `common` ports the parts of
-//! `src/common` the server uses; `tests/` holds them to that TypeScript.
+//! observable behaviour the API suite pins. `common` ports the parts of the
+//! web app's `src/client/common` the server uses; `tests/` holds them to that
+//! TypeScript.
 
 pub mod alarm;
 pub mod app;

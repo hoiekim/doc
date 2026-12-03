@@ -1,6 +1,6 @@
 import { copyText } from "../../editor/clipboard";
 import { useEffect, useState } from "react";
-import type { Page, PageShareState, Space } from "common/api-types";
+import type { Page, PageShareState, Space } from "client/common/api-types";
 import { api } from "../api";
 import { Link, pageUrl } from "../router";
 import { Button, Modal, Spinner, errorMessage, useToast } from "../components/ui";

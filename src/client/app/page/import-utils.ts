@@ -1,4 +1,4 @@
-import type { Node } from "common/editor/model";
+import type { Node } from "client/common/editor/model";
 
 /** Rebuilds a document bottom-up, letting `fn` replace any node (async). */
 export const mapNodes = async (node: Node, fn: (node: Node) => Promise<Node>): Promise<Node> => {

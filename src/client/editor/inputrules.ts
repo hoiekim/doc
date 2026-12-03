@@ -1,7 +1,7 @@
-import type { Node } from "common/editor/model";
-import { $ } from "common/editor/resolved";
-import { Transaction, type EditorState } from "common/editor/state";
-import { nodesToItems } from "common/editor/tokens";
+import type { Node } from "client/common/editor/model";
+import { $ } from "client/common/editor/resolved";
+import { Transaction, type EditorState } from "client/common/editor/state";
+import { nodesToItems } from "client/common/editor/tokens";
 
 /**
  * Markdown-style shortcuts that fire as text is typed. Each rule looks at the

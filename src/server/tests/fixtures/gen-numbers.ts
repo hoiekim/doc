@@ -4,7 +4,7 @@
 //
 //   bun src/server/tests/fixtures/gen-numbers.ts
 import path from "node:path";
-import { numberText } from "common/bases";
+import { numberText } from "client/common/bases";
 import { anyDouble, enc, int, pick, seeded } from "./rng";
 
 const random = seeded(12);
@@ -97,7 +97,7 @@ for (const x of [0, -0, 1, -1, NaN, Infinity, -Infinity, 10, 100, 1000, 1e-3, Ma
   transcendental.push(["exp", enc(x), enc(Math.exp(x))], ["log", enc(x), enc(Math.log(x))], ["log10", enc(x), enc(Math.log10(x))], ["sqrt", enc(x), enc(Math.sqrt(x))]);
 }
 
-// numberText of common/bases.ts: [number, text]
+// numberText of client/common/bases.ts: [number, text]
 const text = [...EDGES, ...Array.from({ length: 1500 }, ordinary)].map((n) => [enc(n), numberText(n)]);
 
 await Bun.write(path.join(import.meta.dir, "numbers.json"), JSON.stringify({ toPrecision, round, pow, sign, minMax, transcendental, numberText: text }) + "\n");

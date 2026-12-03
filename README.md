@@ -189,7 +189,7 @@ Set `APP_URL=http://localhost:5173` while developing through the Vite dev server
 ```sh
 bun run lint
 bun run typecheck
-bun run test                # src/common and the web app
+bun run test                # the web app (src/client)
 bun run test:server         # the server's own tests (cargo test)
 bun run build && bun run start
 ```
@@ -206,9 +206,10 @@ cannot connect to Postgres over TLS).
 
 ## Architecture
 
-- `src/common/editor` — the document model, schema, change steps with position mapping, the
+- `src/client/common/editor` — the document model, schema, change steps with position mapping, the
   collaboration algorithm, undo history, editing commands, Markdown and HTML conversion. Documents are
-  stored as JSON trees.
+  stored as JSON trees. The server has Rust ports of the parts it needs (`src/server/src/common`), tested
+  against fixtures generated from this TypeScript.
 - `src/client/editor` — the browser editing view: rendering, selection mapping, input and IME handling,
   clipboard, node views.
 - `src/client/app` — the React web app.

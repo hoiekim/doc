@@ -1,5 +1,5 @@
-//! Port of `src/common/text.ts`: the plain text of a document, the pages and
-//! users it refers to, and the URL segment of a page title.
+//! Port of `src/client/common/text.ts`: the plain text of a document, the
+//! pages and users it refers to, and the URL segment of a page title.
 //!
 //! Documents are read the way `editor/html.rs` describes: attributes of any
 //! JSON type are coerced as JavaScript coerces them, and a `content`, `marks`

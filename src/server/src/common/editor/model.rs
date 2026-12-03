@@ -1,4 +1,4 @@
-//! Port of `src/common/editor/model.ts`.
+//! Port of `src/client/common/editor/model.ts`.
 //!
 //! A document is a plain JSON tree and stays one here: a node is a
 //! `serde_json::Value` object with `type` and, optionally, `attrs`, `content`,

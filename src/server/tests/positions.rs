@@ -1,6 +1,6 @@
 //! Holds `common/positions.rs` to the TypeScript `keyBetween`, through
 //! `fixtures/positions.json` (written by `fixtures/gen-positions.ts`), and
-//! ports the cases of `src/common/positions.test.ts`.
+//! ports the cases of `src/client/common/positions.test.ts`.
 
 mod support;
 

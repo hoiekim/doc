@@ -1,9 +1,9 @@
 import { useState } from "react";
-import type { Space } from "common/api-types";
-import type { Node } from "common/editor/model";
-import { markdownToDoc } from "common/editor/markdown";
-import { readZip, type ZipEntry } from "common/unzip";
-import { schema } from "common/editor/doc-schema";
+import type { Space } from "client/common/api-types";
+import type { Node } from "client/common/editor/model";
+import { markdownToDoc } from "client/common/editor/markdown";
+import { readZip, type ZipEntry } from "client/common/unzip";
+import { schema } from "client/common/editor/doc-schema";
 import { HtmlParser } from "../../editor/parse-html";
 import { api } from "../api";
 import { navigate, pageUrl } from "../router";

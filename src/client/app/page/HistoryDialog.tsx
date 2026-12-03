@@ -1,6 +1,6 @@
 import { useEffect, useState, type RefObject } from "react";
-import type { Page, PageVersion, PageVersionSummary } from "common/api-types";
-import { docToHtml } from "common/editor/html";
+import type { Page, PageVersion, PageVersionSummary } from "client/common/api-types";
+import { docToHtml } from "client/common/editor/html";
 import { diffDocs } from "./diff";
 import { api } from "../api";
 import { Avatar, Button, Modal, Spinner, cx, errorMessage, formatDateTime, useConfirm, useToast } from "../components/ui";

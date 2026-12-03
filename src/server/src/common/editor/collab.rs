@@ -1,4 +1,4 @@
-//! Port of the `Authority` of `src/common/editor/collab.ts`.
+//! Port of the `Authority` of `src/client/common/editor/collab.ts`.
 //!
 //! Collaboration uses a central authority: the server holds the document and
 //! a version counter, and accepts a batch of steps only when it was made

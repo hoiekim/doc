@@ -1,5 +1,5 @@
-import type { Node } from "common/editor/model";
-import { schema } from "common/editor/doc-schema";
+import type { Node } from "client/common/editor/model";
+import { schema } from "client/common/editor/doc-schema";
 import {
   insertBlocks,
   insertInline,
@@ -8,13 +8,13 @@ import {
   toggleList,
   toggleWrap,
   type Command,
-} from "common/editor/commands";
-import { createTable } from "common/editor/table";
-import { Transaction } from "common/editor/state";
-import { nodeSize, nodesToItems } from "common/editor/tokens";
+} from "client/common/editor/commands";
+import { createTable } from "client/common/editor/table";
+import { Transaction } from "client/common/editor/state";
+import { nodeSize, nodesToItems } from "client/common/editor/tokens";
 import type { Editor } from "../../../editor/editor";
 import type { IconName } from "../../components/Icon";
-import { EMBED_PROVIDERS } from "common/embed";
+import { EMBED_PROVIDERS } from "client/common/embed";
 
 export interface SlashItem {
   title: string;

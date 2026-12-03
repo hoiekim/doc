@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { CHOICE_COLORS, type Choice, type FileValue, type Property, type Row, type RowReferences } from "common/bases";
-import { isErrorValue } from "common/formula";
-import type { UserRef } from "common/api-types";
+import { CHOICE_COLORS, type Choice, type FileValue, type Property, type Row, type RowReferences } from "client/common/bases";
+import { isErrorValue } from "client/common/formula";
+import type { UserRef } from "client/common/api-types";
 import { api } from "../api";
 import { Icon, type IconName } from "../components/Icon";
 import { Avatar, Popover, Spinner, cx, errorMessage, useToast } from "../components/ui";

@@ -1,6 +1,6 @@
-import type { Attrs, Mark, Node } from "common/editor/model";
-import type { Schema } from "common/editor/schema";
-import { addToMarkSet } from "common/editor/steps";
+import type { Attrs, Mark, Node } from "client/common/editor/model";
+import type { Schema } from "client/common/editor/schema";
+import { addToMarkSet } from "client/common/editor/steps";
 
 /**
  * Converts HTML (pasted content, imported files) into document nodes. Reads

@@ -1,7 +1,7 @@
 // Writes export.json and export-fuzz.json: documents, and what the TypeScript
-// serializers make of them (common/editor/html.ts, the serializer half of
-// common/editor/markdown.ts, and docText/docLinks/docMentionedUserIds of
-// common/text.ts), for tests/export.rs to hold the Rust ports to.
+// serializers make of them (client/common/editor/html.ts, the serializer half
+// of client/common/editor/markdown.ts, and docText/docLinks/docMentionedUserIds
+// of client/common/text.ts), for tests/export.rs to hold the Rust ports to.
 //
 //   bun src/server/tests/fixtures/gen-export.ts
 //
@@ -9,11 +9,11 @@
 // export-fuzz.json holds seeded random documents with a digest of each output
 // (see `digest`), which keeps thousands of them in a small file. Running the
 // script again writes the same bytes.
-import { schema } from "common/editor/doc-schema";
-import { docToHtml, escapeHtml, markTag, nodeToHtml, safeColor, safeUrl, type HtmlOptions } from "common/editor/html";
-import { docToMarkdown, markdownToDoc } from "common/editor/markdown";
-import type { Mark, Node } from "common/editor/model";
-import { docLinks, docMentionedUserIds, docText } from "common/text";
+import { schema } from "client/common/editor/doc-schema";
+import { docToHtml, escapeHtml, markTag, nodeToHtml, safeColor, safeUrl, type HtmlOptions } from "client/common/editor/html";
+import { docToMarkdown, markdownToDoc } from "client/common/editor/markdown";
+import type { Mark, Node } from "client/common/editor/model";
+import { docLinks, docMentionedUserIds, docText } from "client/common/text";
 import { attempt, digest, exportLike, mulberry32, outputs, probe, writeFixture, type Tree } from "./lib";
 
 // ---------------------------------------------------------------------------
@@ -713,7 +713,7 @@ const docs: Record<string, unknown> = {
 
 // ---------------------------------------------------------------------------
 // Markdown that the parser turns into documents: realistic attributes, and the
-// cases of common/editor/markdown.test.ts.
+// cases of client/common/editor/markdown.test.ts.
 
 const markdownSources: Record<string, string> = {
   "test: parses common blocks": `# Title\n\nSome **bold** and *italic* with \`code\` and [a link](https://x.y).\n\n- one\n- two\n  - nested\n\n1. first\n2. second\n\n- [ ] todo\n- [x] done\n\n> quote\n\n\`\`\`ts\nconst a = 1;\n\`\`\`\n\n---\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n:::warning\nCareful\n:::\n\n$$\nx^2\n$$\n`,

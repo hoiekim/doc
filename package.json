@@ -13,7 +13,7 @@
     "build-server": "cargo build --release -p doc-server",
     "build-client": "vite build",
     "start": "./target/release/doc-server",
-    "test": "bun test src/common src/client",
+    "test": "bun test src/client",
     "test:server": "cargo test -p doc-server",
     "test:api": "bun run build-server && bun test src/api-tests",
     "lint": "bun --bun eslint src",

@@ -1,5 +1,5 @@
-// Writes formula.json: what common/formula.ts compiles and computes, for
-// tests/formula.rs to hold common/formula.rs to.
+// Writes formula.json: what client/common/formula.ts compiles and computes,
+// for tests/formula.rs to hold common/formula.rs to.
 //
 //   bun src/server/tests/fixtures/gen-formula.ts
 //
@@ -16,8 +16,8 @@
 // and the port is only required to answer something. Outcomes repeat a lot,
 // so cases refer to them by index into one table.
 import path from "node:path";
-import type { Property, PropertyOptions } from "common/bases";
-import { FUNCTIONS, FormulaSyntaxError, affectedFormulas, compileFormula, computeFormulas, isErrorValue, renameInSource } from "common/formula";
+import type { Property, PropertyOptions } from "client/common/bases";
+import { FUNCTIONS, FormulaSyntaxError, affectedFormulas, compileFormula, computeFormulas, isErrorValue, renameInSource } from "client/common/formula";
 import { enc, int, pick, seeded } from "./rng";
 
 // Dates without an offset are local time; the fixtures are made with UTC as the local zone.
@@ -164,7 +164,7 @@ const evaluate = (source: string, row: Row, props: Property[] = BASE): [number, 
 // Sources written by hand: `[source, row, compilation, value]`
 
 const SOURCES: string[] = [
-  // the cases of src/common/formula.test.ts
+  // the cases of src/client/common/formula.test.ts
   "1 + 2 * 3", "-2^2", "(-2)^2", "2^3^2", "2^-1", "1 < 2 and not false", "1 = 2 or 2 <> 3", "0.1 + 0.2", 'if(TRUE, "a", "b")', "isblank(blank)", "isBlank(Empty)", `'it\\'s' & "\\"q\\""`,
   "", "1 +", "1 + @", "Amount", "prop(Amount)", 'prop("Nope")', "FOO(1)", "ROUND()", 'prop("Name") + 1', 'prop("Due") < 3', 'prop("Amount") * 2', 'prop("name") & "!"', 'prop("Done")', 'prop("Stage") & ""',
   'YEAR(prop("Created"))', "1 / 0", 'TONUMBER("abc")', 'IFERROR(1 / 0, "none")', "ISERROR(1 / 0)", "false and (1 / 0) > 0", '"1" = 1', 'true = "yes"', '"a" = "A"', '"10" < "9"', "ROUND(-2.5)", "ROUND(2.345, 2)",

@@ -1,13 +1,13 @@
 // Writes text.json and unicode.json: what the string functions of
-// common/text.ts make of many titles and hrefs, and digests of what the ports
-// make of every Unicode code point, for tests/text.rs to hold the Rust port
-// (and the Unicode tables of its crates) to.
+// client/common/text.ts make of many titles and hrefs, and digests of what the
+// ports make of every Unicode code point, for tests/text.rs to hold the Rust
+// port (and the Unicode tables of its crates) to.
 //
 //   bun src/server/tests/fixtures/gen-text.ts
-import { nodeToHtml, safeColor } from "common/editor/html";
-import { docToMarkdown } from "common/editor/markdown";
-import type { Node } from "common/editor/model";
-import { pagePath, pageSlugIdFromHref, titleSlug } from "common/text";
+import { nodeToHtml, safeColor } from "client/common/editor/html";
+import { docToMarkdown } from "client/common/editor/markdown";
+import type { Node } from "client/common/editor/model";
+import { pagePath, pageSlugIdFromHref, titleSlug } from "client/common/text";
 import { attempt, digest, mulberry32, writeFixture } from "./lib";
 
 const random = mulberry32(0x7e47);
@@ -53,7 +53,7 @@ const randomTitle = () => Array.from({ length: int(int(4) === 0 ? 90 : 30) }, ()
 const hrefCase = (href: unknown) => ({ ...(href === undefined ? {} : { v: href }), slugId: pageSlugIdFromHref(href) });
 
 const hrefs: unknown[] = [
-  // common/text.test.ts
+  // client/common/text.test.ts
   "/s/space/p/a-b-c-SLUG1", "/s/space/p/SLUG2", "/p/SLUG3?x=1", "/s/space/p/%ED%95%9C-SLUG4", "/settings", "/s/space/p/title-sl/ug", undefined,
   null, 5, true, {}, [], ["/p/abc"], "", " ", "/p/abc", " /p/abc ", "\n/p/abc\t", " /p/abc﻿", "\u0085/p/abc", "/p/abc\n", "/p/abc/", "/p/abc//", "/p/abc/x", "/p/", "/p", "p/abc", "//p/abc",
   "/p/abc?", "/p/abc#", "/p/abc?q=1#f", "/p/abc/?q", "/p/abc/#f", "/p/abc?x\ny", "/p/abc#x\ry", "/p/abc?x y", "/p/abc#x y", "/p/abc?x\u0085y", "/p/a\nb-c", "/p/a b-c", "/p/a-b c",

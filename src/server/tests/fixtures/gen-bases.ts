@@ -1,5 +1,5 @@
-// Writes bases.json: what the runtime code of common/bases.ts answers, for
-// tests/bases.rs to hold common/bases.rs to.
+// Writes bases.json: what the runtime code of client/common/bases.ts answers,
+// for tests/bases.rs to hold common/bases.rs to.
 //
 //   bun src/server/tests/fixtures/gen-bases.ts
 //
@@ -32,8 +32,8 @@ import {
   isSystemType,
   normalizeCell,
   normalizeCells,
-} from "common/bases";
-import type { Choice, Property, PropertyOptions, PropertyType, TextContext } from "common/bases";
+} from "client/common/bases";
+import type { Choice, Property, PropertyOptions, PropertyType, TextContext } from "client/common/bases";
 import { enc, int, pick, seeded } from "./rng";
 
 // Dates without an offset are local time; the fixtures are made with UTC as the local zone.

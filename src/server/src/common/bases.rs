@@ -1,4 +1,4 @@
-//! Port of `src/common/bases.ts`.
+//! Port of `src/client/common/bases.ts`.
 //!
 //! Cells, property options and filter values are untyped JSON, exactly as
 //! the TypeScript handles them: `typeof`, truthiness and `String(value)` are

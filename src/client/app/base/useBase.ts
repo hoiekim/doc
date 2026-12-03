@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { Base, FilterCondition, FilterGroup, Property, Row, RowReferences, Sort, View, ViewConfig } from "common/bases";
-import { isFilterGroup } from "common/bases";
+import type { Base, FilterCondition, FilterGroup, Property, Row, RowReferences, Sort, View, ViewConfig } from "client/common/bases";
+import { isFilterGroup } from "client/common/bases";
 import { api } from "../api";
 import { realtime } from "../realtime";
 import { errorMessage, useToast } from "../components/ui";

@@ -21,7 +21,7 @@ describe("uuid", () => {
 
   test("browser code never calls the secure-context-only crypto.randomUUID", async () => {
     const offenders: string[] = [];
-    for (const dir of ["src/client", "src/common"]) {
+    for (const dir of ["src/client"]) {
       for await (const file of new Glob("**/*.{ts,tsx}").scan(dir)) {
         if (file.endsWith(".test.ts")) continue;
         const text = await Bun.file(`${dir}/${file}`).text();

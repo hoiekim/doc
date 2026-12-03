@@ -1,6 +1,6 @@
 //! Holds `common/formula.rs` to the TypeScript, through
 //! `fixtures/formula.json` (written by `fixtures/gen-formula.ts`), and ports
-//! the cases of `src/common/formula.test.ts`.
+//! the cases of `src/client/common/formula.test.ts`.
 
 mod support;
 
@@ -389,7 +389,7 @@ fn text_that_grows_too_long_is_an_error() {
 }
 
 // ---------------------------------------------------------------------------
-// The cases of src/common/formula.test.ts
+// The cases of src/client/common/formula.test.ts
 
 const CREATED: &str = "2026-01-05T10:00:00.000Z";
 const UPDATED: &str = "2026-01-06T10:00:00.000Z";

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
-import type { Group, ShareWithPage, Space, SpaceMember, SpaceRole } from "common/api-types";
+import type { Group, ShareWithPage, Space, SpaceMember, SpaceRole } from "client/common/api-types";
 import { api } from "../../api";
 import { Link, navigate, pageUrl } from "../../router";
 import { useApp } from "../../store";

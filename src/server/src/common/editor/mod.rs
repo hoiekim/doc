@@ -1,5 +1,5 @@
-//! Ports of `src/common/editor`: the document model the server needs to
-//! validate, apply and export documents.
+//! Ports of `src/client/common/editor`: the document model the server needs
+//! to validate, apply and export documents.
 
 pub mod collab;
 pub mod doc_schema;

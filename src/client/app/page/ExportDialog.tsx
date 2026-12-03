@@ -1,5 +1,5 @@
 import { useState } from "react";
-import type { Page } from "common/api-types";
+import type { Page } from "client/common/api-types";
 import { api } from "../api";
 import { Button, Modal } from "../components/ui";
 

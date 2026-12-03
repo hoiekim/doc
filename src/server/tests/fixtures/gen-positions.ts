@@ -1,5 +1,5 @@
-// Writes positions.json: what `keyBetween` of common/positions.ts answers,
-// for tests/positions.rs to hold common/positions.rs to.
+// Writes positions.json: what `keyBetween` of client/common/positions.ts
+// answers, for tests/positions.rs to hold common/positions.rs to.
 //
 //   bun src/server/tests/fixtures/gen-positions.ts
 //
@@ -8,7 +8,7 @@
 // repeats both keys, so it is written as `0` (after checking that it reads
 // `position "<a>" is not before "<b>"`).
 import path from "node:path";
-import { keyBetween } from "common/positions";
+import { keyBetween } from "client/common/positions";
 import { int, pick, seeded } from "./rng";
 
 const DIGITS = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";

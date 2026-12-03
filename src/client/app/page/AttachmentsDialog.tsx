@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import type { PageFile } from "common/api-types";
+import type { PageFile } from "client/common/api-types";
 import { api } from "../api";
 import { Icon } from "../components/Icon";
 import { Modal, Spinner, timeAgo } from "../components/ui";

@@ -1,5 +1,5 @@
-import type { Mark, Node } from "common/editor/model";
-import { markTag } from "common/editor/html";
+import type { Mark, Node } from "client/common/editor/model";
+import { markTag } from "client/common/editor/html";
 import type { MarkRenderer, NodeRenderer, RenderSpec } from "./desc";
 
 export const h = (

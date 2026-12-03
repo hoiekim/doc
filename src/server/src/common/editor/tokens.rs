@@ -1,4 +1,4 @@
-//! Port of `src/common/editor/tokens.ts`.
+//! Port of `src/client/common/editor/tokens.ts`.
 //!
 //! Documents are addressed by integer positions over a flat token view of the
 //! tree: entering or leaving a non-leaf node costs one position, each UTF-16

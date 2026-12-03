@@ -1,8 +1,8 @@
 //! JavaScript-compatible building blocks.
 //!
 //! A lot of what the server answers is defined by what JavaScript does, as
-//! the TypeScript it was ported from and the web app (`src/common`) do: string
-//! lengths count UTF-16 code units, `String(value)` and `Number(value)`
+//! the TypeScript it was ported from and the web app (`src/client/common`) do:
+//! string lengths count UTF-16 code units, `String(value)` and `Number(value)`
 //! coerce, numbers print the way `Number.prototype.toString` prints them, and
 //! JSON written with `JSON.stringify` orders integer-like keys first.
 //! Everything ported from TypeScript goes through these helpers instead of the
@@ -171,7 +171,7 @@ pub fn is_regex_space(ch: char) -> bool {
     is_js_whitespace(ch)
 }
 
-/// `escapeHtml` of `common/editor/html.ts`.
+/// `escapeHtml` of `client/common/editor/html.ts`.
 pub fn escape_html(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {

@@ -40,15 +40,15 @@ Two sets of tests hold it to that behaviour:
   what the server under test logs. A behaviour that looks unintended but is observable is pinned too, marked
   `// Accident:` in the test.
 
-- **Fixtures for the shared logic, `tests/`**. `tests/fixtures/gen-*.ts` run the TypeScript of `src/common`, which
-  the web app runs (schema, text, HTML and Markdown, formulas, base cells, dates, numbers, ordering keys), over
+- **Fixtures for the ported logic, `tests/`**. `tests/fixtures/gen-*.ts` run the web app's own TypeScript in
+  `src/client/common` (schema, text, HTML and Markdown, formulas, base cells, dates, numbers, ordering keys), over
   tables and seeded random inputs and write what it answers to JSON; `cargo test -p doc-server`
   (`bun run test:server`) compares the Rust ports with it. Regenerate a fixture with
   `bun src/server/tests/fixtures/gen-<name>.ts` after changing the TypeScript. `auth-client.json` records what
   the TypeScript OpenID Connect client the server was ported from did in each scenario; it is edited by hand.
 
-A change to the shared logic is made in `src/common` and in its port here; a change to the API is pinned in
-`src/api-tests`.
+A change to the web app's logic that the server ports is made in `src/client/common` and in its port here; a
+change to the API is pinned in `src/api-tests`.
 
 ## Layout
 
@@ -58,7 +58,7 @@ A change to the shared logic is made in `src/common` and in its port here; a cha
 | `src/db.rs` | the pool and migrations; `sql!` builds a query from fragments and text parameters, as tagged templates do |
 | `src/routes/*.rs`, `src/*.rs` | the routes, one module per area of `docs/api.md`, and what they share |
 | `src/realtime/*.rs` | sockets, page sessions, the leader lease |
-| `src/common/**` | ports of `src/common/**` (the parts the server uses) |
+| `src/common/**` | ports of the web app's `src/client/common/**` (the parts the server uses) |
 | `src/auth_client.rs` | the OpenID Connect client |
 | `src/storage_s3.rs` | the S3 driver (Signature Version 4, multipart uploads) |
 
@@ -90,5 +90,5 @@ Deliberate, small, and none reachable by the web client in normal use:
   it). That is why `rust-toolchain.toml` pins the toolchain: a newer standard library knows case pairs the
   pinned Bun does not, and `cargo test` fails on it until both move.
 
-`tests/*.rs` name the few further edge cases of the shared logic where the port knowingly answers differently
+`tests/*.rs` name the few further edge cases of the ported logic where the port knowingly answers differently
 from the TypeScript (each with its reason).

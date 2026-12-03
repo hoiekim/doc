@@ -1,8 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { schema } from "common/editor/doc-schema";
-import { descendants, nodeSize } from "common/editor/tokens";
-import { Transaction } from "common/editor/state";
+import { schema } from "client/common/editor/doc-schema";
+import { descendants, nodeSize } from "client/common/editor/tokens";
+import { Transaction } from "client/common/editor/state";
 import type { Editor } from "../../../editor/editor";
 import { Icon } from "../../components/Icon";
 import { cx } from "../../components/ui";
