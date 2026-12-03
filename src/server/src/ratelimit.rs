@@ -35,5 +35,5 @@ pub fn rate_limit(scope: &str, ip: &str, limit: u32) -> Result<()> {
     Ok(())
 }
 
-/// The default limit of `rateLimit(scope, ip)`.
+/// The default limit of [`rate_limit`].
 pub const DEFAULT_LIMIT: u32 = 10;

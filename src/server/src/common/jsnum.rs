@@ -3,7 +3,7 @@
 //! The formula engine and the cell helpers lean on a handful of number
 //! operations whose JavaScript results differ from the nearest Rust call.
 //! Each function here names the JavaScript expression it stands for and is
-//! held to Bun's output by `tests/numbers.rs`.
+//! held to JavaScript's results by `tests/numbers.rs`.
 
 use crate::jsutil::number_to_string;
 

@@ -227,7 +227,7 @@ fn email_re() -> &'static Regex {
     })
 }
 
-/// `normalizeEmail`: trimmed, lower-cased, at most 254 characters, shaped like an address.
+/// An email address trimmed and lower-cased; at most 254 characters, shaped like an address.
 pub fn normalize_email(value: &str) -> Result<String> {
     let email = js_trim(value).to_lowercase();
     if utf16_len(&email) > 254 || !email_re().is_match(&email) {

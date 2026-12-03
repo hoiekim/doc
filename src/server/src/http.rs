@@ -104,7 +104,7 @@ pub fn forbidden_with(message: impl Into<String>) -> AppError {
     HttpError::new(403, "forbidden", message).into()
 }
 
-/// `notFound(what)`: `"<what> not found"`.
+/// A 404 with the message `"<what> not found"`.
 pub fn not_found(what: &str) -> AppError {
     HttpError::new(404, "not_found", format!("{what} not found")).into()
 }
@@ -440,8 +440,8 @@ pub fn parse_body_json(bytes: &[u8]) -> Option<Value> {
 }
 
 /// A builder for the server's own HTTPS requests (the identity provider, S3)
-/// that also trusts the authorities in `NODE_EXTRA_CA_CERTS`, as Bun's `fetch`
-/// does and as the mail connection does (`smtp.rs`).
+/// that also trusts the authorities in `NODE_EXTRA_CA_CERTS`, as the mail
+/// connection does (`smtp.rs`).
 pub fn https_client() -> reqwest::ClientBuilder {
     let mut builder = reqwest::Client::builder();
     if let Ok(path) = std::env::var("NODE_EXTRA_CA_CERTS") {
@@ -455,7 +455,7 @@ pub fn https_client() -> reqwest::ClientBuilder {
 }
 
 /// Reads what is left of a request body, so the connection stays usable
-/// after an answer that did not need all of it (Bun does the same).
+/// after an answer that did not need all of it.
 pub fn drain_unread(body: Incoming) {
     use http_body::Body as _;
     if body.is_end_stream() {
@@ -635,7 +635,7 @@ pub async fn read_form(ctx: &mut Ctx, limit: usize) -> Result<Form> {
     parse_multipart(&content_type, &bytes.freeze()).ok_or_else(malformed)
 }
 
-/// `formFile(form, name)`: the file in that field.
+/// The file in that field of a form.
 pub fn form_file(form: &Form, name: &str) -> Result<FormFile> {
     match form.get(name) {
         Some(FormValue::File(file)) => Ok(file.clone()),

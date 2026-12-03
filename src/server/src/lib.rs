@@ -1,13 +1,11 @@
 //! The doc server.
 //!
 //! It serves the HTTP API (`docs/api.md`) and the WebSocket protocol, and is
-//! tested from outside by the API suite (`src/api-tests`). It was written as
-//! a file-by-file port of a TypeScript server for Bun, and its modules keep
-//! the names of those files. Where a comment here speaks of "the original" or
-//! "the TypeScript" of a server module, it means that implementation, whose
-//! observable behaviour the API suite pins. `common` ports the parts of the
-//! web app's `src/client/common` the server uses; `tests/` holds them to that
-//! TypeScript.
+//! tested from outside by the API suite (`src/api-tests`), which pins its
+//! observable behaviour. `common` ports the parts of the web app's
+//! `src/client/common` the server uses; where a comment in `common` speaks of
+//! "the original" or "the TypeScript", it means that code, and `tests/` holds
+//! the ports to it.
 
 pub mod alarm;
 pub mod app;

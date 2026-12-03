@@ -19,11 +19,10 @@
 //! as the recursive descent, and the evaluator is a small stack machine that
 //! evaluates in the same order. Nothing in this file recurses on the depth of
 //! an expression, so every source of up to 10,000 characters parses and
-//! evaluates. (Bun is not consistent there: past roughly 2,800 nested
-//! parentheses its parser sometimes overflows the JavaScript stack and
-//! sometimes does not, depending on how warm the code is. Saving such a
-//! formula then fails with an internal error, and computing it stores "A
-//! property this formula uses was deleted".)
+//! evaluates. (The recursive TypeScript is not consistent there: in
+//! JavaScriptCore, past roughly 2,800 nested parentheses its parser sometimes
+//! overflows the JavaScript stack and sometimes does not, depending on how
+//! warm the code is.)
 //!
 //! Strings are measured and cut in UTF-16 code units wherever the TypeScript
 //! uses `length`, `slice`, `substr` or `indexOf`. A cut that falls between
@@ -50,9 +49,9 @@ const MAX_TEXT: f64 = 10_000.0;
 ///
 /// JavaScriptCore refuses strings of 2^31 code units and more with a
 /// RangeError, which `compute_formulas` reports as "Formula is too deeply
-/// nested". JavaScript strings are ropes, so Bun gets that far cheaply; a
-/// Rust string is flat memory, so the limit here is lower, 2^28 - 1. Text
-/// that long could not be stored in a `jsonb` cell anyway.
+/// nested". JavaScript strings are ropes, so JavaScriptCore gets that far
+/// cheaply; a Rust string is flat memory, so the limit here is lower,
+/// 2^28 - 1. Text that long could not be stored in a `jsonb` cell anyway.
 const MAX_STRING_UNITS: usize = (1 << 28) - 1;
 
 /// `(start, end)` in UTF-16 code units of the source.

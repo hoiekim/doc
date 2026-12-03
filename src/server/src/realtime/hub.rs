@@ -10,7 +10,7 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use crate::jsutil::js_json;
 
-/// How much may wait to be written to one socket (Bun's `backpressureLimit`).
+/// How much may wait to be written to one socket.
 pub const MAX_BACKLOG_BYTES: usize = 16 * 1024 * 1024;
 
 /// What the writer half of a socket is asked to do.
@@ -81,10 +81,9 @@ impl Socket {
     /// `ws.send(text)`. Nothing is sent once the socket is closing.
     ///
     /// A peer that stops reading must not make the server keep everything it
-    /// would have been sent. The original, on Bun, stopped queueing at 16 MiB
-    /// and dropped what came after; a client with a hole in what it received
-    /// is out of step for good, so here the socket is closed instead and the
-    /// client starts over.
+    /// would have been sent. Once 16 MiB wait, the socket is closed instead of
+    /// dropping what comes after: a client with a hole in what it received is
+    /// out of step for good, while one whose socket closed starts over.
     pub fn send_text(&self, text: String) {
         if !self.is_open() {
             return;

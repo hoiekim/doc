@@ -22,7 +22,7 @@ pub fn space_query(user_id: &str) -> Sql {
     )
 }
 
-/// `toSpace(row)`.
+/// A space as the API returns it.
 pub fn to_space(row: &Row) -> Value {
     let settings = row.opt_json("settings").filter(|s| !s.is_null()).unwrap_or_else(|| json!({}));
     json!({
@@ -52,7 +52,7 @@ pub async fn find_space(user_id: &str, reference: &str) -> Result<Option<Row>> {
     Ok(db().first(sql!("{} WHERE {}", space_query(user_id), condition)).await?)
 }
 
-/// `getWorkspace()`.
+/// The workspace as the API returns it.
 pub async fn get_workspace() -> Result<Value> {
     let row = db().first(sql!("SELECT * FROM workspace WHERE id = 1")).await?;
     let mut workspace = Map::new();

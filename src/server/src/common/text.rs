@@ -170,9 +170,10 @@ fn slug(title: Option<&str>) -> (String, bool) {
 /// Which characters are letters, and how they decompose, comes from three
 /// sets of Unicode tables here (the standard library lower-cases,
 /// `unicode-normalization` normalizes, `regex` knows `\p{L}` and `\p{N}`)
-/// and from one in Bun. They agree on every code point of Unicode 16.0; a
-/// character added later may be a letter for one and a separator for the
-/// other until all carry the same version (`tests/text.rs` has the list).
+/// and from the JavaScript engine's own. They agree on every code point of
+/// Unicode 16.0; a character added later may be a letter for one and a
+/// separator for the other until all carry the same version (`tests/text.rs`
+/// has the list).
 pub fn title_slug(title: Option<&str>) -> String {
     slug(title).0
 }

@@ -8,22 +8,23 @@
 //! - [`date_utc`] is `Date.UTC(...)`;
 //! - [`utc_fields`], [`to_iso_string`] and [`set_utc_date`] are the UTC
 //!   getters, `toISOString` and `setUTCDate`;
-//! - [`date_parse`] is `Date.parse(text)` as Bun 1.4 implements it.
+//! - [`date_parse`] is `Date.parse(text)`.
 //!
-//! `Date.parse` is the part with the most behaviour. Bun's parser accepts an
-//! ISO 8601 date-time and, when the text is not one, carries on with a
-//! forgiving "legacy" reading of the remaining tokens: month names, `AM`/`PM`,
-//! zone abbreviations, `m/d/y`, bare numbers and so on (`"1"` is 1 January
-//! 2001). The algorithm here was reconstructed from Bun's observable results
-//! and is held to them by `tests/dates.rs` on some twenty thousand strings in
-//! each of three time zones.
+//! `Date.parse` is the part with the most behaviour. It accepts an ISO 8601
+//! date-time and, when the text is not one, carries on with a forgiving
+//! "legacy" reading of the remaining tokens: month names, `AM`/`PM`, zone
+//! abbreviations, `m/d/y`, bare numbers and so on (`"1"` is 1 January 2001).
+//! That reading is left to each JavaScript engine; the one here is
+//! JavaScriptCore's, reconstructed from its observable results and held to
+//! them by `tests/dates.rs` on some twenty thousand strings in each of three
+//! time zones.
 //!
 //! Text without a zone is local time. The local zone is the `TZ` environment
 //! variable when it names an IANA zone and UTC otherwise; the parser takes
 //! the zone as a parameter ([`date_parse_in`]) so the tests can check zones
 //! other than the process's own. Offsets come from the zone database compiled
-//! into `chrono-tz`, where Bun asks ICU: the two agree wherever they hold the
-//! same edition of the IANA data.
+//! into `chrono-tz`, where JavaScript engines ask ICU: the two agree wherever
+//! they hold the same edition of the IANA data.
 
 use std::sync::OnceLock;
 
@@ -101,9 +102,9 @@ pub fn make_time(hours: f64, minutes: f64, seconds: f64, milliseconds: f64) -> f
 }
 
 /// `MakeDay`: the day number of a year, 0-based month and day of month, each
-/// truncated first. Months and days out of range roll over. Bun gives NaN
+/// truncated first. Months and days out of range roll over. The result is NaN
 /// when the year, after adding the months' overflow, does not fit a 32-bit
-/// integer.
+/// integer, as in JavaScriptCore.
 pub fn make_day(year: f64, month: f64, date: f64) -> f64 {
     if !year.is_finite() || !month.is_finite() || !date.is_finite() {
         return f64::NAN;
@@ -262,7 +263,7 @@ impl Zone {
         Zone::from_tz(std::env::var("TZ").ok().as_deref())
     }
 
-    /// The zone for a value of `TZ`, as Bun reads it: an IANA name in any
+    /// The zone for a value of `TZ`: an IANA name in any
     /// case, optionally after a colon or `posix/`; anything else (a POSIX rule
     /// such as `GMT+1`, a file path, stray spaces) is UTC.
     fn from_tz(value: Option<&str>) -> Zone {
@@ -300,13 +301,14 @@ impl Zone {
     /// A wall-clock time that a clock change skips or repeats is read with
     /// the offset in force *before* the change: 02:30 on the night clocks go
     /// forward is taken as standard time, and 01:30 on the night they go back
-    /// is the first 01:30. That is what Bun does.
+    /// is the first 01:30, as in JavaScript.
     ///
     /// A wall-clock time just outside the range of time values can still be
     /// a valid instant: before the first one in zones west of Greenwich,
-    /// after the last one east of it. Bun does not look such a time up where
-    /// it is but on the same day of a recent year with the same calendar
-    /// ([`recent_equivalent`]), with whatever rules the zone had that year.
+    /// after the last one east of it. JavaScriptCore does not look such a
+    /// time up where it is but on the same day of a recent year with the same
+    /// calendar ([`recent_equivalent`]), with whatever rules the zone had that
+    /// year, and neither does this.
     pub fn local_to_utc(&self, local_ms: f64) -> f64 {
         if matches!(self, Zone::Utc) || !local_ms.is_finite() || local_ms.abs() > MAX_TIME_VALUE + MS_PER_DAY {
             return local_ms;
@@ -324,9 +326,9 @@ impl Zone {
 
 /// The same month, day and time of day in a year from 2008 to 2035 that has
 /// the calendar of the given time's year. Which of the candidate years it is
-/// was read off Bun's answers in zones whose rules changed in that period:
-/// the year of the last time value, 275760, stands in 2008 and that of the
-/// first, -271821, in 2027.
+/// was read off JavaScriptCore's answers in zones whose rules changed in
+/// that period: the year of the last time value, 275760, stands in 2008 and
+/// that of the first, -271821, in 2027.
 fn recent_equivalent(local_ms: i64) -> i64 {
     let (year, month, day) = civil_from_days(local_ms.div_euclid(MS_PER_DAY_INT));
     let weekday = (days_from_civil(year, 1, 1) + 4).rem_euclid(7);
@@ -778,8 +780,8 @@ impl TimeZoneComposer {
 
 /// Milliseconds from the digits after a decimal point: the first three
 /// digits, the rest dropped. (With more than nine digits and leading zeros
-/// the result is off, as it is in Bun: the numeral keeps its first nine
-/// *significant* digits but is scaled by its full length.)
+/// the result is off, as it is in JavaScriptCore: the numeral keeps its
+/// first nine *significant* digits but is scaled by its full length.)
 fn read_milliseconds(value: i32, length: i32) -> i32 {
     match length {
         1 => value * 100,
@@ -1071,10 +1073,10 @@ mod tests {
         assert_eq!(civil_from_days(-100_000_000), (-271_821, 4, 20));
     }
 
-    /// What Bun 1.4.4 makes of these values of `TZ` (probed by parsing a
-    /// winter and a summer time without an offset under each).
+    /// The zones these values of `TZ` select, as probed in JavaScript by
+    /// parsing a winter and a summer time without an offset under each.
     #[test]
-    fn reads_tz_like_bun() {
+    fn reads_tz_values() {
         let offsets = |value: Option<&str>| {
             let zone = Zone::from_tz(value);
             (zone.offset_at(1_709_632_800_000) / 60_000, zone.offset_at(1_720_173_600_000) / 60_000)
