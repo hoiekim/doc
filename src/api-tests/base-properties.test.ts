@@ -474,13 +474,14 @@ describe("POST /bases/:id/properties/:propertyId/update", () => {
     const who = await addProperty(owner, base.id, "Who", "person");
     await addRow(owner, base.id, { [who.id]: "u1" });
     await addRow(owner, base.id, {});
-    expect(ok(await update(base.id, who.id, { options: { allowMultiple: true } })).options).toEqual({ allowMultiple: true });
+    // Each answer is the whole property: only its options change.
+    expect(ok(await update(base.id, who.id, { options: { allowMultiple: true } }))).toEqual({ ...who, options: { allowMultiple: true } });
     expect(await cellsOf(base.id, who.id)).toEqual([["u1"], null]);
     await addRow(owner, base.id, { [who.id]: ["u2", "u3"] });
     // Options that leave the setting as it is do not touch the cells.
-    ok(await update(base.id, who.id, { options: { allowMultiple: true, note: "x" } }));
+    expect(ok(await update(base.id, who.id, { options: { allowMultiple: true, note: "x" } }))).toEqual({ ...who, options: { allowMultiple: true, note: "x" } });
     expect(await cellsOf(base.id, who.id)).toEqual([["u1"], null, ["u2", "u3"]]);
-    expect(ok(await update(base.id, who.id, { options: {} })).options).toEqual({ allowMultiple: false });
+    expect(ok(await update(base.id, who.id, { options: {} }))).toEqual({ ...who, options: { allowMultiple: false } });
     expect(await cellsOf(base.id, who.id)).toEqual(["u1", null, "u2"]);
   });
 

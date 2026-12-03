@@ -53,6 +53,8 @@ const exported = async (doc: unknown[]) => {
   const created = await owner.post("/pages", { spaceId, title: "T", content: { type: "doc", content: doc } });
   expect(created.status).toBe(200);
   const id = created.body.data.page.id as string;
+  // The answer is the whole page as it was stored: what reading it back gives.
+  expect(created.body).toEqual({ data: { page: (await owner.get(`/pages/${id}`)).body.data.page } });
   const markdown = await owner.raw("GET", `/pages/${id}/export?format=markdown`);
   const html = await owner.raw("GET", `/pages/${id}/export?format=html`);
   return { markdown: { status: markdown.status, text: await markdown.text() }, html: { status: html.status, text: await html.text() } };
