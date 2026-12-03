@@ -1,18 +1,18 @@
-//! Holds the OpenID Connect client to the TypeScript one it was ported from.
+//! Holds the OpenID Connect client to its expected behaviour.
 //!
 //! Two kinds of tests, both against a stand-in provider: a small HTTP server
 //! on localhost that answers from a table or a closure and records every
 //! request it receives.
 //!
-//! - The replays run the scenarios of `fixtures/auth-client.json`, which was
-//!   written by running the TypeScript `createAuthClient` with the same keys,
-//!   clock and provider answers, and is now edited by hand. Every result (the
-//!   value, or the error's class and message) and every request must be the
-//!   same.
+//! - The replays run the scenarios of `fixtures/auth-client.json`: keys, a
+//!   clock and the provider's answers, with the result (the value, or the
+//!   error's class and message) and the requests each must give. Every result
+//!   and every request must match. The file can no longer be regenerated; it
+//!   is edited by hand.
 //! - The rest covers what an injected `fetch` cannot show: real timeouts,
 //!   redirects, credentials in URLs, a client without a back channel, callers
-//!   that go away midway, and the sign-in scenarios of the original's
-//!   `routes/sso.test.ts` that concern this client, end to end.
+//!   that go away midway, and sign-in scenarios that concern this client, end
+//!   to end.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -520,12 +520,12 @@ fn every_scenario_is_replayed() {
         let name = scenario["name"].as_str().unwrap();
         assert_eq!(GROUPS.iter().filter(|prefix| name.starts_with(**prefix)).count(), 1, "{name}");
     }
-    // The names `readEvent` trips over are the ones this engine's objects inherit.
+    // The names `read_event` trips over are the ones a JavaScript object inherits.
     assert_eq!(fixture()["inheritedNames"].as_array().unwrap().len(), 12);
 }
 
 #[test]
-fn options_are_checked_as_in_typescript() {
+fn options_are_checked_as_the_fixture_expects() {
     let cases = fixture()["options"].as_array().unwrap();
     assert!(cases.len() >= 50);
     for case in cases {
@@ -571,7 +571,7 @@ fn discovery(issuer: &str) -> Value {
 
 type TokenEndpoint = Arc<Mutex<Box<dyn Fn(&Seen) -> Canned + Send + Sync>>>;
 
-/// The stand-in provider of the original's `routes/sso.test.ts`: discovery, keys, token, revocation.
+/// A stand-in provider: discovery, keys, token, revocation.
 struct World {
     provider: Provider,
     client: AuthClient,
@@ -866,7 +866,7 @@ async fn a_call_times_out_after_five_seconds() {
     silent.handle(|_| Canned { mode: Mode::Silent, ..Canned::default() });
     let waiting = AuthClient::new(options(&silent.base)).unwrap();
     // Headers in time, then a body that never ends: the same deadline cuts the
-    // reading short, which `readJson` reports as a malformed body.
+    // reading short, which `read_json` reports as a malformed body.
     let stalled = Provider::start().await;
     stalled.handle(|_| Canned { mode: Mode::StallBody, ..answer(200, discovery(ISSUER)) });
     let reading = AuthClient::new(options(&stalled.base)).unwrap();
@@ -914,7 +914,8 @@ async fn credentials_in_a_url_are_sent_unless_the_request_has_its_own() {
 }
 
 /// JavaScript's `error.slice(0, 64)` can leave half of a surrogate pair; the
-/// half rides in a carrier (see `jsutil`), so it is logged as Bun logs it.
+/// half rides in a carrier (see `jsutil`), so it is logged as `JSON.stringify`
+/// writes it, as an escape.
 #[tokio::test]
 async fn an_error_parameter_cut_inside_a_pair_keeps_half_of_it() {
     let world = World::start(true).await;

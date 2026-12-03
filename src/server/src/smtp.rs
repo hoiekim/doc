@@ -90,7 +90,8 @@ impl Connection {
 fn tls_connector() -> TlsConnector {
     let mut roots = RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    // Extra authorities, as Node and Bun take them (a private mail relay's CA).
+    // Extra authorities from the file `NODE_EXTRA_CA_CERTS` names, the variable
+    // Node reads too (a private mail relay's CA).
     if let Ok(path) = std::env::var("NODE_EXTRA_CA_CERTS") {
         if let Ok(pem) = std::fs::read(&path) {
             for cert in rustls_pemfile::certs(&mut pem.as_slice()).flatten() {

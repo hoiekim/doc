@@ -196,7 +196,7 @@ async fn serve(upgraded: Upgraded, user: AuthUser, session: AuthSession, spaces:
         ws.close(NOT_LEADER, "not the realtime leader");
     }
 
-    // As in the original, a message is handled as soon as it arrives: the
+    // A message is handled as soon as it arrives: the
     // handlers of one socket start in order and then take turns wherever they
     // wait, and a socket that closes is taken off its pages at once, even
     // while one of its messages is still being handled.
@@ -230,7 +230,7 @@ async fn serve(upgraded: Upgraded, user: AuthUser, session: AuthSession, spaces:
         ws.end();
     }
     // Leaving the pages and whatever messages are still being handled go on
-    // by themselves: the connection does not wait for them, as it does not in Bun.
+    // by themselves: the connection does not wait for them.
     let leaving = ws.clone();
     tokio::spawn(async move {
         let leave = async {

@@ -1,4 +1,4 @@
-//! Shared by the fixture-driven tests: reading the fixtures the Bun
+//! Shared by the fixture-driven tests: reading the expected outputs that the
 //! generators in `fixtures/` write.
 #![allow(dead_code)]
 

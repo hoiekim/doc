@@ -90,8 +90,8 @@ pub fn content_disposition(kind: &str, name: &str) -> String {
     format!("{kind}; filename=\"{ascii}\"; filename*=UTF-8''{}", encode_uri_component(&crate::jsutil::to_text(name)))
 }
 
-/// `contentDisposition` for a name that may have been cut inside a surrogate
-/// pair, where `encodeURIComponent` throws in the original.
+/// [`content_disposition`] for a name that may have been cut inside a
+/// surrogate pair, which fails as `encodeURIComponent` does in JavaScript.
 pub fn try_content_disposition(kind: &str, name: &str) -> Result<String> {
     if crate::jsutil::has_lone_surrogate(name) {
         return Err(AppError::other("URI malformed"));
@@ -183,7 +183,8 @@ pub fn parse_range(header: &str, size: u64) -> Range {
     if a.is_empty() && b.is_empty() {
         return Range::Invalid;
     }
-    // The arithmetic is done on doubles, as the original did on JavaScript numbers.
+    // The arithmetic is done on doubles, as on JavaScript numbers; kept as is,
+    // since clients may depend on the ranges it gives.
     let size = size as f64;
     let (start, end) = if a.is_empty() {
         ((size - string_to_number(b)).max(0.0), size - 1.0)

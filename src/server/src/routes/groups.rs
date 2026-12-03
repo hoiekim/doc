@@ -20,7 +20,7 @@ fn group_query() -> Sql {
     )
 }
 
-/// `toGroup(row)`.
+/// A group as the API returns it.
 pub fn to_group(row: &Row) -> Value {
     json!({
         "id": row.str("id"),
@@ -31,7 +31,7 @@ pub fn to_group(row: &Row) -> Value {
     })
 }
 
-/// `toGroup` for a group a query built with `json_build_object` (snake-case keys).
+/// [`to_group`] for a group a query built with `json_build_object` (snake-case keys).
 pub fn to_group_json(group: &Value) -> Value {
     json!({
         "id": group["id"],

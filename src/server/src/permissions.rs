@@ -14,7 +14,7 @@ fn rank(role: &str) -> u8 {
     }
 }
 
-/// `rankToRole(rank)`.
+/// The role of a rank: 3 is admin, 2 writer, 1 reader.
 pub fn rank_to_role(rank: Option<i64>) -> Option<&'static str> {
     match rank {
         Some(3) => Some("admin"),
@@ -24,7 +24,7 @@ pub fn rank_to_role(rank: Option<i64>) -> Option<&'static str> {
     }
 }
 
-/// `hasRole(role, min)`.
+/// Whether `role` is at least `min`.
 pub fn has_role(role: Option<&str>, min: &str) -> bool {
     role.is_some_and(|role| rank(role) >= rank(min))
 }

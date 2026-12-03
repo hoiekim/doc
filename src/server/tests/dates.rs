@@ -1,4 +1,4 @@
-//! Holds `common/jsdate.rs` to Bun's `Date`, through `fixtures/dates.json`
+//! Holds `common/jsdate.rs` to JavaScript's `Date`, through `fixtures/dates.json`
 //! and `fixtures/date-parse.json` (written by `fixtures/gen-dates.ts`).
 
 mod support;

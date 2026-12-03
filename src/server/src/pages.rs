@@ -35,7 +35,7 @@ pub fn page_columns() -> Sql {
     )
 }
 
-/// `toTreeItem(row)`.
+/// An item of the page tree, from a page row.
 pub fn to_tree_item(row: &Row) -> Map<String, Value> {
     let mut item = Map::new();
     item.insert("id".into(), row.value("id"));
@@ -50,7 +50,7 @@ pub fn to_tree_item(row: &Row) -> Map<String, Value> {
     item
 }
 
-/// `toPage(row)`: the page with its people resolved.
+/// The page as the API returns it, with its people resolved.
 pub async fn to_page(row: &Row) -> Result<Value> {
     let contributor_ids = row.strings("contributor_ids");
     let creator_id = row.opt_str("creator_id");

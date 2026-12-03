@@ -46,7 +46,7 @@ async fn run_housekeeping() {
     }
 }
 
-/// Listens like `Bun.serve`: on every address of the machine, IPv6 and IPv4,
+/// Listens on every address of the machine, IPv6 and IPv4,
 /// through one socket (an IPv4 client's address reads as IPv4, see `app.rs`).
 fn listen_on_both(port: u16) -> std::io::Result<TcpListener> {
     use socket2::{Domain, Protocol, Socket, Type};
@@ -115,7 +115,7 @@ async fn run() -> Result<(), AppError> {
                     let app = app.clone();
                     async move {
                         // A request that has started is handled to its end even when its client
-                        // goes away, as in Bun: hyper drops this future then, and a handler cut
+                        // goes away: hyper drops this future then, and a handler cut
                         // off between a write and what must follow it (the re-check of open
                         // sockets, the bookkeeping of a save) would leave the two apart.
                         let handled = tokio::spawn(async move { handle(&app, request, peer).await });

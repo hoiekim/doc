@@ -3,46 +3,37 @@
 //! It speaks discovery, the authorization-code flow with PKCE, EdDSA JWT
 //! verification against the provider's JWKS, refresh, revocation, signed
 //! event tokens and the logout URL. `sso.rs` and `routes/sso.rs` are its only
-//! callers, and they branch on the class of every failure, so each `throw` of
-//! the TypeScript client it was ported from lands here in the same
-//! [`AuthError`] variant with the same message, and the checks run in the same
-//! order. `tests/fixtures/auth-client.json` records what that client did.
+//! callers, and they branch on the class of every failure, so each failure
+//! keeps its [`AuthError`] variant and its message, and the checks keep their
+//! order. `tests/fixtures/auth-client.json` pins all three.
 //!
-//! What is left out, because the server never calls it: `introspect` (app
-//! passwords and API keys) with its cache, and `forget`, which only drops
-//! entries of that cache. `readEvent` calls `forget` at its end in the
-//! TypeScript; with no cache there is nothing for it to do here.
-//! `verifyAccessToken` is private: the server only reaches it through
+//! There is no token introspection (app passwords and API keys): the server
+//! never calls it. Access tokens are verified only inside
 //! [`AuthClient::finish_login`] and [`AuthClient::refresh`].
 //!
 //! # Shared state
 //!
-//! The TypeScript keeps the discovery document and the key set behind
-//! promises that every concurrent caller awaits. A promise keeps running when
-//! the request that started it goes away, so the equivalent here is a spawned
-//! task whose outcome is published on a `watch` channel: one fetch serves all
-//! callers, all of them see the same failure, and a caller that is dropped
-//! midway (a browser that disconnects) neither stalls the fetch for the
-//! others nor leaves the state stuck.
+//! The discovery document and the key set are fetched once for every
+//! concurrent caller. The fetch is a spawned task whose outcome is published
+//! on a `watch` channel, so it keeps running when the request that started it
+//! goes away: one fetch serves all callers, all of them see the same failure,
+//! and a caller that is dropped midway (a browser that disconnects) neither
+//! stalls the fetch for the others nor leaves the state stuck.
 //!
-//! # Where this knowingly differs from the TypeScript
+//! # Where this knowingly differs from JavaScript
 //!
 //! - JSON is read with [`parse_json`], which is `serde_json`: unlike
 //!   `JSON.parse` it refuses lone surrogate escapes (`"\ud800"`), numbers
 //!   beyond the range of a double (`1e999`, which JavaScript reads as
 //!   `Infinity`) and nesting deeper than 128 levels. A token, cookie or
 //!   provider answer containing one of these is malformed here.
-//! - `error.slice(0, 64)` on the callback's `error` parameter can cut a
-//!   surrogate pair in half in JavaScript; a Rust string cannot hold half a
-//!   pair, so the pair is kept whole (65 units).
-//! - Bun's `fetch` also reads `file:`, `data:`, `blob:` and `s3:` URLs and
-//!   decompresses answers; this client only speaks plain `http:` and `https:`
+//! - Unlike `fetch`, this client only speaks plain `http:` and `https:`
 //!   (anything else is "auth is unreachable") and neither offers nor undoes
-//!   compression. It sends no `User-Agent` or `Accept-Encoding` header, where
-//!   Bun sends `Bun/<version>` and `gzip, deflate, br, zstd`.
-//! - Where the TypeScript fails with an engine-made `TypeError` (see
-//!   [`NOT_A_STRING`], [`NOT_ITERABLE`] and [`INVALID_URL`]), the message here
-//!   is the one Bun 1.4.4 gives when it runs the source file.
+//!   compression. It sends no `User-Agent` or `Accept-Encoding` header.
+//! - A few failures carry the message of the `TypeError` a JavaScript engine
+//!   (JavaScriptCore) throws for the same mistake: see [`NOT_A_STRING`],
+//!   [`NOT_ITERABLE`] and [`INVALID_URL`]. They are kept as they are: they are
+//!   logged, and `tests/fixtures/auth-client.json` pins them.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -72,21 +63,21 @@ const JWKS_TTL_MS: f64 = 3_600_000.0;
 const JWKS_MIN_INTERVAL_MS: f64 = 30_000.0;
 const COOKIE_ATTRIBUTES: &str = "Path=/; Secure; HttpOnly; SameSite=Lax";
 
-/// The message of the `TypeError` that `new URL(value)` throws in Bun.
+/// The message of the `TypeError` that `new URL(value)` throws in JavaScript.
 const INVALID_URL: &str = "Invalid URL";
 
-/// The message of the `TypeError` thrown by `viaBackChannel` when the
-/// discovery document's `revocation_endpoint` is not a string and a
-/// back-channel URL is set: `endpoint.startsWith` is then not a function.
-/// The engine quotes the source, so this is the text Bun gives for the
-/// TypeScript file as it is written.
+/// The message for a discovery document whose `revocation_endpoint` is not a
+/// string when a back-channel URL is set: the `TypeError` of calling
+/// `endpoint.startsWith` on such a value, with the source quoted the way
+/// JavaScriptCore quotes it. Kept as is (see the module comment).
 const NOT_A_STRING: &str =
     "endpoint.startsWith is not a function. (In 'endpoint.startsWith(`${issuerBase}/`)', 'endpoint.startsWith' is undefined)";
 
-/// The message of the `TypeError` thrown by `readEvent` for an event whose
-/// type is the name of a property every JavaScript object inherits
-/// ([`INHERITED_NAMES`]): `EVENT_FIELDS[type]` is then that property instead
-/// of `undefined`, and the `for … of` over it fails.
+/// The message of [`AuthClient::read_event`] for an event whose type is the
+/// name of a property every JavaScript object inherits ([`INHERITED_NAMES`]):
+/// the `TypeError` of a `for … of` over that inherited property, which a
+/// JavaScript object literal keyed by event type finds where an unknown type
+/// finds `undefined`. Kept as is (see the module comment).
 const NOT_ITERABLE: &str = "{} is not iterable";
 
 /// The own property names of `Object.prototype`.
@@ -107,7 +98,7 @@ const INHERITED_NAMES: [&str; 12] = [
 
 type Json = Map<String, Value>;
 
-/// The settings of `createAuthClient`, without `fetch` and `now`.
+/// The settings of [`AuthClient::new`].
 #[derive(Debug, Clone, Default)]
 pub struct AuthClientOptions {
     /// The issuer URL, exactly as tokens carry it in `iss`.
@@ -122,7 +113,7 @@ pub struct AuthClientOptions {
     pub audience: Option<String>,
 }
 
-/// One variant per error class of the TypeScript.
+/// One variant per class of failure; callers branch on it.
 #[derive(Debug, Clone, PartialEq)]
 pub enum AuthError {
     /// The provider refused a code or refresh token: end the session.
@@ -136,7 +127,7 @@ pub enum AuthError {
     /// `authorization_error`, `missing_code`; `error` is the provider's
     /// `error` parameter for `authorization_error`.
     Login { code: &'static str, error: Option<String> },
-    /// A plain `Error` in the TypeScript: misconfiguration, a refusing provider, an engine-made `TypeError`.
+    /// Anything else: misconfiguration, a refusing provider, a `TypeError` message (see the module comment).
     Other(String),
 }
 
@@ -255,8 +246,8 @@ pub struct StartedLogin {
 
 /// The fields of the discovery document this client reads. The three
 /// required endpoints are known to be strings; the optional ones are kept as
-/// the provider wrote them, because the TypeScript only tests their
-/// truthiness before using them.
+/// the provider wrote them, because only their truthiness is tested before
+/// they are used.
 #[derive(Debug)]
 struct Discovery {
     authorization_endpoint: String,
@@ -276,7 +267,7 @@ struct Slot<T> {
 }
 
 struct State {
-    /// `discovery` of the TypeScript: the pending or fulfilled promise.
+    /// The discovery document: the fetch in flight, or its result.
     discovery: Option<Slot<Arc<Discovery>>>,
     /// The provider's public keys by `kid`, as the 32 bytes of each JWK's `x`.
     keys: HashMap<String, [u8; 32]>,
@@ -344,7 +335,7 @@ async fn settled<T: Clone>(mut outcome: watch::Receiver<Outcome<T>>) -> Result<T
 type Form<'a> = &'a [(&'a str, &'a str)];
 
 impl AuthClient {
-    /// `createAuthClient(options)`: `Err` carries the message `checkOptions` throws.
+    /// `Err` carries the message of the first problem with the options.
     pub fn new(options: AuthClientOptions) -> Result<AuthClient, String> {
         // `Date.now`: whole milliseconds since the epoch.
         Self::with_clock(options, || SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_millis() as f64))
@@ -353,8 +344,8 @@ impl AuthClient {
     /// The same with the `now` option: `clock` returns milliseconds since the epoch. For tests.
     pub fn with_clock(options: AuthClientOptions, clock: impl Fn() -> f64 + Send + Sync + 'static) -> Result<AuthClient, String> {
         check_options(&options)?;
-        // `redirect: "manual"` and `AbortSignal.timeout(TIMEOUT_MS)`: the
-        // timeout covers the whole call, the reading of the body included.
+        // Redirects are not followed, and the timeout covers the whole call,
+        // the reading of the body included.
         let http = crate::http::https_client()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_millis(TIMEOUT_MS))
@@ -384,8 +375,8 @@ impl AuthClient {
         })
     }
 
-    /// `startLogin(req, options)`: where to send the browser, and the cookie
-    /// that carries what was asked of the sign-in to the callback.
+    /// Where to send the browser, and the cookie that carries what was asked
+    /// of the sign-in to the callback.
     pub async fn start_login(&self, options: StartLoginOptions) -> Result<StartedLogin, AuthError> {
         let inner = &self.inner;
         let discovery = inner.discover().await?;
@@ -442,13 +433,13 @@ impl AuthClient {
         })
     }
 
-    /// `finishLogin(req)`. `cookie_header` is the request's `Cookie` header;
-    /// `query` is `new URL(req.url).searchParams`, decoded, in order.
+    /// Completes a sign-in at the callback. `cookie_header` is the request's `Cookie` header;
+    /// `query` is the request's query parameters, decoded, in order.
     pub async fn finish_login(&self, cookie_header: Option<&str>, query: &[(String, String)]) -> Result<Login, AuthError> {
         let inner = &self.inner;
         // Read leniently: a browser, or an attacker, can send anything. A
         // value that is base64url but not a JSON object is a malformed
-        // segment (`parseSegment` throws); every other shape is no cookie.
+        // segment ([`parse_segment`] fails); every other shape is no cookie.
         let saved = match read_cookie(cookie_header, LOGIN_COOKIE) {
             Some(raw) if is_base64url(raw) => parse_segment(raw)?,
             _ => Json::new(),
@@ -531,7 +522,7 @@ impl AuthClient {
         })
     }
 
-    /// `refresh(refreshToken)`: asks the provider about the user again.
+    /// Asks the provider about the user again.
     pub async fn refresh(&self, refresh_token: &str) -> Result<Refreshed, AuthError> {
         let inner = &self.inner;
         let answer = inner.token_request(&[("grant_type", "refresh_token"), ("refresh_token", refresh_token)]).await?;
@@ -546,7 +537,7 @@ impl AuthClient {
         })
     }
 
-    /// `revoke(refreshToken)`.
+    /// Revokes a refresh token.
     pub async fn revoke(&self, refresh_token: &str) -> Result<(), AuthError> {
         let inner = &self.inner;
         let discovery = inner.discover().await?;
@@ -571,7 +562,7 @@ impl AuthClient {
         Ok(())
     }
 
-    /// `readEvent(body)`: verifies a security event token and returns its one event.
+    /// Verifies a security event token and returns its one event.
     pub async fn read_event(&self, body: &str) -> Result<AuthEvent, AuthError> {
         let inner = &self.inner;
         let set = inner.verify_jwt(js_trim(body), "secevent+jwt", &inner.audience, false).await?;
@@ -595,7 +586,7 @@ impl AuthClient {
             "access.changed" | "user.disabled" | "user.deleted" => &["sub"],
             "invite.accepted" => &["invite", "sub"],
             "credential.revoked" => &["sub", "id"],
-            // `EVENT_FIELDS` is an object literal, so these names find what it inherits.
+            // A JavaScript object literal inherits these names: see `NOT_ITERABLE`.
             name if INHERITED_NAMES.contains(&name) => return Err(other(NOT_ITERABLE)),
             _ => return Ok(event),
         };
@@ -622,7 +613,7 @@ impl AuthClient {
         Ok(event)
     }
 
-    /// `logoutUrl(postLogoutRedirect)`: where the browser ends the provider's own session.
+    /// Where the browser ends the provider's own session.
     pub async fn logout_url(&self, post_logout_redirect: Option<&str>) -> Result<String, AuthError> {
         let inner = &self.inner;
         let discovery = inner.discover().await?;
@@ -662,7 +653,7 @@ impl Inner {
         endpoint.to_string()
     }
 
-    /// `call(url, init)`: a GET, or a form POST when `form` is given.
+    /// A GET, or a form POST when `form` is given.
     /// Whatever keeps an answer from arriving (a URL `fetch` refuses, the
     /// network, the timeout) is "auth is unreachable"; a 5xx answer is
     /// unavailable too. Redirects are not followed.
@@ -700,8 +691,8 @@ impl Inner {
         Ok(res)
     }
 
-    /// `readJson(res)`: the body as a JSON object. `res.json()` decodes the
-    /// bytes as UTF-8 the way browsers do: invalid sequences become U+FFFD
+    /// The body as a JSON object. The bytes are decoded as UTF-8 the way
+    /// browsers decode them (`res.json()`): invalid sequences become U+FFFD
     /// and a leading byte order mark is dropped.
     async fn read_json(&self, res: reqwest::Response) -> Result<Json, AuthError> {
         let status = res.status().as_u16();
@@ -715,9 +706,9 @@ impl Inner {
         Err(unavailable(format!("auth answered {status} with a malformed body")))
     }
 
-    /// `discover()`: the discovery document, fetched once and shared by
-    /// concurrent callers. A failed fetch is forgotten before its callers
-    /// see the failure, so the next call tries again.
+    /// The discovery document, fetched once and shared by concurrent
+    /// callers. A failed fetch is forgotten before its callers see the
+    /// failure, so the next call tries again.
     async fn discover(self: &Arc<Self>) -> Result<Arc<Discovery>, AuthError> {
         let outcome = {
             let mut state = self.state();
@@ -775,9 +766,9 @@ impl Inner {
         }))
     }
 
-    /// `post(endpoint, params)` with `authenticate`: a form post carrying the
-    /// client's credentials. RFC 6749 §2.3.1: each part is form-encoded
-    /// before Basic encoding. A public client names itself in the body.
+    /// A form post carrying the client's credentials. RFC 6749 §2.3.1: each
+    /// part is form-encoded before Basic encoding. A public client names
+    /// itself in the body.
     async fn post(&self, endpoint: &str, params: Form<'_>) -> Result<reqwest::Response, AuthError> {
         // The serializer is not `Sync`, so it is done with before anything is awaited.
         let request = {
@@ -798,8 +789,8 @@ impl Inner {
         self.call(&self.via_back_channel(endpoint), Some(request)).await
     }
 
-    /// `tokenRequest(params)`. The body is read before the status is looked
-    /// at, so a refusal without a JSON object is a malformed answer.
+    /// A request to the token endpoint. The body is read before the status
+    /// is looked at, so a refusal without a JSON object is a malformed answer.
     async fn token_request(self: &Arc<Self>, params: Form<'_>) -> Result<Json, AuthError> {
         let discovery = self.discover().await?;
         let res = self.post(&discovery.token_endpoint, params).await?;
@@ -817,10 +808,10 @@ impl Inner {
         Err(other(format!("the token endpoint refused the request ({})", error_code(&answer, status.as_u16()))))
     }
 
-    /// `loadKeys()`: starts a fetch of the key set, or joins the one in
-    /// flight. `None` is the `Promise.resolve()` of the TypeScript: the last
-    /// attempt, successful or not, is less than 30 s old. Without this floor,
-    /// tokens with made-up kids could make every request fetch.
+    /// Starts a fetch of the key set, or joins the one in flight. `None`
+    /// means there is nothing to wait for: the last attempt, successful or
+    /// not, is less than 30 s old. Without this floor, tokens with made-up
+    /// kids could make every request fetch.
     fn load_keys(self: &Arc<Self>) -> Option<watch::Receiver<Outcome<()>>> {
         let mut state = self.state();
         if let Some(slot) = &state.keys_loading {
@@ -840,7 +831,7 @@ impl Inner {
             let result = inner.fetch_keys().await;
             let result = {
                 let mut state = inner.state();
-                // `finally { keysLoading = undefined }`, before the callers go on.
+                // The slot is emptied whatever the outcome, before the callers go on.
                 state.keys_loading = None;
                 result.map(|keys| {
                     state.keys = keys;
@@ -869,7 +860,7 @@ impl Inner {
         Ok(keys)
     }
 
-    /// `keyFor(kid)`. The keys are refreshed when they are an hour old or
+    /// The key for a kid. The keys are refreshed when they are an hour old or
     /// the kid is unknown. While the provider is unreachable the keys already
     /// held keep verifying; any other failure of the fetch (a discovery
     /// document that is refused) is the caller's.
@@ -892,8 +883,7 @@ impl Inner {
         self.state().keys.get(kid).copied().ok_or_else(|| invalid_token("signed with an unknown key"))
     }
 
-    /// `verifyJwt(token, typ, aud, checkExp)`: the payload of a token this
-    /// provider signed for `aud`.
+    /// The payload of a token this provider signed for `aud`.
     async fn verify_jwt(self: &Arc<Self>, token: &str, typ: &str, aud: &str, check_exp: bool) -> Result<Json, AuthError> {
         let parts: Vec<&str> = token.split('.').collect();
         let &[h, p, s] = parts.as_slice() else {
@@ -963,7 +953,7 @@ impl Inner {
 
 const LOOPBACK: [&str; 3] = ["localhost", "127.0.0.1", "[::1]"];
 
-/// `checkOptions(o)`: the message of the first problem.
+/// The message of the first problem with the options.
 fn check_options(o: &AuthClientOptions) -> Result<(), String> {
     // `url.search` and `url.hash` are empty for a bare "?" or "#".
     let has_query_or_fragment =
@@ -1005,10 +995,9 @@ fn parse_url(value: &str, name: &str) -> Result<Url, String> {
     Url::parse(value).map_err(|_| format!("{name} must be an absolute URL"))
 }
 
-/// `importKey(jwk)`: the kid and the 32 bytes of an Ed25519 signing key, or
-/// `None` for anything else. Like `createPublicKey`, this takes any 32 bytes:
-/// a key that is not a point of the curve is kept, and no signature verifies
-/// against it.
+/// The kid and the 32 bytes of an Ed25519 signing key in a JWK, or `None`
+/// for anything else. Any 32 bytes are taken: a key that is not a point of
+/// the curve is kept, and no signature verifies against it.
 fn import_key(jwk: &Value) -> Option<(String, [u8; 32])> {
     let jwk = jwk.as_object()?;
     if jwk.get("kty").and_then(Value::as_str) != Some("OKP") || jwk.get("crv").and_then(Value::as_str) != Some("Ed25519") {
@@ -1026,10 +1015,9 @@ fn import_key(jwk: &Value) -> Option<(String, [u8; 32])> {
     Some((kid.clone(), key))
 }
 
-/// `crypto.verify(null, message, key, signature)` for Ed25519, as BoringSSL
-/// does it and as `VerifyingKey::verify` (not `verify_strict`) does: `s` must
-/// be below the group order and the recomputed `R` must equal the
-/// signature's bytes; keys of small order are not refused.
+/// Ed25519 verification as `VerifyingKey::verify` (not `verify_strict`) does
+/// it: `s` must be below the group order and the recomputed `R` must equal
+/// the signature's bytes; keys of small order are not refused.
 fn verify_ed25519(key: &[u8; 32], message: &[u8], signature: &[u8]) -> bool {
     let Ok(signature) = <[u8; 64]>::try_from(signature) else {
         return false;
@@ -1045,12 +1033,13 @@ fn is_base64url(text: &str) -> bool {
     !text.is_empty() && text.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
-/// `Buffer.from(text, "base64url")` as Bun decodes it: it never fails. Both
-/// alphabets are read, decoding stops at the first `=`, every other
-/// character is skipped, a dangling last character is ignored and so are the
-/// bits of the last character that do not fill a byte. Bun looks only at the
-/// low byte of each UTF-16 code unit (so `Ł`, U+0141, reads as `A`), and so
-/// does this. The same decoder reads the `x` of a JWK.
+/// Decodes base64url leniently: it never fails. Both alphabets are read,
+/// decoding stops at the first `=`, every other character is skipped, a
+/// dangling last character is ignored and so are the bits of the last
+/// character that do not fill a byte. Only the low byte of each UTF-16 code
+/// unit is looked at (so `Ł`, U+0141, reads as `A`). Kept this lenient on
+/// purpose; `tests/fixtures/auth-client.json` pins it. The same decoder reads
+/// the `x` of a JWK.
 fn decode_base64url(text: &str) -> Vec<u8> {
     let mut out = Vec::with_capacity(text.len() / 4 * 3 + 2);
     let mut bits = 0u32;
@@ -1081,9 +1070,8 @@ fn decode_base64url(text: &str) -> Vec<u8> {
     out
 }
 
-/// `parseSegment(segment)`: a base64url segment holding a JSON object.
-/// `Buffer.toString("utf8")` replaces invalid sequences with U+FFFD and
-/// keeps a byte order mark, which `JSON.parse` then refuses.
+/// A base64url segment holding a JSON object. Invalid UTF-8 becomes U+FFFD,
+/// and a byte order mark is kept, which the JSON parser then refuses.
 fn parse_segment(segment: &str) -> Result<Json, AuthError> {
     let bytes = decode_base64url(segment);
     match parse_json(String::from_utf8_lossy(&bytes).as_bytes()) {
@@ -1092,7 +1080,7 @@ fn parse_segment(segment: &str) -> Result<Json, AuthError> {
     }
 }
 
-/// `readCookie(header, name)`: the value of the first cookie with that name.
+/// The value of the first cookie with that name.
 fn read_cookie<'a>(header: Option<&'a str>, name: &str) -> Option<&'a str> {
     header.unwrap_or("").split(';').find_map(|part| {
         let (key, value) = part.split_once('=')?;
@@ -1100,7 +1088,7 @@ fn read_cookie<'a>(header: Option<&'a str>, name: &str) -> Option<&'a str> {
     })
 }
 
-/// `isLocalPath(path)`: a path on the app's own origin. URL parsers drop
+/// Whether `path` is a path on the app's own origin. URL parsers drop
 /// tabs and newlines and read a backslash as a slash, so "/\t/evil.example"
 /// would lead off-site: any control character, space or backslash is
 /// refused, and the path must still resolve to the same origin.
@@ -1117,12 +1105,12 @@ fn is_local_path(path: &str) -> bool {
     base.join(path).is_ok_and(|url| url.origin().ascii_serialization() == "https://app.invalid")
 }
 
-/// `timingSafeEqual` over the SHA-256 digests of both strings.
+/// A constant-time comparison of the SHA-256 digests of both strings.
 fn same_digest(a: &str, b: &str) -> bool {
     Sha256::digest(a.as_bytes()).as_slice().ct_eq(Sha256::digest(b.as_bytes()).as_slice()).into()
 }
 
-/// `randomBytes(32).toString("base64url")`.
+/// 32 random bytes, in base64url without padding.
 fn random() -> String {
     let mut bytes = [0u8; 32];
     rand::rngs::OsRng.fill_bytes(&mut bytes);
@@ -1134,7 +1122,7 @@ fn form_encode(s: &str) -> String {
     encode_uri_component(s).replace("%20", "+")
 }
 
-/// `errorCode(answer, res)`: the provider's error code when it is safe to
+/// The provider's error code when it is safe to
 /// show (`/^[\w.-]{1,64}$/`, where `\w` is ASCII only), else the status.
 fn error_code(answer: &Json, status: u16) -> String {
     match answer.get("error") {
@@ -1193,9 +1181,9 @@ mod tests {
         .unwrap()
     }
 
-    /// `fixtures/auth-client.json` records what `Buffer.from(input, "base64url")` gives in Bun.
+    /// `fixtures/auth-client.json` holds the bytes each input decodes to.
     #[test]
-    fn base64url_is_decoded_as_bun_decodes_it() {
+    fn base64url_is_decoded_leniently() {
         let fixture = parse_json(include_bytes!("../tests/fixtures/auth-client.json")).unwrap();
         let cases = fixture["base64url"].as_array().unwrap();
         assert!(cases.len() > 25);
@@ -1222,9 +1210,10 @@ mod tests {
         assert_eq!(without.inner.via_back_channel("https://auth.example.test/oauth/token"), "https://auth.example.test/oauth/token");
     }
 
-    /// The bytes, and the code points `Buffer.toString("utf8")` gives for them in Bun.
+    /// The bytes, and the code points they decode to: one U+FFFD for each
+    /// maximal invalid subsequence, as the WHATWG UTF-8 decoder (`TextDecoder`) gives.
     #[test]
-    fn invalid_utf8_is_replaced_as_bun_replaces_it() {
+    fn invalid_utf8_is_replaced_per_maximal_subpart() {
         let bytes = [
             0x61, 0xff, 0x62, 0xc3, 0x63, 0xe2, 0x82, 0x64, 0xf0, 0x9f, 0x98, 0x65, 0xed, 0xa0, 0x80, 0x66, 0xf8, 0x88, 0x80, 0x80, 0x80,
             0x67, 0xc0, 0xaf, 0x68, 0xe0, 0x80, 0xaf, 0x69, 0xf4, 0x90, 0x80, 0x80,

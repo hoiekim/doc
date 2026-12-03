@@ -42,7 +42,8 @@ fn app_csp() -> String {
 /// Other pages (the drawing editor frame) always run sandboxed, even when opened directly.
 const FRAME_CSP: &str = "sandbox allow-scripts allow-popups allow-downloads; frame-ancestors 'self'";
 
-/// The content type Bun gives a file by its extension.
+/// The content type of a file by its extension. The table is pinned by
+/// `src/api-tests/harness/header-policy.ts`.
 fn content_type(path: &Path) -> &'static str {
     match path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase().as_str() {
         "html" | "htm" => "text/html;charset=utf-8",
@@ -103,9 +104,8 @@ async fn file_size(path: &Path) -> Option<u64> {
     }
 }
 
-/// A response for a file, as `new Response(Bun.file(path), { headers })` gives:
-/// its content type by extension unless the headers set one, its length, and
-/// a single byte range when asked for one.
+/// A response for a file: its content type by extension unless the headers
+/// set one, its length, and a single byte range when asked for one.
 async fn file_response(request: &HeaderMap, path: PathBuf, size: u64, headers: &[(&str, &str)]) -> Response<Body> {
     let object = StoredObject { size, source: Source::File(path.clone()) };
     let range = match header(request, "range").map(|value| parse_range(&value, size)) {

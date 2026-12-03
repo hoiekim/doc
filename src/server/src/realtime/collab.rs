@@ -1,10 +1,8 @@
 //! The open pages and their editors.
 //!
-//! The original ran on one thread and leaned on it: whatever happened between
-//! two awaits happened at once. Here a session's state sits behind a mutex
-//! that is never held across an await, so the same stretches stay atomic, and
-//! saves take a second, asynchronous lock, which is what `while (this.saving)
-//! await this.saving` amounts to.
+//! A session's state sits behind a mutex that is never held across an await,
+//! so whatever happens between two awaits happens at once, and saves take a
+//! second, asynchronous lock, so that one save runs at a time.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -266,7 +264,7 @@ impl PageSession {
     }
 }
 
-/// A page's session while it loads and once it has: what the original keeps as a promise.
+/// A page's session while it loads and once it has.
 struct Slot {
     cell: OnceCell<std::result::Result<Option<Arc<PageSession>>, String>>,
 }
@@ -719,8 +717,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn colors_follow_the_original_hash() {
-        // `colorFor` of the original, evaluated in Bun for these ids.
+    fn colors_follow_a_hash_of_the_user_id() {
+        // `hash * 31 + unit` over the id's UTF-16 units, in 32-bit arithmetic:
+        // these values pin it, so a user's color does not change.
         assert_eq!(color_for(""), "#e5484d");
         assert_eq!(color_for("a"), PRESENCE_COLORS[97 % 8]);
         assert_eq!(color_for("ab"), PRESENCE_COLORS[(97 * 31 + 98) % 8]);

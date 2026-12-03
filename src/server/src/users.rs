@@ -89,7 +89,7 @@ pub fn iso_from_text(value: &str) -> Option<String> {
     Some(micros_to_iso(time.timestamp_micros()))
 }
 
-/// `imageUrl(name)`.
+/// The URL of a stored image, or null for none.
 pub fn image_url(name: Option<&str>) -> Value {
     match name {
         Some(name) if !name.is_empty() => Value::String(format!("/api/images/{name}")),
@@ -101,7 +101,7 @@ fn opt(value: &Option<String>) -> Value {
     value.clone().map_or(Value::Null, Value::String)
 }
 
-/// `toUser(row, viewerId)`: preferences are only shown to the user themselves
+/// A user as the API returns it. Preferences are only shown to the user themselves
 /// (`viewer_id` of `None` is "no viewer given", which shows them).
 pub fn to_user(row: &UserRow, viewer_id: Option<&str>) -> Map<String, Value> {
     let own = viewer_id.is_none_or(|viewer| viewer == row.id);
@@ -137,14 +137,14 @@ pub fn own_sso_fields(row: &UserRow, into: &mut Map<String, Value>) {
     }
 }
 
-/// `{ ...toUser(user, user.id), ...ownSsoFields(user) }`.
+/// The current user as the API returns it: [`to_user`] with [`own_sso_fields`].
 pub fn to_own_user(row: &UserRow) -> Value {
     let mut user = to_user(row, Some(&row.id));
     own_sso_fields(row, &mut user);
     Value::Object(user)
 }
 
-/// `toMember(row, viewerId)`.
+/// A member as the API lists it: [`to_user`] with `deactivatedAt`.
 pub fn to_member(row: &UserRow, viewer_id: &str) -> Map<String, Value> {
     let mut member = to_user(row, Some(viewer_id));
     member.insert("deactivatedAt".into(), opt(&row.deactivated_at));
@@ -187,7 +187,7 @@ fn argon2() -> Argon2<'static> {
 }
 
 fn hash_blocking(password: &str) -> std::result::Result<String, String> {
-    // Bun salts with 32 random bytes.
+    // 32 random bytes of salt, the length older stored hashes have; kept as is.
     let mut bytes = [0u8; 32];
     rand::RngCore::fill_bytes(&mut OsRng, &mut bytes);
     let salt = SaltString::encode_b64(&bytes).map_err(|e| e.to_string())?;
@@ -204,7 +204,8 @@ pub async fn hash_password(password: &str) -> Result<String> {
 }
 
 fn verify_blocking(password: &str, hash: &str) -> bool {
-    // The parameters come from the hash itself, so hashes written by `Bun.password` verify too.
+    // The parameters come from the hash itself, so stored hashes written with other
+    // parameters or salt lengths (older databases hold some) verify too.
     PasswordHash::new(hash).is_ok_and(|parsed| Argon2::default().verify_password(password.as_bytes(), &parsed).is_ok())
 }
 
