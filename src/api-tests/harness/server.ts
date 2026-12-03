@@ -189,7 +189,6 @@ export const startServer = async (options: StartOptions = {}): Promise<TestServe
     HOME: process.env.HOME,
     USER: process.env.USER,
     TZ: "UTC",
-    NODE_ENV: "test",
     PORT: String(port),
     APP_URL: "http://doc.test",
     DATABASE_URL: databaseUrl,
