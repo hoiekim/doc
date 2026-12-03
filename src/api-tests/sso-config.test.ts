@@ -1,5 +1,5 @@
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
-import { startServer, type TestServer } from "./harness";
+import { checkedFetch, startServer, type TestServer } from "./harness";
 import { finishLogin, logged, signIn, startFakeProvider, startLogin, type FakeProvider, type Person } from "./harness/oidc";
 
 /*
@@ -153,7 +153,7 @@ describe("starting with single sign-on settings that are wrong", () => {
     expect(await server.exited).toBe(1);
     const tables = await server.sql`SELECT table_name FROM information_schema.tables WHERE table_schema = 'public'`;
     expect([...tables]).toEqual([]);
-    expect(await fetch(`${server.base}/api/health`).then(
+    expect(await checkedFetch(`${server.base}/api/health`).then(
       () => "answered",
       () => "refused",
     )).toBe("refused");

@@ -9,6 +9,7 @@ import { existsSync } from "node:fs";
 import net from "node:net";
 import path from "node:path";
 import type { ApiResponse, Client } from "./client";
+import { appUrlOf, guardAnswer } from "./contract";
 import type { TestServer } from "./server";
 import type { ReceivedMail } from "./smtp";
 
@@ -180,6 +181,7 @@ export interface RawResponse {
  * One request written to a socket as it is, for what `fetch` would tidy up
  * first (dot segments in the path, a missing `Host`). `head` is the request
  * line and headers without the final blank line; `Connection: close` is added.
+ * The answer is held to the server's header policy, as `Client` holds its own.
  */
 export const rawRequest = (port: number, head: string, body = ""): Promise<RawResponse> =>
   new Promise((resolve, reject) => {
@@ -197,7 +199,15 @@ export const rawRequest = (port: number, head: string, body = ""): Promise<RawRe
         const colon = line.indexOf(":");
         if (colon > 0) headers[line.slice(0, colon).trim().toLowerCase()] = line.slice(colon + 1).trim();
       }
-      resolve({ status: Number(statusLine!.split(" ")[1]), headers, body: text.slice(split + 4) });
+      const status = Number(statusLine!.split(" ")[1]);
+      const [method = "", target = ""] = head.split(/\r?\n/)[0]!.split(" ");
+      const setCookies = lines.filter((line) => /^set-cookie:/i.test(line)).map((line) => line.slice(line.indexOf(":") + 1).trim());
+      try {
+        guardAnswer({ method, path: target, status, headers, setCookies, appUrl: appUrlOf(`http://localhost:${port}`) });
+      } catch (error) {
+        return reject(error);
+      }
+      resolve({ status, headers, body: text.slice(split + 4) });
     });
     socket.write(`${head}\r\nConnection: close\r\n\r\n${body}`);
   });

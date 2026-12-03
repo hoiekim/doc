@@ -8,6 +8,7 @@
  * but never import the server's own code.
  */
 export { Client, uniqueIp, type ApiResponse, type ClientOptions } from "./client";
+export { checkedFetch, guardResponse, HeaderPolicyError, type GuardOptions } from "./contract";
 export { databaseUrl, doc, sql, startServer, STATIC_FILES, until, type StartOptions, type TestServer } from "./server";
 export { startFakeSmtp, type FakeSmtp, type FakeSmtpOptions, type ReceivedMail } from "./smtp";
 export { connect, type ConnectOptions, type Message, type Socket } from "./ws";

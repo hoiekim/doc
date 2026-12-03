@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { connect, doc, startServer, type Client, type Socket, type TestServer } from "./harness";
+import { rawRequest } from "./harness/raw-http";
 import {
   EMPTY_DOC,
   ERRORS,
@@ -85,6 +86,15 @@ describe("opening the socket", () => {
     expect(unknown.status).toBe(401);
     expect(await unknown.json()).toEqual({ error: { code: "unauthorized", message: "Sign in required" } });
     await expect(connect(stranger)).rejects.toThrow();
+  });
+
+  test("the handshake is answered 101 with the upgrade's own headers", async () => {
+    // `connect` cannot see the handshake's answer; a raw one is held to the header policy (its `upgrade` kind).
+    const lines = Object.entries({ Host: `localhost:${t.port}`, Cookie: owner.cookieHeader(), "X-Forwarded-For": owner.ip, ...handshake() });
+    const answer = await rawRequest(t.port, ["GET /api/ws HTTP/1.1", ...lines.map(([name, value]) => `${name}: ${value}`)].join("\n"));
+    expect(answer.status).toBe(101);
+    // The accept key RFC 6455 §1.3 derives from this request's key.
+    expect(answer.headers["sec-websocket-accept"]).toBe("s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
   });
 
   test("a request that is not a WebSocket handshake is answered 400", async () => {

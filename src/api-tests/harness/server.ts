@@ -3,6 +3,7 @@ import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, wr
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { Client, type ClientOptions } from "./client";
+import { guardResponse, isPreloaded, registerServer, unregisterServer } from "./contract";
 import { startFakeSmtp, type FakeSmtp, type ReceivedMail } from "./smtp";
 
 const repoRoot = path.resolve(import.meta.dir, "..", "..", "..");
@@ -174,6 +175,9 @@ const collect = async (stream: ReadableStream<Uint8Array> | null | undefined, in
  * `X-Forwarded-For`.
  */
 export const startServer = async (options: StartOptions = {}): Promise<TestServer> => {
+  if (!isPreloaded()) {
+    throw new Error("src/api-tests/harness/preload.ts is not loaded, so contract violations would go unnoticed: run bun test from the repository root, where bunfig.toml loads it");
+  }
   const prepared = await prepare();
   const connection = sql();
   if (!options.keepDatabase) {
@@ -205,6 +209,8 @@ export const startServer = async (options: StartOptions = {}): Promise<TestServe
     ...options.env,
   };
   for (const [name, value] of Object.entries(defaults)) if (value !== undefined) env[name] = value;
+  // The cookie's `Secure` follows APP_URL (config.rs): the header policy needs to know it.
+  registerServer(port, env.APP_URL || `http://localhost:${port}`);
 
   const logs: string[] = [];
   const proc = Bun.spawn(options.withoutStatic ? prepared.cmdWithoutStatic : prepared.cmd, {
@@ -283,6 +289,7 @@ export const startServer = async (options: StartOptions = {}): Promise<TestServe
     async close() {
       await server.stop();
       running.delete(server);
+      unregisterServer(port);
       if (!options.smtp) await smtp.stop();
       rmSync(storageDir, { recursive: true, force: true });
     },
@@ -296,6 +303,7 @@ export const startServer = async (options: StartOptions = {}): Promise<TestServe
   for (;;) {
     const res = await fetch(`${base}/api/health`).catch(() => null);
     if (res?.ok) {
+      guardResponse(res, { url: `${base}/api/health` });
       await res.body?.cancel();
       return server;
     }

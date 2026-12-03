@@ -1,4 +1,5 @@
 import net from "node:net";
+import { appUrlOf, guardAnswer, type GuardOptions } from "./contract";
 
 export interface RawResponse {
   status: number;
@@ -16,10 +17,11 @@ export interface RawResponse {
  * `Content-Length` with no body behind it).
  *
  * `head` is the request line and headers, lines separated by `\n` (sent as
- * CRLF), without the final blank line; `Connection: close` is added.
+ * CRLF), without the final blank line; `Connection: close` is added. The
+ * answer is held to the server's header policy, as `Client` holds its own.
  */
-export const rawRequest = (port: number, head: string, body: Uint8Array | string = "", timeoutMs = 5000): Promise<RawResponse> =>
-  new Promise((resolve, reject) => {
+export const rawRequest = (port: number, head: string, body: Uint8Array | string = "", timeoutMs = 5000, options: GuardOptions = {}): Promise<RawResponse> =>
+  new Promise<RawResponse>((resolve, reject) => {
     const socket = net.connect(port, "localhost");
     const chunks: Buffer[] = [];
     let done = false;
@@ -54,6 +56,13 @@ export const rawRequest = (port: number, head: string, body: Uint8Array | string
           at = lineEnd + 2 + size + 2;
         }
         payload = decoded;
+      }
+      const [method = "", target = ""] = head.split("\n")[0]!.split(" ");
+      const setCookies = lines.filter((line) => /^set-cookie:/i.test(line)).map((line) => line.slice(line.indexOf(":") + 1).trim());
+      try {
+        guardAnswer({ method, path: target, status, headers, setCookies, appUrl: appUrlOf(`http://localhost:${port}`) }, options);
+      } catch (error) {
+        return reject(error);
       }
       resolve({ status, headers, body: Buffer.from(payload, "latin1").toString("utf8"), raw });
     };
