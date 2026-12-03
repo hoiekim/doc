@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
-import type { SessionInfo } from "common/api-types";
+import type { SessionInfo } from "client/common/api-types";
 import { api } from "../../api";
 import { useApp } from "../../store";
 import { Avatar, Button, Field, Input, Spinner, errorMessage, timeAgo, useToast } from "../../components/ui";

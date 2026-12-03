@@ -1,3 +1,5 @@
+import { appUrlOf, guardAnswer, type GuardOptions } from "./contract";
+
 export interface ApiResponse<T = any> {
   status: number;
   /** The parsed JSON body, or null when the body is empty or not JSON. */
@@ -66,16 +68,20 @@ export class Client {
   }
 
   /** A request to `/api<pathname>` with this client's cookies and address; redirects are not followed. */
-  async raw(method: string, pathname: string, init: RequestInit = {}): Promise<Response> {
-    return this.fetch(`/api${pathname}`, { ...init, method });
+  async raw(method: string, pathname: string, init: RequestInit = {}, options: GuardOptions = {}): Promise<Response> {
+    return this.fetch(`/api${pathname}`, { ...init, method }, options);
   }
 
-  /** A request to any path of the server (the static files live outside `/api`). */
-  async fetch(pathname: string, init: RequestInit = {}): Promise<Response> {
+  /**
+   * A request to any path of the server (the static files live outside `/api`). The answer is held to
+   * the server's header policy (header-policy.ts): one that breaks it throws, and fails the test.
+   */
+  async fetch(pathname: string, init: RequestInit = {}, options: GuardOptions = {}): Promise<Response> {
     const headers = new Headers(init.headers);
     if (this.cookies.size && !headers.has("cookie")) headers.set("cookie", this.cookieHeader());
     if (!headers.has("x-forwarded-for")) headers.set("x-forwarded-for", this.ip);
     const res = await fetch(`${this.base}${pathname}`, { ...init, headers, redirect: "manual" });
+    guardAnswer({ method: init.method ?? "GET", path: pathname, status: res.status, headers: res.headers, appUrl: appUrlOf(this.base) }, options);
     this.remember(res);
     return res;
   }

@@ -479,10 +479,10 @@ describe("sign-in, sessions and passwords", () => {
       expect(new Set(rows.map((row: any) => row.password_hash)).size).toBe(rows.length);
     });
 
-    test("hashes written elsewhere are accepted: by the Bun server, and by the reference argon2 with other parameters", async () => {
+    test("hashes written elsewhere are accepted: by Bun's own hasher, and by the reference argon2 with other parameters", async () => {
       const { user } = await t.addMember(owner, "imported@example.com");
       const hashes: [string, string][] = [
-        // Written by the Bun server (32-byte salt).
+        // Written by `Bun.password.hash` (32-byte salt), as older databases hold.
         ["owner-password", "$argon2id$v=19$m=19456,t=2,p=1$ClCH1ICJStT4M7HGUvCiFt9OYeiawcBgl44DmzvNi9c$1OG4jo9d7/S5E0Pk0Ux1y9X/jR7P13uM+LzoR8n3x7w"],
         // Written by the reference implementation (argon2-cffi): a 16-byte salt, and a UTF-8 password.
         ["pässwörd 🔑 密码", "$argon2id$v=19$m=19456,t=2,p=1$Ef1UalJfX7ag4+lPdcoB2Q$qXks+81ne/24XhgwySUidxsDijTQ+hgXjFB8JLy1uLU"],

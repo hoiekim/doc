@@ -1,10 +1,10 @@
-import { docToHtml } from "common/editor/html";
-import { cut, insertFragment, textToFragment, type Fragment } from "common/editor/fragment";
-import { markdownToDoc, looksLikeMarkdown } from "common/editor/markdown";
-import { isEmpty, selFrom, selTo, Transaction } from "common/editor/state";
-import { textBetween } from "common/editor/tokens";
-import { deleteSelection, setMark } from "common/editor/commands";
-import { $ } from "common/editor/resolved";
+import { docToHtml } from "client/common/editor/html";
+import { cut, insertFragment, textToFragment, type Fragment } from "client/common/editor/fragment";
+import { markdownToDoc, looksLikeMarkdown } from "client/common/editor/markdown";
+import { isEmpty, selFrom, selTo, Transaction } from "client/common/editor/state";
+import { textBetween } from "client/common/editor/tokens";
+import { deleteSelection, setMark } from "client/common/editor/commands";
+import { $ } from "client/common/editor/resolved";
 import type { Editor } from "./editor";
 import { HtmlParser } from "./parse-html";
 

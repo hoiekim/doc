@@ -1,7 +1,7 @@
-import { sameAttrs, sameMarks, type Mark, type Node } from "common/editor/model";
-import type { Schema } from "common/editor/schema";
-import { applyTransaction, Transaction, type EditorState, type Selection } from "common/editor/state";
-import { nodeSize } from "common/editor/tokens";
+import { sameAttrs, sameMarks, type Mark, type Node } from "client/common/editor/model";
+import type { Schema } from "client/common/editor/schema";
+import { applyTransaction, Transaction, type EditorState, type Selection } from "client/common/editor/state";
+import { nodeSize } from "client/common/editor/tokens";
 import { Desc, type MarkRenderer, type NodeRenderer, type NodeViewFactory } from "./desc";
 
 export interface ViewProps {

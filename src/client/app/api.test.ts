@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
-import type { Node } from "common/editor/model";
+import type { Node } from "client/common/editor/model";
 import { api, ApiError } from "./api";
 
 const content = { type: "doc", content: [] } as unknown as Node;

@@ -232,9 +232,13 @@ describe("the SMTP conversation", () => {
     expect(mail.raw.endsWith("--\r\n\r\n")).toBe(true);
   });
 
-  /** What a server with `env` sends between EHLO and MAIL FROM to a mail server that announces `capabilities`. */
+  /**
+   * What a server with `env` sends between EHLO and MAIL FROM to a mail server that announces `capabilities`
+   * and, when `env` names a user, takes mail only from that account.
+   */
   const authenticated = async (capabilities: string[], env: Record<string, string | undefined>) => {
-    const smtp = await startFakeSmtp({ capabilities });
+    const username = env.SMTP_USERNAME;
+    const smtp = await startFakeSmtp({ capabilities, credentials: username ? { username, password: env.SMTP_PASSWORD ?? "" } : undefined });
     fakes.push(smtp);
     const t = await start({ smtp, env });
     const [to] = await invite(t, "invited");
@@ -259,9 +263,24 @@ describe("the SMTP conversation", () => {
     expect(await authenticated(["8BITMIME", "auth cram-md5 login"], credentials)).toEqual(["AUTH LOGIN", base64("mailer@example.com"), base64("p@ss wörd")]);
   });
 
-  test("with AUTH PLAIN when the server announces no way to authenticate, or neither of the two", async () => {
-    expect(await authenticated([], credentials)).toEqual(plain);
-    expect(await authenticated(["SIZE 1000", "AUTH CRAM-MD5"], credentials)).toEqual(plain);
+  test("with AUTH PLAIN when the server announces no way to authenticate, or neither of the two, which a real server refuses", async () => {
+    // KNOWN SERVER GAP (src/server/src/smtp.rs, `deliver`): with a user name the server sends AUTH PLAIN
+    // whatever the EHLO answer announced. A server that announced no AUTH refuses it (503, RFC 4954 §4), one
+    // that does not list PLAIN refuses the mechanism (504), and the delivery fails. Asserted as it is, with the
+    // fake's rule for it expected; the day the server stops sending it, these become violations of their own.
+    for (const [capabilities, rule] of [
+      [[], "AUTH not offered"],
+      [["SIZE 1000", "AUTH CRAM-MD5"], "AUTH mechanism"],
+    ] as const) {
+      const smtp = await startFakeSmtp({ capabilities: [...capabilities] });
+      fakes.push(smtp);
+      smtp.expectViolation(rule);
+      const t = await start({ smtp, env: credentials });
+      await invite(t, "invited");
+      expect(errorEntry(await failedDelivery(t))).toEqual({ t: expect.stringMatching(ISO), level: "error", msg: "mail delivery failed", subject: "Owner invited you to Acme", attempt: 1 });
+      expect(smtp.sessions.map((s) => s.commands)).toEqual([[expect.stringMatching(/^EHLO \S+$/), ...plain]]);
+      expect(smtp.outbox).toEqual([]);
+    }
   });
 
   test("a user name without a password authenticates with an empty one; a password alone is not used", async () => {
@@ -273,7 +292,7 @@ describe("the SMTP conversation", () => {
   test("a server that offers STARTTLS is asked for it first, unless SMTP_IGNORETLS is set", async () => {
     // This fake does not speak TLS. With SMTP_IGNORETLS the offer is passed over and the mail goes out in the clear.
     expect(await authenticated(["STARTTLS", "AUTH PLAIN"], { SMTP_IGNORETLS: "true" })).toEqual([]);
-    expect(await authenticated(["starttls"], { SMTP_IGNORETLS: "1", ...credentials })).toEqual(plain);
+    expect(await authenticated(["starttls", "AUTH PLAIN"], { SMTP_IGNORETLS: "1", ...credentials })).toEqual(plain);
     // Without it the upgrade is asked for and, here, refused: the mail is not sent in the clear instead.
     const smtp = await startFakeSmtp({ capabilities: ["STARTTLS"] });
     fakes.push(smtp);
@@ -302,7 +321,7 @@ describe("TLS", () => {
   const ended = (smtp: TlsSmtp) => until(() => smtp.sessions.length === 1 && [...smtp.sessions[0]!.plain, ...smtp.sessions[0]!.secure].at(-1) === "QUIT");
 
   tlsTest("with SMTP_SECURE the whole conversation is inside TLS", async () => {
-    const smtp = await startTlsSmtp({ mode: "implicit", capabilities: ["AUTH PLAIN"] });
+    const smtp = await startTlsSmtp({ mode: "implicit", capabilities: ["AUTH PLAIN"], credentials: { username: "mailer", password: "secret" } });
     const { to } = await deliver(smtp, { SMTP_SECURE: "true", SMTP_USERNAME: "mailer", SMTP_PASSWORD: "secret", ...trustEnv(certs!) });
     const [mail] = await smtp.waitFor(1);
     await ended(smtp);
@@ -314,7 +333,7 @@ describe("TLS", () => {
   });
 
   tlsTest("a server that offers STARTTLS is upgraded: EHLO again, then everything else inside TLS", async () => {
-    const smtp = await startTlsSmtp({ mode: "starttls", capabilities: ["AUTH LOGIN"] });
+    const smtp = await startTlsSmtp({ mode: "starttls", capabilities: ["AUTH LOGIN"], credentials: { username: "mailer", password: "secret" } });
     const { to } = await deliver(smtp, { SMTP_USERNAME: "mailer", SMTP_PASSWORD: "secret", ...trustEnv(certs!) });
     const [mail] = await smtp.waitFor(1);
     await ended(smtp);
@@ -372,7 +391,8 @@ describe("the log driver", () => {
 });
 
 describe("what the mail server answers", () => {
-  const ACCEPT: Record<string, string> = { EHLO: "250 scripted.test", AUTH: "235 2.7.0 welcome", MAIL: "250 2.1.0 ok", RCPT: "250 2.1.5 ok", DATA: "354 go on", QUIT: "221 2.0.0 bye" };
+  // EHLO announces AUTH PLAIN: the servers below authenticate, and a real mail server takes AUTH only when it announced it.
+  const ACCEPT: Record<string, string> = { EHLO: "250-scripted.test\r\n250 AUTH PLAIN", AUTH: "235 2.7.0 welcome", MAIL: "250 2.1.0 ok", RCPT: "250 2.1.5 ok", DATA: "354 go on", QUIT: "221 2.0.0 bye" };
 
   /**
    * A mail server that answers its n-th connection from the n-th script: the

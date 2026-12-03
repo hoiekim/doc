@@ -1,4 +1,5 @@
 import { createHash, createHmac } from "node:crypto";
+import { expectViolation, reportViolation } from "./contract";
 
 /**
  * A fake S3-compatible object store for the servers under test
@@ -13,9 +14,15 @@ import { createHash, createHmac } from "node:crypto";
  * an `Authorization: AWS4-HMAC-SHA256` header whose credential scope names the
  * configured access key, region and the `s3` service, `x-amz-date` (within 15
  * minutes of now), `x-amz-content-sha256`, a correct Signature Version 4
- * signature, a payload matching its declared hash, parts of at least 5 MiB
- * (except the last) and matching part ETags when a multipart upload is
- * completed.
+ * signature, a payload matching its declared hash, a `Content-Length` on every
+ * request with a body, parts of at least 5 MiB (except the last) and matching
+ * part ETags when a multipart upload is completed.
+ *
+ * A request that breaks one of these is answered with S3's error for it and
+ * reported as a contract violation (contract.ts), under the S3 error code
+ * (`SignatureDoesNotMatch`, `MissingContentLength`…). The errors that depend on
+ * what the store holds (`NoSuchKey`, `NoSuchUpload`, `InvalidRange`) and the
+ * failures a test asks for with `failNext` are no violation.
  */
 
 export interface S3Request {
@@ -78,6 +85,8 @@ export interface FakeS3 {
   clearRequests(): void;
   /** The next `count` requests matching `match` (default: all) fail with this status and S3 error code. */
   failNext(count: number, status?: number, code?: string, match?: (request: { method: string; key: string | null }) => boolean): void;
+  /** Declares that the current test makes the server send `times` requests refused with S3 error `code`; they fail the test otherwise. */
+  expectViolation(code: string, times?: number): void;
   stop(): Promise<void>;
 }
 
@@ -117,6 +126,8 @@ class S3Error extends Error {
     readonly status: number,
     readonly code: string,
     message: string,
+    /** Whether the request broke S3's rules, rather than asking for something the store does not hold. */
+    readonly violation = true,
   ) {
     super(message);
   }
@@ -279,7 +290,7 @@ export const startFakeS3 = async (options: FakeS3Options = {}): Promise<FakeS3> 
     const source = decoded.replace(/^\//, "");
     if (!source.startsWith(`${bucket}/`)) throw new S3Error(404, "NoSuchBucket", "The specified source bucket does not exist");
     const object = objects.get(source.slice(bucket.length + 1));
-    if (!object) throw new S3Error(404, "NoSuchKey", "The specified source key does not exist.");
+    if (!object) throw new S3Error(404, "NoSuchKey", "The specified source key does not exist.", false);
     return object;
   };
 
@@ -296,7 +307,7 @@ export const startFakeS3 = async (options: FakeS3Options = {}): Promise<FakeS3> 
       start = Number(match[1]);
       end = match[2] ? Math.min(Number(match[2]), size - 1) : size - 1;
     }
-    if (start >= size || start > end) throw new S3Error(416, "InvalidRange", "The requested range is not satisfiable");
+    if (start >= size || start > end) throw new S3Error(416, "InvalidRange", "The requested range is not satisfiable", false);
     return { start, end };
   };
 
@@ -356,7 +367,7 @@ export const startFakeS3 = async (options: FakeS3Options = {}): Promise<FakeS3> 
       const upload = uploads.get(query.uploadId);
       if (!upload || upload.key !== key) {
         record.operation = "Multipart";
-        throw new S3Error(404, "NoSuchUpload", "The specified upload does not exist. The upload ID may be invalid, or the upload may have been aborted or completed.");
+        throw new S3Error(404, "NoSuchUpload", "The specified upload does not exist. The upload ID may be invalid, or the upload may have been aborted or completed.", false);
       }
       if (method === "PUT" && query.partNumber !== undefined) {
         const source = copySource(headers);
@@ -451,7 +462,7 @@ export const startFakeS3 = async (options: FakeS3Options = {}): Promise<FakeS3> 
     if (method === "GET" || method === "HEAD") {
       record.operation = method === "GET" ? "GetObject" : "HeadObject";
       const object = objects.get(key);
-      if (!object) throw new S3Error(404, "NoSuchKey", "The specified key does not exist.");
+      if (!object) throw new S3Error(404, "NoSuchKey", "The specified key does not exist.", false);
       const range = rangeOf(headers.range, object.body.length);
       if (range) {
         return new Response(object.body.slice(range.start, range.end + 1), {
@@ -503,7 +514,14 @@ export const startFakeS3 = async (options: FakeS3Options = {}): Promise<FakeS3> 
         if (failure) {
           if (--failure.count <= 0) failures = failures.filter((f) => f !== failure);
           record.operation = "Failed";
-          throw new S3Error(failure.status, failure.code, "The fake store was told to fail this request");
+          throw new S3Error(failure.status, failure.code, "The fake store was told to fail this request", false);
+        }
+        // S3 takes no chunked transfer encoding, and wants the length of every body up front.
+        if (headers["transfer-encoding"] !== undefined) {
+          throw new S3Error(501, "NotImplemented", "A header you provided implies functionality that is not implemented: Transfer-Encoding");
+        }
+        if ((req.method === "PUT" || req.method === "POST") && headers["content-length"] === undefined) {
+          throw new S3Error(411, "MissingContentLength", "You must provide the Content-Length HTTP header.");
         }
         const body = verifySignature(req, rawPath, rawQuery, headers, raw);
         record.bodySize = body.length;
@@ -515,6 +533,7 @@ export const startFakeS3 = async (options: FakeS3Options = {}): Promise<FakeS3> 
         if (!(error instanceof S3Error)) throw error;
         record.status = error.status;
         record.error = error.code;
+        if (error.violation) reportViolation("s3", error.code, `${req.method} ${target} → ${error.status} ${error.code}: ${error.message}`);
         if (head) return new Response(null, { status: error.status });
         return xml(
           error.status,
@@ -553,6 +572,7 @@ export const startFakeS3 = async (options: FakeS3Options = {}): Promise<FakeS3> 
     failNext(count, status = 500, code = "InternalError", match = () => true) {
       failures.push({ count, status, code, match });
     },
+    expectViolation: (code, times) => expectViolation("s3", code, times),
     async stop() {
       await server.stop(true);
     },

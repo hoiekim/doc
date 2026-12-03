@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import type { Space } from "common/api-types";
+import type { Space } from "client/common/api-types";
 import { api } from "../api";
 import { Link, match, navigate, pageUrl, useLocation } from "../router";
 import { useApp, treeCache } from "../store";

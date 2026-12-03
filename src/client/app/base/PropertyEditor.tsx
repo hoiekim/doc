@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { CHOICE_COLORS, DEFAULT_STATUS_CHOICES, isChoiceType, isSystemType, type Choice, type Property, type PropertyOptions, type PropertyType, type StatusGroup } from "common/bases";
-import { compileFormula, FUNCTIONS, functionSignature, FormulaSyntaxError } from "common/formula";
-import { shortId } from "common/ids";
+import { CHOICE_COLORS, DEFAULT_STATUS_CHOICES, isChoiceType, isSystemType, type Choice, type Property, type PropertyOptions, type PropertyType, type StatusGroup } from "client/common/bases";
+import { compileFormula, FUNCTIONS, functionSignature, FormulaSyntaxError } from "client/common/formula";
+import { shortId } from "client/common/ids";
 import { Icon } from "../components/Icon";
 import { Button, Field, Input, Modal, Popover, cx, useConfirm } from "../components/ui";
 import { ChoiceBadge, nextColor, TYPE_ICONS, TYPE_LABELS } from "./cells";

@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import net from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { connect, databaseUrl, doc, sql, startServer, until, type TestServer } from "./harness";
+import { checkedFetch, connect, databaseUrl, doc, sql, startServer, until, type TestServer } from "./harness";
 import { ISO, errorEntry } from "./harness/logs";
 import { createPage, hold, insertText, join, leads, leaseRows, sameSessionOn, sendSteps, storedPage, untilBlocked } from "./harness/realtime";
 
@@ -94,7 +94,7 @@ describe("starting", () => {
   }, 30_000);
 
   test("two copies started at once on a completely empty database: the database is migrated once, and a copy that lost the race starts when tried again", async () => {
-    // Bug in the Bun server (reported, not pinned as wanted): creating the list of applied migrations is not
+    // Bug in the server (reported, not pinned as wanted): creating the list of applied migrations is not
     // covered by the migration lock, so one of the two copies may exit with "startup failed". Both coming up
     // is what should happen and is accepted here; what is pinned is that the losing copy fails cleanly.
     await emptyDatabase();
@@ -104,7 +104,7 @@ describe("starting", () => {
         async () => {
           const exited = await exitOf(server, 0);
           if (exited !== "still running") return { server, up: false, code: exited };
-          const res = await fetch(`${server.base}/api/health`).catch(() => null);
+          const res = await checkedFetch(`${server.base}/api/health`).catch(() => null);
           await res?.body?.cancel();
           return res?.ok ? { server, up: true, code: null } : null;
         },
@@ -209,7 +209,7 @@ describe("DATABASE_URL", () => {
       const t = await start({ keepDatabase: true, expectExit: true, env: { DATABASE_URL } });
       expect([label, await exitOf(t)]).toEqual([label, 1]);
       expect(t.logEntries().map(errorEntry)).toEqual([{ t: expect.stringMatching(ISO), level: "error", msg: "startup failed" }]);
-      expect(await fetch(`${t.base}/api/health`).then(() => "answered", () => "refused")).toBe("refused");
+      expect(await checkedFetch(`${t.base}/api/health`).then(() => "answered", () => "refused")).toBe("refused");
     }
   }, 60_000);
 });
@@ -235,7 +235,7 @@ describe("stopping", () => {
       expect(await leaseRows(t.sql)).toEqual([]);
       expect(t.logEntries().at(-1)).toEqual({ t: expect.stringMatching(ISO), level: "info", msg: "shutting down", signal });
       expect(t.logEntries().filter((e) => e.level !== "info")).toEqual([]);
-      expect(await fetch(`${t.base}/api/health`).then(() => "answered", () => "refused")).toBe("refused");
+      expect(await checkedFetch(`${t.base}/api/health`).then(() => "answered", () => "refused")).toBe("refused");
     });
   }
 
@@ -294,7 +294,7 @@ describe("configuration", () => {
     await earlier.stop();
     // The harness would wait on a port of its own choosing, so it is told not to wait at all.
     const t = await start({ keepDatabase: true, expectExit: true, env: { PORT: `${port}.9` } });
-    const health = await until(() => fetch(`http://localhost:${port}/api/health`).catch(() => null), 10_000, "the server to listen");
+    const health = await until(() => checkedFetch(`http://localhost:${port}/api/health`).catch(() => null), 10_000, "the server to listen");
     expect(health.status).toBe(200);
     await health.body?.cancel();
     expect(t.logEntries().at(-1)).toEqual({ t: expect.stringMatching(ISO), level: "info", msg: "server started", port, staticDir: t.staticDir });

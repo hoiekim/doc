@@ -6,7 +6,7 @@ import { rawRequest } from "./harness/raw-http";
 import { apiError } from "./harness/errors";
 
 /**
- * The built web app, served outside `/api` (src/server/lib/static.ts). The
+ * The built web app, served outside `/api` (src/server/src/static_files.rs). The
  * harness lays the files of `STATIC_FILES` out in a `client` directory next
  * to the server.
  */
@@ -229,22 +229,22 @@ describe("files of the web app", () => {
 describe("paths that try to leave the app's directory", () => {
   test("dot segments cannot climb above it: the path is resolved from the root first", async () => {
     expectShell(await raw("/../../../../etc/passwd"));
-    expectShell(await raw("/../server/bundle.js"));
-    expectShell(await raw("/nested/../../server/bundle.js"));
-    expectShell(await raw("/%2e%2e/%2e%2e/server/bundle.js"));
-    expectShell(await raw("/.%2e/server/bundle.js"));
+    expectShell(await raw("/../server/doc-server"));
+    expectShell(await raw("/nested/../../server/doc-server"));
+    expectShell(await raw("/%2e%2e/%2e%2e/server/doc-server"));
+    expectShell(await raw("/.%2e/server/doc-server"));
   });
 
   test("encoded slashes cannot either", async () => {
     expectShell(await raw("/..%2f..%2f..%2fetc%2fpasswd"));
-    expectShell(await raw("/%2e%2e%2f%2e%2e%2fserver%2fbundle.js"));
-    expectShell(await raw("/nested%2f..%2f..%2fserver%2fbundle.js"));
+    expectShell(await raw("/%2e%2e%2f%2e%2e%2fserver%2fdoc-server"));
+    expectShell(await raw("/nested%2f..%2f..%2fserver%2fdoc-server"));
     // The same file reached through an encoded climb that stays inside.
     expect((await raw("/nested%2f..%2frobots.txt")).body).toBe(STATIC_FILES["robots.txt"]!);
   });
 
   test("under /assets/ a climb that finds nothing is 404", async () => {
-    for (const target of ["/assets/..%2f..%2fserver%2fbundle.js", "/assets/%2e%2e%2f%2e%2e%2f%2e%2e%2fetc%2fpasswd", "/assets/..%2fmissing.txt"]) {
+    for (const target of ["/assets/..%2f..%2fserver%2fdoc-server", "/assets/%2e%2e%2f%2e%2e%2f%2e%2e%2fetc%2fpasswd", "/assets/..%2fmissing.txt"]) {
       const res = await raw(target);
       expect([target, res.status, res.body]).toEqual([target, 404, "Not Found"]);
     }
@@ -266,8 +266,8 @@ describe("paths that try to leave the app's directory", () => {
   });
 
   test("backslashes are ordinary characters", async () => {
-    expectShell(await raw("/..\\..\\server\\bundle.js"));
-    expectShell(await get("/..%5c..%5cserver%5cbundle.js"));
+    expectShell(await raw("/..\\..\\server\\doc-server"));
+    expectShell(await get("/..%5c..%5cserver%5cdoc-server"));
     expectShell(await get("/nested%5Cdata.json"));
   });
 

@@ -5,7 +5,7 @@ import { apiError } from "./harness/errors";
 
 /**
  * `GET /pages/:id/export` and `GET /spaces/:id/export`
- * (src/server/routes/export.ts, lib/export.ts, lib/zip.ts): single documents,
+ * (src/server/src/routes/export.rs, export.rs, zip.rs): single documents,
  * zip archives, links and files inside them, bases as tables. How each kind of
  * node and mark is written is in export-nodes.test.ts.
  */

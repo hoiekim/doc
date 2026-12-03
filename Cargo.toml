@@ -1,6 +1,5 @@
-# The Rust server lives next to the Bun server, in src/server-rs.
 [workspace]
-members = ["src/server-rs"]
+members = ["src/server"]
 resolver = "2"
 
 [profile.release]

@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import type { Base } from "common/bases";
+import type { Base } from "client/common/bases";
 import { connect, startServer, type Client, type Socket, type TestServer } from "./harness";
 import { addView, createBase, expectError, expectInvalid, getBase, nextBaseEvent, ok, UUID } from "./harness/base-fixtures";
 

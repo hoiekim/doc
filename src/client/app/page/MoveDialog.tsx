@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import type { Space, TreeItem } from "common/api-types";
+import type { Space, TreeItem } from "client/common/api-types";
 import { api } from "../api";
 import { useApp, treeCache } from "../store";
 import { Button, Modal, Spinner, cx, errorMessage, useToast } from "../components/ui";

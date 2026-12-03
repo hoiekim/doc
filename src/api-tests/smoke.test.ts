@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { connect, doc, startServer, target, type Client, type TestServer } from "./harness";
+import { connect, doc, startServer, type Client, type TestServer } from "./harness";
 
 let t: TestServer;
 let owner: Client;
@@ -14,7 +14,7 @@ afterAll(async () => {
   await t.close();
 });
 
-describe(`the ${target} server answers`, () => {
+describe("the server answers", () => {
   test("health, without a session", async () => {
     const res = await t.client().get("/health");
     expect(res.status).toBe(200);

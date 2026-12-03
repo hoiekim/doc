@@ -1,5 +1,5 @@
-import type { Attrs } from "common/editor/model";
-import type { UploadedFile } from "common/api-types";
+import type { Attrs } from "client/common/editor/model";
+import type { UploadedFile } from "client/common/api-types";
 import { api } from "../../api";
 
 const DRAWIO_URL = "https://embed.diagrams.net/?embed=1&proto=json&spin=1&libraries=1&saveAndExit=1&noSaveBtn=1&noExitBtn=0";

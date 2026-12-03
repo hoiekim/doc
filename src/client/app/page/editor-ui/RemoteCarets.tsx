@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { createPortal } from "react-dom";
 import type { Editor } from "../../../editor/editor";
 import type { PresenceUser } from "../../realtime";
-import { contentSize } from "common/editor/tokens";
+import { contentSize } from "client/common/editor/tokens";
 
 interface Drawn {
   key: string;

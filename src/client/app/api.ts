@@ -1,6 +1,6 @@
-import type * as T from "common/api-types";
-import type * as B from "common/bases";
-import type { Node } from "common/editor/model";
+import type * as T from "client/common/api-types";
+import type * as B from "client/common/bases";
+import type { Node } from "client/common/editor/model";
 
 export class ApiError extends Error {
   constructor(

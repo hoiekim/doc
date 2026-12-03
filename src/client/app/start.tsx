@@ -1,6 +1,6 @@
 import { createRoot } from "react-dom/client";
 import { useCallback, useEffect, useState } from "react";
-import type { AuthConfig, Space, User, Workspace } from "common/api-types";
+import type { AuthConfig, Space, User, Workspace } from "client/common/api-types";
 import { api, ApiError, setUnauthorizedHandler } from "./api";
 import { startErrorReports } from "./error-reports";
 import { match, navigate, useLocation } from "./router";

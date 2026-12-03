@@ -1,2 +1,4 @@
 [test]
-preload = ["./src/test-preload.ts"]
+# Fails an API test that leaves a contract violation behind (src/api-tests/harness/contract.ts). Harmless
+# for the web app's tests, which never report one.
+preload = ["./src/api-tests/harness/preload.ts"]

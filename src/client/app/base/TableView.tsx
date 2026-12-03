@@ -1,7 +1,7 @@
 import { copyText } from "../../editor/clipboard";
 import { useEffect, useMemo, useRef, useState } from "react";
-import type { Choice, Property, Row } from "common/bases";
-import { keyBetween } from "common/positions";
+import type { Choice, Property, Row } from "client/common/bases";
+import { keyBetween } from "client/common/positions";
 import { Icon } from "../components/Icon";
 import { Menu, cx, useConfirm, useToast, type MenuItem } from "../components/ui";
 import { CellPopover, CellView, editMode, InlineEditor, TYPE_ICONS } from "./cells";

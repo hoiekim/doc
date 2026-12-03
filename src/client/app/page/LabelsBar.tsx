@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import type { Label, LabelWithCount } from "common/api-types";
+import type { Label, LabelWithCount } from "client/common/api-types";
 import { api } from "../api";
 import { Link } from "../router";
 import { Icon } from "../components/Icon";

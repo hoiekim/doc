@@ -1,12 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
-import type { Space, Suggestions } from "common/api-types";
-import type { Node } from "common/editor/model";
-import { schema } from "common/editor/doc-schema";
-import { uuid } from "common/ids";
-import { $ } from "common/editor/resolved";
-import { isEmpty, selFrom, selTo, Transaction } from "common/editor/state";
-import { descendants, nodeAt, nodeSize } from "common/editor/tokens";
+import type { Space, Suggestions } from "client/common/api-types";
+import type { Node } from "client/common/editor/model";
+import { schema } from "client/common/editor/doc-schema";
+import { uuid } from "client/common/ids";
+import { $ } from "client/common/editor/resolved";
+import { isEmpty, selFrom, selTo, Transaction } from "client/common/editor/state";
+import { descendants, nodeAt, nodeSize } from "client/common/editor/tokens";
 import {
   activeMark,
   blockTypeActive,
@@ -21,7 +21,7 @@ import {
   toggleWrap,
   unsetMark,
   clearFormatting,
-} from "common/editor/commands";
+} from "client/common/editor/commands";
 import {
   addColumn,
   addRow,
@@ -35,7 +35,7 @@ import {
   toggleHeaderColumn,
   toggleHeaderRow,
   goToCell,
-} from "common/editor/table";
+} from "client/common/editor/table";
 import type { Editor } from "../../../editor/editor";
 import { Icon, type IconName } from "../../components/Icon";
 import { cx, errorMessage, useToast } from "../../components/ui";

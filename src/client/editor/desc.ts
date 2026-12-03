@@ -1,6 +1,6 @@
-import type { Mark, Node } from "common/editor/model";
-import type { Schema } from "common/editor/schema";
-import { nodeSize } from "common/editor/tokens";
+import type { Mark, Node } from "client/common/editor/model";
+import type { Schema } from "client/common/editor/schema";
+import { nodeSize } from "client/common/editor/tokens";
 
 /**
  * A view descriptor mirrors one document node and the DOM rendered for it.

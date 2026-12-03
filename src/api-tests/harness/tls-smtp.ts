@@ -5,13 +5,16 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import tls from "node:tls";
 import type { Duplex } from "node:stream";
+import { expectViolation } from "./contract";
+import { smtpDialog, type SmtpCredentials, type SmtpRule } from "./smtp";
 
 /**
  * A fake SMTP server that speaks TLS, for the servers' `SMTP_SECURE` (TLS from
  * the first byte) and STARTTLS (upgrade after EHLO) paths. Its certificate is
  * made when first needed, with the `openssl` command: a throw-away authority
  * and a certificate for `localhost` signed by it. A server under test trusts
- * it when it is started with `trustEnv()`.
+ * it when it is started with `trustEnv()`. It holds the server's commands to
+ * the same rules as the plain fake (`smtpDialog` in smtp.ts).
  */
 
 export interface TestCertificates {
@@ -85,6 +88,8 @@ export interface TlsSmtp {
   sessions: TlsSmtpSession[];
   /** Resolves once the outbox holds `count` messages. */
   waitFor(count: number, timeoutMs?: number): Promise<TlsMail[]>;
+  /** As `FakeSmtp.expectViolation`. */
+  expectViolation(rule: SmtpRule, times?: number): void;
   stop(): Promise<void>;
 }
 
@@ -95,6 +100,8 @@ export interface TlsSmtpOptions {
   capabilities?: string[];
   /** Present a certificate the client has no reason to trust (signed by nobody it knows). */
   untrusted?: boolean;
+  /** As `FakeSmtpOptions.credentials`. */
+  credentials?: SmtpCredentials;
 }
 
 /** Starts the TLS-speaking fake on localhost. Needs `testCertificates()` to be available. */
@@ -115,68 +122,33 @@ export const startTlsSmtp = async (options: TlsSmtpOptions): Promise<TlsSmtp> =>
   const sessions: TlsSmtpSession[] = [];
   const arrivals: (() => void)[] = [];
 
-  /** Runs an SMTP session on `socket`. Resolves with the socket when the client asked for STARTTLS. */
+  /** Runs an SMTP session on `socket`. Hands the socket over when the client asked for STARTTLS. */
   const serve = (socket: Duplex, session: TlsSmtpSession, secure: boolean, greet: boolean, onStartTls?: () => void) => {
     const log = secure ? session.secure : session.plain;
-    let buffer = "";
-    let from = "";
-    let to = "";
-    let inData = false;
-    let awaitingLogin = 0;
     const reply = (line: string) => socket.write(line + "\r\n");
     if (greet) reply("220 tls.smtp.test ESMTP");
     socket.on("error", () => undefined);
-    const onData = (chunk: Buffer | string) => {
-      buffer += chunk.toString();
-      for (;;) {
-        if (inData) {
-          const end = buffer.indexOf("\r\n.\r\n");
-          if (end < 0) return;
-          outbox.push({ from, to, raw: buffer.slice(0, end + 2).replace(/(^|\r\n)\.\./g, "$1."), secure });
-          buffer = buffer.slice(end + 5);
-          inData = false;
-          for (const wake of arrivals.splice(0)) wake();
-          reply("250 2.0.0 queued");
-          continue;
-        }
-        const index = buffer.indexOf("\r\n");
-        if (index < 0) return;
-        const line = buffer.slice(0, index);
-        buffer = buffer.slice(index + 2);
-        log.push(line);
-        if (awaitingLogin > 0) {
-          awaitingLogin--;
-          reply(awaitingLogin > 0 ? "334 UGFzc3dvcmQ6" : "235 2.7.0 authenticated");
-          continue;
-        }
-        const verb = line.split(" ")[0]!.toUpperCase();
-        if (verb === "EHLO") {
-          const lines = ["tls.smtp.test", ...(secure ? (options.capabilities ?? []) : ["STARTTLS"])];
-          lines.forEach((l, i) => reply(`250${i === lines.length - 1 ? " " : "-"}${l}`));
-        } else if (verb === "STARTTLS" && onStartTls) {
-          socket.off("data", onData);
-          reply("220 2.0.0 ready to start TLS");
-          onStartTls();
-          return;
-        } else if (/^AUTH LOGIN$/i.test(line)) {
-          awaitingLogin = 2;
-          reply("334 VXNlcm5hbWU6");
-        } else if (verb === "AUTH") reply("235 2.7.0 authenticated");
-        else if (verb === "MAIL") {
-          from = /<([^>]*)>/.exec(line)?.[1] ?? "";
-          reply("250 2.1.0 ok");
-        } else if (verb === "RCPT") {
-          to = /<([^>]*)>/.exec(line)?.[1] ?? "";
-          reply("250 2.1.5 ok");
-        } else if (verb === "DATA") {
-          inData = true;
-          reply("354 end with <CRLF>.<CRLF>");
-        } else if (verb === "QUIT") {
-          reply("221 2.0.0 bye");
-          socket.end();
-        } else reply("502 5.5.2 command not recognized");
-      }
-    };
+    const feed = smtpDialog({
+      name: "tls.smtp.test",
+      // Before the upgrade the plain side announces STARTTLS only; inside TLS, what the test asked for.
+      capabilities: secure ? (options.capabilities ?? []) : ["STARTTLS"],
+      credentials: options.credentials,
+      reply,
+      log: (line) => log.push(line),
+      message(from, to, raw) {
+        outbox.push({ from, to, raw, secure });
+        for (const wake of arrivals.splice(0)) wake();
+        return "250 2.0.0 queued";
+      },
+      startTls: onStartTls
+        ? () => {
+            socket.off("data", onData);
+            onStartTls();
+          }
+        : undefined,
+      end: () => socket.end(),
+    });
+    const onData = (chunk: Buffer | string) => feed(chunk.toString());
     socket.on("data", onData);
   };
 
@@ -233,6 +205,7 @@ export const startTlsSmtp = async (options: TlsSmtpOptions): Promise<TlsSmtp> =>
       }
       return outbox;
     },
+    expectViolation: (rule, times) => expectViolation("smtp", rule, times),
     async stop() {
       if (front) await closeAll(front);
       await closeAll(secureServer);

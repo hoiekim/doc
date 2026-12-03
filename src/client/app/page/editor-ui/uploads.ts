@@ -1,7 +1,7 @@
-import type { Node } from "common/editor/model";
-import { schema } from "common/editor/doc-schema";
-import { insertBlocks } from "common/editor/commands";
-import type { UploadedFile } from "common/api-types";
+import type { Node } from "client/common/editor/model";
+import { schema } from "client/common/editor/doc-schema";
+import { insertBlocks } from "client/common/editor/commands";
+import type { UploadedFile } from "client/common/api-types";
 import type { Editor } from "../../../editor/editor";
 import { api } from "../../api";
 

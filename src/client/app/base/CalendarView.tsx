@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import type { Row } from "common/bases";
+import type { Row } from "client/common/bases";
 import { Icon } from "../components/Icon";
 import { Popover, cx } from "../components/ui";
 import { cellToText, dayKey, parseDate, readCell } from "./format";

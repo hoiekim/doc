@@ -1,5 +1,5 @@
 import { useEffect } from "react";
-import type { UserPreferences } from "common/api-types";
+import type { UserPreferences } from "client/common/api-types";
 import { api } from "../../api";
 import { useApp } from "../../store";
 import { errorMessage, useToast } from "../../components/ui";

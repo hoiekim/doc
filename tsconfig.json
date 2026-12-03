@@ -16,8 +16,6 @@
     "skipLibCheck": true,
     "baseUrl": "src",
     "paths": {
-      "common/*": ["common/*"],
-      "server/*": ["server/*"],
       "client/*": ["client/*"]
     },
     "types": ["bun"]

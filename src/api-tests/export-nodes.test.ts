@@ -4,9 +4,9 @@ import { apiError } from "./harness/errors";
 
 /**
  * Every kind of node and mark of the editor's documents
- * (src/common/editor/doc-schema.ts) through both export serializers:
- * `docToMarkdown` (src/common/editor/markdown.ts) and `docToHtml`
- * (src/common/editor/html.ts), in every variant they branch on.
+ * (src/client/common/editor/doc-schema.ts) through both export serializers:
+ * `docToMarkdown` (src/client/common/editor/markdown.ts) and `docToHtml`
+ * (src/client/common/editor/html.ts), in every variant they branch on.
  *
  * Each case is a document stored with `POST /pages` (which removes unsafe URLs
  * but does not enforce the document schema, so odd attribute values and
@@ -53,6 +53,8 @@ const exported = async (doc: unknown[]) => {
   const created = await owner.post("/pages", { spaceId, title: "T", content: { type: "doc", content: doc } });
   expect(created.status).toBe(200);
   const id = created.body.data.page.id as string;
+  // The answer is the whole page as it was stored: what reading it back gives.
+  expect(created.body).toEqual({ data: { page: (await owner.get(`/pages/${id}`)).body.data.page } });
   const markdown = await owner.raw("GET", `/pages/${id}/export?format=markdown`);
   const html = await owner.raw("GET", `/pages/${id}/export?format=html`);
   return { markdown: { status: markdown.status, text: await markdown.text() }, html: { status: html.status, text: await html.text() } };

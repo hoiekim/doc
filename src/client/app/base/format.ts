@@ -1,5 +1,5 @@
-import { NO_VALUE, type Choice, type Property, type Row, type RowReferences, type View, type ViewConfig } from "common/bases";
-import { isErrorValue } from "common/formula";
+import { NO_VALUE, type Choice, type Property, type Row, type RowReferences, type View, type ViewConfig } from "client/common/bases";
+import { isErrorValue } from "client/common/formula";
 
 export const DEFAULT_WIDTH = 180;
 export const PRIMARY_WIDTH = 260;

@@ -1,4 +1,4 @@
-FROM oven/bun:1.4.4 AS builder
+FROM oven/bun:1.4.4 AS client
 
 WORKDIR /app
 
@@ -8,26 +8,37 @@ RUN bun install --frozen-lockfile
 COPY tsconfig.json vite.config.ts ./
 COPY src src
 
-# Lint, typecheck and tests run as their own CI job; the image only builds.
-RUN bun run build
+RUN bun run build-client
 
-FROM oven/bun:1.4.4-slim
+# The version rust-toolchain.toml pins: the server depends on its Unicode tables.
+FROM rust:1.97.0-slim-bookworm AS server
 
 WORKDIR /app
 
-COPY --chown=bun:bun --from=builder /app/build ./build
-RUN mkdir -p /app/data && chown bun:bun /app/data
+COPY Cargo.toml Cargo.lock ./
+COPY src/server src/server
 
-USER bun
+RUN cargo build --release --locked -p doc-server
 
-ENV NODE_ENV=production \
-    PORT=3000 \
+FROM debian:bookworm-slim
+
+WORKDIR /app
+
+RUN useradd --system --uid 1000 --create-home doc && mkdir -p /app/data && chown doc:doc /app/data
+
+# The server serves the client that lies next to it: build/server and build/client.
+COPY --from=server /app/target/release/doc-server ./build/server/doc-server
+COPY --from=client /app/build/client ./build/client
+
+USER doc
+
+ENV PORT=3000 \
     STORAGE_PATH=/app/data/storage
 
 EXPOSE 3000
 VOLUME ["/app/data"]
 
 HEALTHCHECK --interval=30s --timeout=10s --start-period=20s --retries=3 \
-  CMD ["bun", "-e", "const r = await fetch(`http://localhost:${process.env.PORT}/api/health`); process.exit(r.ok ? 0 : 1)"]
+  CMD ["/app/build/server/doc-server", "health"]
 
-CMD ["bun", "build/server/bundle.js"]
+CMD ["/app/build/server/doc-server"]

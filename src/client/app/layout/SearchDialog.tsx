@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import type { SearchResult } from "common/api-types";
+import type { SearchResult } from "client/common/api-types";
 import { api } from "../api";
 import { navigate, pageUrl } from "../router";
 import { useApp } from "../store";

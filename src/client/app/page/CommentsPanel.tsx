@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useRef, useState, type RefObject } from "react";
-import type { Comment, Page, Space } from "common/api-types";
-import type { Node } from "common/editor/model";
-import { docToHtml } from "common/editor/html";
-import { emptyDoc } from "common/editor/doc-schema";
+import type { Comment, Page, Space } from "client/common/api-types";
+import type { Node } from "client/common/editor/model";
+import { docToHtml } from "client/common/editor/html";
+import { emptyDoc } from "client/common/editor/doc-schema";
 import { Editor } from "../../editor/editor";
 import { createNodeViews } from "../../editor/nodeviews";
 import { api } from "../api";

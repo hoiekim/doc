@@ -3,7 +3,7 @@ type Mermaid = {
   render: (id: string, code: string) => Promise<{ svg: string }>;
 };
 
-import { MERMAID_URL } from "common/mermaid";
+import { MERMAID_URL } from "client/common/mermaid";
 
 let loading: Promise<Mermaid> | null = null;
 

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import type { Choice, Property } from "common/bases";
+import type { Choice, Property } from "client/common/bases";
 import { Icon } from "../components/Icon";
 import { IconButton, Menu, Modal, cx, timeAgo, useConfirm } from "../components/ui";
 import { CellPopover, CellView, editMode, InlineEditor, TYPE_ICONS } from "./cells";

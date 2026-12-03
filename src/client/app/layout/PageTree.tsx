@@ -1,6 +1,6 @@
 import { copyText } from "../../editor/clipboard";
 import { useCallback, useEffect, useState, type DragEvent } from "react";
-import type { Space, TreeItem } from "common/api-types";
+import type { Space, TreeItem } from "client/common/api-types";
 import { api } from "../api";
 import { Link, navigate, pageUrl, useLocation } from "../router";
 import { treeCache, useTreeLevel, useApp } from "../store";
