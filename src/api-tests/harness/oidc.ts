@@ -1,6 +1,7 @@
 import type { SQL } from "bun";
 import { createHash, generateKeyPairSync, randomBytes, sign as edSign, type KeyObject } from "node:crypto";
 import { Client } from "./client";
+import { expectViolation, reportViolation } from "./contract";
 
 /*
  * A stand-in for the OpenID Connect provider the servers under test sign
@@ -12,8 +13,47 @@ import { Client } from "./client";
  * Nothing here knows the server's code: the provider behaves as a real one
  * would (it refuses a wrong client secret, a wrong `code_verifier`, a used
  * code, a revoked refresh token), so a sign-in that works in a test would work
- * against a real provider.
+ * against a real provider. A request that breaks the protocol itself (see
+ * `OidcRule`) is also reported as a contract violation (contract.ts).
  */
+
+/**
+ * What a real provider refuses in a request whatever it holds, by RFC 6749 (OAuth 2.0), RFC 7636 (PKCE)
+ * and RFC 7009 (revocation), named by the rule broken:
+ *
+ * - `endpoint`: a path the provider does not serve (the discovery document names every one): 404.
+ * - `method`: another method than the endpoint's (POST for the token and revocation endpoints, RFC 6749
+ *   §3.2; GET for discovery and keys): 405.
+ * - `content-type`: a token or revocation request that is not `application/x-www-form-urlencoded`
+ *   (RFC 6749 §4.1.3, Appendix B; RFC 7009 §2.1): 400 `invalid_request`.
+ * - `repeated-parameter`: a parameter given more than once (RFC 6749 §3.2): 400 `invalid_request`.
+ * - `client-authentication`: no HTTP Basic client credentials, or a second way of authenticating beside
+ *   them (RFC 6749 §2.3, §2.3.1): 401 `invalid_client`, or 400 `invalid_request` for two ways.
+ * - `client-credentials`: Basic credentials of another client, or a wrong secret, each part
+ *   form-decoded as §2.3.1 says: 401 `invalid_client`.
+ * - `grant_type`: none (400 `invalid_request`), or one this provider does not grant (400
+ *   `unsupported_grant_type`).
+ * - `code`, `redirect_uri`, `code_verifier`, `refresh_token`, `token`: a parameter the grant or the
+ *   revocation requires is missing or empty (RFC 6749 §4.1.3, §6; RFC 7636 §4.5; RFC 7009 §2.1), or a
+ *   verifier is not 43 to 128 unreserved characters (RFC 7636 §4.1): 400 `invalid_request`.
+ *
+ * What depends on what the provider holds is not one of these: a code that was used or never issued, a
+ * `redirect_uri` or `code_verifier` that does not match the code's, an unknown or revoked refresh token
+ * (400 `invalid_grant`), and whatever a test's `hooks` answer. Tests make the server send those on purpose.
+ */
+export type OidcRule =
+  | "endpoint"
+  | "method"
+  | "content-type"
+  | "repeated-parameter"
+  | "client-authentication"
+  | "client-credentials"
+  | "grant_type"
+  | "code"
+  | "redirect_uri"
+  | "code_verifier"
+  | "refresh_token"
+  | "token";
 
 /** An Ed25519 key the provider signs with, and its public half as a JWK. */
 export interface SigningKey {
@@ -206,6 +246,8 @@ export interface FakeProvider {
   up(): void;
   /** Back to a healthy provider: no hooks, no holds, the normal discovery document, no rotation. Keys and the log stay. */
   heal(): void;
+  /** Declares that the current test makes the server send `times` requests that break `rule`; they fail the test otherwise. */
+  expectViolation(rule: OidcRule, times?: number): void;
 
   /** The discovery document a healthy provider serves. */
   discovery(): Record<string, unknown>;
@@ -313,7 +355,9 @@ export const startFakeProvider = (options: ProviderOptions = {}): FakeProvider =
     };
     provider.requests.push(request);
     for (const wake of arrivals.splice(0)) wake();
-    if (endpoint === "unknown") return jsonResponse(404, { error: "not_found" });
+    if (endpoint === "unknown") return unserved(request, local);
+    const refused = refusal(request);
+    if (refused) return refused;
     await holds.get(endpoint);
     const normal = () => NORMAL[endpoint](request);
     const hook = provider.hooks[endpoint];
@@ -340,6 +384,50 @@ export const startFakeProvider = (options: ProviderOptions = {}): FakeProvider =
 
   const clientAuthenticated = (request: ProviderRequest) => request.basic?.id === clientId && request.basic.secret === clientSecret;
 
+  const refuse = (request: ProviderRequest, rule: OidcRule, why: string, response: Response) => {
+    reportViolation("oidc", rule, `${request.method} ${request.path}: ${why}`);
+    return response;
+  };
+
+  /** The answer to a request for a path or a method the provider does not serve, reported as a violation. */
+  const unserved = (request: ProviderRequest, local: string | null): Response => {
+    const served = local !== null && Object.keys(ROUTES).some((route) => route.endsWith(` ${local}`));
+    if (served) return refuse(request, "method", `${request.method} is not what this endpoint takes`, new Response(null, { status: 405 }));
+    return refuse(request, "endpoint", "the provider serves no such endpoint", jsonResponse(404, { error: "not_found" }));
+  };
+
+  /** The answer to a request that breaks an `OidcRule`, reported as a violation; null for one that breaks none. Before any hook or hold. */
+  const refusal = (request: ProviderRequest): Response | null => {
+    const invalid = (rule: OidcRule, why: string) => refuse(request, rule, why, jsonResponse(400, { error: "invalid_request", error_description: why }));
+    if (request.endpoint !== "token" && request.endpoint !== "revocation") return null;
+    const type = (request.headers["content-type"] ?? "").split(";")[0]!.trim().toLowerCase();
+    if (type !== "application/x-www-form-urlencoded") return invalid("content-type", `the body is ${type || "untyped"}, not a form`);
+    const { form } = request;
+    const repeated = [...new Set(form.keys())].find((name) => form.getAll(name).length > 1);
+    if (repeated) return invalid("repeated-parameter", `${repeated} is given more than once`);
+    if (form.has("client_secret") || form.has("client_assertion")) {
+      return invalid("client-authentication", "the client authenticates in the body as well as with HTTP Basic, or instead of it");
+    }
+    const unauthorized = (rule: OidcRule, why: string) => refuse(request, rule, why, jsonResponse(401, { error: "invalid_client" }, { "WWW-Authenticate": "Basic" }));
+    if (!request.basic) return unauthorized("client-authentication", "no HTTP Basic client authentication");
+    if (!clientAuthenticated(request)) return unauthorized("client-credentials", `the client authenticates as ${JSON.stringify(request.basic.id)} with another secret than its own`);
+    const required = (...names: OidcRule[]) => {
+      const missing = names.find((name) => !form.get(name));
+      return missing ? invalid(missing, `${missing} is required`) : null;
+    };
+    if (request.endpoint === "revocation") return required("token");
+    const grant = form.get("grant_type");
+    if (!grant) return invalid("grant_type", "grant_type is required");
+    if (grant === "authorization_code") {
+      const missing = required("code", "redirect_uri", "code_verifier");
+      if (missing) return missing;
+      if (!/^[A-Za-z0-9._~-]{43,128}$/.test(form.get("code_verifier")!)) return invalid("code_verifier", "code_verifier is not 43 to 128 unreserved characters");
+      return null;
+    }
+    if (grant === "refresh_token") return required("refresh_token");
+    return refuse(request, "grant_type", `grant_type ${grant} is not granted here`, jsonResponse(400, { error: "unsupported_grant_type" }));
+  };
+
   const answerFor = (person: Person, nonce: string | null, opts: AuthorizeOptions, refreshToken: string | null): TokenAnswer => ({
     access_token: provider.accessToken(person, opts.accessToken),
     ...(nonce === null ? {} : { id_token: provider.idToken(person, nonce, opts.idToken) }),
@@ -355,7 +443,6 @@ export const startFakeProvider = (options: ProviderOptions = {}): FakeProvider =
   };
 
   const tokenEndpoint = (request: ProviderRequest): Response => {
-    if (!clientAuthenticated(request)) return jsonResponse(401, { error: "invalid_client" }, { "WWW-Authenticate": "Basic" });
     const { form } = request;
     if (form.get("grant_type") === "authorization_code") {
       const code = form.get("code") ?? "";
@@ -389,7 +476,6 @@ export const startFakeProvider = (options: ProviderOptions = {}): FakeProvider =
     jwks: () => jsonResponse(200, { keys: [...provider.extraJwks, ...provider.keys.map((key) => key.jwk)] }),
     token: tokenEndpoint,
     revocation: (request) => {
-      if (!clientAuthenticated(request)) return jsonResponse(401, { error: "invalid_client" }, { "WWW-Authenticate": "Basic" });
       const token = request.form.get("token") ?? "";
       if (provider.refreshTokens.delete(token)) provider.revoked.push(token);
       return new Response(null, { status: 200 });
@@ -462,6 +548,7 @@ export const startFakeProvider = (options: ProviderOptions = {}): FakeProvider =
       listener = Bun.serve({ port, fetch: handle });
       up = true;
     },
+    expectViolation: (rule, times) => expectViolation("oidc", rule, times),
     heal() {
       provider.hooks = {};
       provider.editDiscovery = null;

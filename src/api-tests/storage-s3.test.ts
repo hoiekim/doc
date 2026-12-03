@@ -638,6 +638,9 @@ describe("a server whose credentials the store refuses", () => {
       const rows = await fileRows();
       const keys = s3.keys();
       s3.clearRequests();
+      // Signed with the wrong secret, every request is one the store refuses: the upload, the clean-up of the
+      // object it did not write, and the lookup of the readable file below.
+      s3.expectViolation("SignatureDoesNotMatch", 3);
       const res = await post(client, { pageId, name: "refused.txt" }, "x", "text/plain");
       expect(res.status).toBe(500);
       expect(res.body).toEqual(apiError("internal_error", "Something went wrong"));

@@ -1,20 +1,36 @@
 import { check, type Answer } from "./header-policy";
 
 /**
- * Contract violations: answers of the server that break its header policy (header-policy.ts). Each is
- * collected here as it happens, and `preload.ts` (loaded for every test file by `bunfig.toml`) fails the
- * test that leaves any behind, in a global `afterEach`: a violation fails its test even when the test
- * swallowed the error the client threw for it.
+ * Contract violations: answers of the server that break its header policy (header-policy.ts), and
+ * requests it sends to a fake of an outside service that the real service would refuse (oidc.ts, s3.ts,
+ * smtp.ts, tls-smtp.ts, webhook.ts). Each is collected here as it happens, and `preload.ts` (loaded for
+ * every test file by `bunfig.toml`) fails the test that leaves any behind, in a global `afterEach`: a
+ * violation fails its test even when the server coped with the fake's error answer, or the test
+ * swallowed the error the client threw.
+ *
+ * A test that is about such a request says so beforehand with `expectViolation` (each fake has one): the
+ * expected violations are not reported, and one that does not happen fails the test instead.
  */
 
 export interface Violation {
-  /** What noticed it: `header-policy`. */
+  /** What noticed it: `header-policy`, or the fake (`oidc`, `s3`, `smtp`, `webhook`). */
   source: string;
+  /** The fake's name for the rule that was broken (`code_verifier`, `content-length`…); empty for the header policy. */
+  rule: string;
   detail: string;
+}
+
+interface Expectation {
+  source: string;
+  rule: string;
+  left: number;
+  /** Where the test asked for it. */
+  where: string;
 }
 
 interface State {
   violations: Violation[];
+  expectations: Expectation[];
   preloaded: boolean;
   /** `APP_URL` of each server the harness started, by port: it decides whether cookies are `Secure`. */
   appUrls: Map<number, string>;
@@ -22,14 +38,34 @@ interface State {
 
 // One state for the whole run, however the module is reached.
 const KEY = Symbol.for("doc.api-tests.contract");
-const state: State = ((globalThis as Record<symbol, State>)[KEY] ??= { violations: [], preloaded: false, appUrls: new Map() });
+const state: State = ((globalThis as Record<symbol, State>)[KEY] ??= { violations: [], expectations: [], preloaded: false, appUrls: new Map() });
 
 export const report = (violation: Violation) => {
-  state.violations.push(violation);
+  const expected = state.expectations.find((e) => e.source === violation.source && e.rule === violation.rule && e.left > 0);
+  if (expected) expected.left--;
+  else state.violations.push(violation);
 };
 
-/** The violations collected since the last call, as lines; forgets them. */
-export const settle = (): string[] => state.violations.splice(0).map((v) => `[${v.source}] ${v.detail}`);
+/** A fake's report of a request the real service would refuse. */
+export const reportViolation = (source: string, rule: string, detail: string) => report({ source, rule, detail });
+
+/**
+ * Declares that the current test makes the server send `times` requests that break `rule` of `source`'s
+ * contract: they are not reported. Fewer than that fail the test as well.
+ */
+export const expectViolation = (source: string, rule: string, times = 1) => {
+  const where = new Error().stack?.split("\n").find((line) => line.includes(".test.ts"))?.trim() ?? "";
+  state.expectations.push({ source, rule, left: times, where });
+};
+
+/** The violations collected and the expectations not met since the last call, as lines; forgets them. */
+export const settle = (): string[] => [
+  ...state.violations.splice(0).map((v) => `[${v.source}${v.rule ? ` ${v.rule}` : ""}] ${v.detail}`),
+  ...state.expectations
+    .splice(0)
+    .filter((e) => e.left > 0)
+    .map((e) => `[${e.source} ${e.rule}] expected ${e.left} more violation(s) of this rule that did not happen (${e.where})`),
+];
 
 /** Called by preload.ts. */
 export const markPreloaded = () => {
@@ -68,7 +104,7 @@ export const guardAnswer = (answer: Answer, options: GuardOptions = {}) => {
   if (options.outsideHeaderPolicy) return;
   const problems = check(answer);
   if (!problems.length) return;
-  for (const detail of problems) report({ source: "header-policy", detail });
+  for (const detail of problems) report({ source: "header-policy", rule: "", detail });
   throw new HeaderPolicyError(problems);
 };
 
