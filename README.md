@@ -195,7 +195,9 @@ bun run build && bun run start
 ```
 
 The API suite in `src/api-tests` builds the server, starts it as a process of its own and tests every
-endpoint through HTTP and WebSocket only. It wipes the test database:
+endpoint through HTTP and WebSocket only. Every answer is also held to the server's header policy, and its
+stand-ins for outside services refuse what the real services refuse (`src/api-tests/README.md`). It wipes the
+test database:
 
 ```sh
 TEST_DATABASE_URL=postgres://localhost:5432/doc_test bun run test:api

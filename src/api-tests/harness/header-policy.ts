@@ -2,8 +2,8 @@
  * The server's header policy, as a table: for every kind of answer the server gives, the headers it
  * carries and their values, read from where the server sets them (`src/server/src`), with a pointer to
  * that code. `check` holds an answer against it. The suite's clients run every answer they receive
- * through it (`Client` in client.ts, `rawRequest` in raw-http.ts, `checkedFetch` for anything else), so
- * a test fails when an answer
+ * through it (`Client` in client.ts, the `rawRequest` helpers of raw-http.ts and admin.ts, `checkedFetch`
+ * for anything else; src/api-tests/README.md lists what is left unchecked), so a test fails when an answer
  *
  * - is missing a header its kind carries, or has another value for it;
  * - carries a header its kind does not list and that is not one of the `TRANSPORT` headers hyper adds on

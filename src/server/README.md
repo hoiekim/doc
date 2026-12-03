@@ -28,9 +28,11 @@ they do in the web app's TypeScript.
 Two sets of tests hold it to that behaviour:
 
 - **The API suite, `src/api-tests`** (Bun test files). It starts the server as a process of its own on an empty
-  database and talks to it only as a client would: HTTP, WebSocket, the database, the files on disk, a stand-in
-  SMTP server, S3 store and OpenID Connect provider. Nothing in it imports server code and expected values are
-  literals:
+  database and talks to it only as a client would: HTTP, WebSocket, the database, the files on disk, and
+  stand-ins for an SMTP server, an S3 store, an OpenID Connect provider and a Discord webhook that refuse what
+  the real services refuse. Nothing in it imports server code and expected values are literals. Every answer is
+  also held to the server's header policy (`src/api-tests/harness/header-policy.ts`), so a header the server
+  drops or starts sending fails a test; `src/api-tests/README.md` explains the checks:
 
   ```sh
   TEST_DATABASE_URL=postgres://localhost:5432/doc_test bun run test:api   # builds the server first
