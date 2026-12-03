@@ -27,9 +27,6 @@
 //!   beyond the range of a double (`1e999`, which JavaScript reads as
 //!   `Infinity`) and nesting deeper than 128 levels. A token, cookie or
 //!   provider answer containing one of these is malformed here.
-//! - `error.slice(0, 64)` on the callback's `error` parameter can cut a
-//!   surrogate pair in half in JavaScript; a Rust string cannot hold half a
-//!   pair, so the pair is kept whole (65 units).
 //! - Unlike `fetch`, this client only speaks plain `http:` and `https:`
 //!   (anything else is "auth is unreachable") and neither offers nor undoes
 //!   compression. It sends no `User-Agent` or `Accept-Encoding` header.
