@@ -49,7 +49,7 @@ impl RowRecord {
         }
     }
 
-    /// `row.created_at.toISOString()`.
+    /// The creation time as an ISO string.
     pub fn created_iso(&self) -> String {
         micros_to_iso(self.created_at)
     }
@@ -58,7 +58,7 @@ impl RowRecord {
         micros_to_iso(self.updated_at)
     }
 
-    /// `toRow(row)`.
+    /// The row as the API returns it.
     pub fn to_json(&self) -> Value {
         json!({
             "id": self.id,
@@ -72,7 +72,7 @@ impl RowRecord {
     }
 }
 
-/// `toProperty(row)`.
+/// A property from its `base_properties` row.
 pub fn to_property(row: &Row) -> Property {
     Property {
         id: row.str("id"),
@@ -87,7 +87,7 @@ pub fn to_property(row: &Row) -> Property {
     }
 }
 
-/// `toView(row)`.
+/// A view as the API returns it, from its `base_views` row.
 pub fn to_view(row: &Row) -> Value {
     json!({
         "id": row.str("id"),
@@ -118,7 +118,7 @@ pub async fn load_views(page_id: &str, conn: Conn<'_>) -> Result<Vec<Value>> {
     Ok(rows.iter().map(to_view).collect())
 }
 
-/// `toBase(access)`.
+/// The base as the API returns it: the page with its properties and views.
 pub async fn to_base(access: &PageAccess) -> Result<Value> {
     let id = access.id();
     let (properties, views) = tokio::try_join!(load_properties(&id, db()), load_views(&id, db()))?;

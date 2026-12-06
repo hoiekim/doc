@@ -18,12 +18,11 @@ file: export it first (`set -a; . ./.env; set +a`), or it starts on the defaults
 
 ## How it is kept the same
 
-The server was written as a file-by-file port of a TypeScript server for Bun, and answers as that one did. What it
-answers is in many places defined by what JavaScript does, so the code goes through `src/jsutil.rs` instead of the
-nearest Rust equivalent: string lengths and cuts in UTF-16 units, `String(x)` and `Number(x)`, number formatting,
-`JSON.stringify` (key order included), `Date.parse`, and half surrogate pairs (carried in private-use code points,
-see `jsutil.rs`). Documents stay JSON trees (`serde_json::Value`), never typed structs, so unknown keys survive as
-they do in the web app's TypeScript.
+What the server answers is in many places defined by what JavaScript does, so the code goes through `src/jsutil.rs`
+instead of the nearest Rust equivalent: string lengths and cuts in UTF-16 units, `String(x)` and `Number(x)`,
+number formatting, `JSON.stringify` (key order included), `Date.parse`, and half surrogate pairs (carried in
+private-use code points, see `jsutil.rs`). Documents stay JSON trees (`serde_json::Value`), never typed structs, so
+unknown keys survive as they do in the web app's TypeScript.
 
 Two sets of tests hold it to that behaviour:
 
@@ -46,8 +45,8 @@ Two sets of tests hold it to that behaviour:
   `src/client/common` (schema, text, HTML and Markdown, formulas, base cells, dates, numbers, ordering keys), over
   tables and seeded random inputs and write what it answers to JSON; `cargo test -p doc-server`
   (`bun run test:server`) compares the Rust ports with it. Regenerate a fixture with
-  `bun src/server/tests/fixtures/gen-<name>.ts` after changing the TypeScript. `auth-client.json` records what
-  the TypeScript OpenID Connect client the server was ported from did in each scenario; it is edited by hand.
+  `bun src/server/tests/fixtures/gen-<name>.ts` after changing the TypeScript. `auth-client.json` holds what
+  the OpenID Connect client must answer and send in each scenario; it has no generator and is edited by hand.
 
 A change to the web app's logic that the server ports is made in `src/client/common` and in its port here; a
 change to the API is pinned in `src/api-tests`.

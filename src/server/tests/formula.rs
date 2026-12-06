@@ -337,7 +337,7 @@ fn error_values_match() {
 // ---------------------------------------------------------------------------
 // Where JavaScript cuts a surrogate pair in half, so does the port: the half
 // rides in a carrier (see `jsutil`) and is written as JavaScript writes it.
-// The fixture marks these cases `~`; the values here were read off Bun.
+// The fixture marks these cases `~`; the values here are what JavaScript gives.
 
 #[test]
 fn half_characters_are_cut_as_javascript_cuts_them() {

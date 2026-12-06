@@ -200,7 +200,7 @@ mod tests {
 
     #[test]
     fn time_zones_match_intl() {
-        // What `new Intl.DateTimeFormat("en", { timeZone })` accepts on Bun 1.4.4.
+        // What `new Intl.DateTimeFormat("en", { timeZone })` accepts in JavaScript.
         let accepted = [
             "+05", "+23:59", "Etc/GMT+1", "-00:00", "+00:00", "+0000", "+2359", "EST5EDT", "Asia/Calcutta", "asia/kolkata", "ETC/utc",
             "Zulu", "Universal", "GMT0", "GMT+0", "GMT-0", "Greenwich", "UCT", "PST8PDT", "CET", "Japan", "America/Argentina/Buenos_Aires",

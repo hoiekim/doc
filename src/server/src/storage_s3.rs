@@ -1,9 +1,9 @@
 //! The S3 driver of `storage.rs`: objects in an S3-compatible
 //! bucket, with requests signed by AWS Signature Version 4.
 //!
-//! Like Bun's client, an upload of 5 MiB or more goes up as a multipart
-//! upload in parts of 5 MiB, a smaller one as a single PUT, and a copy reads
-//! the source and writes it again. The payload is not signed
+//! An upload of 5 MiB or more goes up as a multipart upload in parts of
+//! 5 MiB, a smaller one as a single PUT, and a copy reads the source and
+//! writes it again. The payload is not signed
 //! (`UNSIGNED-PAYLOAD`), so nothing is buffered beyond one part.
 
 use std::io;
@@ -251,7 +251,7 @@ impl S3Driver {
     }
 
     /// The object's size, or `None` when the store has no such object or
-    /// cannot be asked (`file.stat().catch(() => null)` in the original).
+    /// cannot be asked.
     pub async fn get(&self, key: &str) -> io::Result<Option<StoredObject>> {
         let Ok(response) = self.request(Method::HEAD, key, &[]).send().await else { return Ok(None) };
         if !response.status().is_success() {
@@ -272,7 +272,7 @@ impl S3Driver {
     }
 
     pub async fn remove(&self, key: &str) -> io::Result<()> {
-        // Failures are ignored, as in the original.
+        // Failures are ignored, deliberately.
         let _ = self.request(Method::DELETE, key, &[]).send().await;
         Ok(())
     }

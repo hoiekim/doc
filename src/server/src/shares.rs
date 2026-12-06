@@ -29,8 +29,8 @@ pub struct ShareParts<'a> {
     pub page_slug_id: &'a str,
 }
 
-/// The `Share` the API returns. Fails where `encodeURIComponent` throws in
-/// the original: for a title whose slug was cut inside a surrogate pair.
+/// The `Share` the API returns. Fails, as `encodeURIComponent` does in
+/// JavaScript, for a title whose slug was cut inside a surrogate pair.
 pub fn share_json(share: &ShareParts) -> Result<Value> {
     let slug = try_encoded_title_slug(share.page_title).ok_or_else(|| AppError::other("URI malformed"))?;
     Ok(json!({
@@ -44,7 +44,7 @@ pub fn share_json(share: &ShareParts) -> Result<Value> {
     }))
 }
 
-/// `toShare(row)` for a row of [`share_query`].
+/// [`share_json`] for a row of [`share_query`].
 pub fn to_share(row: &Row) -> Result<Value> {
     share_json(&ShareParts {
         id: &row.str("id"),

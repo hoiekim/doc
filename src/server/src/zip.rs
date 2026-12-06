@@ -114,7 +114,7 @@ fn end_of_central_directory(count: usize, size: u64, offset: u64) -> Vec<u8> {
     out
 }
 
-/// `Bun.deflateSync(raw)`: a raw deflate stream at the default level.
+/// A raw deflate stream at the default level.
 fn deflate(raw: &[u8]) -> io::Result<Vec<u8>> {
     let mut encoder = DeflateEncoder::new(Vec::with_capacity(raw.len() / 2 + 16), Compression::default());
     encoder.write_all(raw)?;

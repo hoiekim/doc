@@ -1,10 +1,9 @@
 //! The connection pool, queries and migrations.
 //!
-//! The original wrote its queries as tagged templates and let Postgres work
-//! out the type of every parameter. This module keeps both habits:
-//! [`sql!`] builds a query from a template whose `{}` are values or nested
-//! fragments, and every value travels as text of unknown type, so the queries
-//! read like the ones they port and Postgres coerces them the same way.
+//! Queries are written as templates, and Postgres works out the type of
+//! every parameter: [`sql!`] builds a query from a template whose `{}` are
+//! values or nested fragments, and every value travels as text of unknown
+//! type, which Postgres coerces to what the query needs.
 
 use std::error::Error as StdError;
 use std::fmt;
@@ -410,7 +409,7 @@ impl<'a> FromSql<'a> for Cell {
 }
 
 /// `new Date(value).toISOString()` for a timestamp in microseconds: JavaScript
-/// dates hold milliseconds, so the rest is dropped, as the original's driver (`Bun.SQL`) did.
+/// dates hold milliseconds, so the rest is dropped. The API's timestamps have this form.
 pub fn micros_to_iso(micros: i64) -> String {
     let millis = micros.div_euclid(1000);
     match Utc.timestamp_millis_opt(millis).single() {
@@ -420,8 +419,8 @@ pub fn micros_to_iso(micros: i64) -> String {
 }
 
 impl Cell {
-    /// The value as JSON, the way the original's driver (`Bun.SQL`) handed it to JavaScript:
-    /// timestamps as ISO strings, 64-bit integers as numbers.
+    /// The value as JSON, as the API's answers carry it: timestamps as ISO
+    /// strings, 64-bit integers as numbers.
     pub fn into_json(self) -> Value {
         match self {
             Cell::Null => Value::Null,
@@ -582,7 +581,7 @@ static POOL: OnceLock<Pool> = OnceLock::new();
 /// URL without a user connects as the operating-system user, as libpq does.
 /// `?host=/socket/dir`: the directory of a Unix socket. The host name of the
 /// URL is then not used, and the socket is the one of the URL's port (5432
-/// without one), as in the original.
+/// without one).
 fn socket_config(url: &str) -> Option<tokio_postgres::Config> {
     let parsed = url::Url::parse(url).ok()?;
     let directory = parsed.query_pairs().find(|(key, value)| key == "host" && value.starts_with('/')).map(|(_, value)| value.into_owned())?;
@@ -734,7 +733,8 @@ pub async fn migrate() -> Result<(), DbError> {
             Ok(true)
         })
         .await?;
-        // As in the original, this line is logged whether or not this copy ran the migration.
+        // This line is logged whether or not this copy ran the migration (the
+        // API suite's `server-process.test.ts` reads it from both copies).
         let _ = ran;
         logger::info_with("migration applied", serde_json::json!({ "name": name }));
     }

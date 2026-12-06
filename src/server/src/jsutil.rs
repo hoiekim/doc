@@ -1,12 +1,12 @@
 //! JavaScript-compatible building blocks.
 //!
 //! A lot of what the server answers is defined by what JavaScript does, as
-//! the TypeScript it was ported from and the web app (`src/client/common`) do:
-//! string lengths count UTF-16 code units, `String(value)` and `Number(value)`
-//! coerce, numbers print the way `Number.prototype.toString` prints them, and
-//! JSON written with `JSON.stringify` orders integer-like keys first.
-//! Everything ported from TypeScript goes through these helpers instead of the
-//! nearest Rust equivalent, so it gives the same answers.
+//! in the web app (`src/client/common`): string lengths count UTF-16 code
+//! units, `String(value)` and `Number(value)` coerce, numbers print the way
+//! `Number.prototype.toString` prints them, and JSON written with
+//! `JSON.stringify` orders integer-like keys first. Code that must answer as
+//! JavaScript does goes through these helpers instead of the nearest Rust
+//! equivalent.
 
 use serde_json::{Map, Number, Value};
 
@@ -14,8 +14,8 @@ use serde_json::{Map, Number, Value};
 // Strings
 
 // A JavaScript string is a sequence of UTF-16 code units and may hold half a
-// surrogate pair: `"\ud83d"` parses, and `"😀".slice(0, 1)` is one. What Bun
-// does with such a string is observable: written as UTF-8 (a text parameter,
+// surrogate pair: `"\ud83d"` parses, and `"😀".slice(0, 1)` is one. What
+// becomes of such a string is observable: written as UTF-8 (a text parameter,
 // a mail) the half becomes U+FFFD, and `JSON.stringify` writes it as an
 // escape, which Postgres refuses in `jsonb`. A Rust string cannot hold a lone
 // surrogate, so one rides in a "carrier": the private-use code point

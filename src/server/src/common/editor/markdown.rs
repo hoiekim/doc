@@ -23,8 +23,8 @@
 //!   mark writes nothing but takes part in the bookkeeping: it sorts before
 //!   every real mark and can make the marks after it close and reopen.
 //! - A table without rows makes the original throw a `TypeError`
-//!   (`head!.join` of `undefined`), which the original export answered with a 500.
-//!   `try_doc_to_markdown` reports it as an error; `doc_to_markdown` writes
+//!   (`head!.join` of `undefined`). `try_doc_to_markdown` reports it as an
+//!   error, which the export answers with a 500; `doc_to_markdown` writes
 //!   such a table as HTML, the way tables that do not fit Markdown are
 //!   written, and never fails.
 

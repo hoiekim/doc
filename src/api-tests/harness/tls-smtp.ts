@@ -60,9 +60,9 @@ export const testCertificates = (): TestCertificates | null => {
 };
 
 /**
- * Environment that makes a server trust the test authority: Node and Bun read
- * `NODE_EXTRA_CA_CERTS`; OpenSSL and the common Rust root-certificate loaders
- * read `SSL_CERT_FILE`.
+ * Environment that makes a server trust the test authority: the server reads
+ * `NODE_EXTRA_CA_CERTS` (as Node does); OpenSSL and the common Rust
+ * root-certificate loaders read `SSL_CERT_FILE`.
  */
 export const trustEnv = (certs: TestCertificates): Record<string, string> => ({ NODE_EXTRA_CA_CERTS: certs.caFile, SSL_CERT_FILE: certs.caFile });
 

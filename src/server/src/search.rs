@@ -135,7 +135,7 @@ impl Highlighter {
     }
 }
 
-/// `highlight(text, words, rawQuery)`.
+/// The text with the query's matches highlighted.
 pub fn highlight(text: Option<&str>, words: &[String], raw_query: &str) -> String {
     Highlighter::new(words, raw_query).highlight(text)
 }

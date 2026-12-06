@@ -181,8 +181,7 @@ fn parsed_markdown_serializes_back() {
 }
 
 /// The assertions of `client/common/editor/markdown.test.ts` that are about
-/// the serializer, and the serialization ones of the original's export route
-/// tests.
+/// the serializer, and further serialization cases of the export.
 #[test]
 fn ported_test_cases() {
     // "escapes special characters": the parser reads the text back unchanged,
@@ -388,8 +387,8 @@ fn random_documents_match() {
 
 /// Not about the ports: `serde_json` without its `float_roundtrip` feature
 /// reads some numbers one unit in the last place off, where `JSON.parse`
-/// rounds correctly, and `String(n)` then prints different digits. Bun
-/// prints `123456789012345680000` for this one.
+/// rounds correctly, and `String(n)` then prints different digits.
+/// JavaScript prints `123456789012345680000` for this one.
 #[test]
 #[ignore = "serde_json parses 123456789012345680000 one ulp low without float_roundtrip"]
 fn large_json_numbers_parse_like_javascript() {

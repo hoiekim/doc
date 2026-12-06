@@ -15,9 +15,9 @@ use crate::jsutil::utf16_len;
 const MAX_DEPTH: usize = 100;
 const MAX_NODES: usize = 200_000;
 
-/// Names every JavaScript object answers `in` for. The original looked types
-/// up with `type in nodeSpecs`, so these passed as known types; they are kept
-/// passing so the server accepts the same documents it always has.
+/// Names every JavaScript object answers `in` for. They pass as known types,
+/// deliberately, so the server accepts the same documents it always has
+/// (stored documents may hold them).
 fn is_inherited_name(name: &str) -> bool {
     matches!(
         name,
@@ -98,7 +98,7 @@ impl Checker<'_> {
 }
 
 /// Structural check of an editor document from an untrusted client. The
-/// error is the message of the 400 the original answered.
+/// error is the message of the 400 answer.
 pub fn validate_doc(value: &Value, field: &str, root_type: &str) -> Result<Value, String> {
     Checker { field, count: 0, positions: 0 }.check(value, 0)?;
     if node_type(value) != root_type {

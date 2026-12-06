@@ -1,5 +1,5 @@
 //! Holds `common/jsnum.rs` (and `number_text` of `common/bases.rs`) to
-//! Bun's numbers, through `fixtures/numbers.json` (written by
+//! JavaScript's numbers, through `fixtures/numbers.json` (written by
 //! `fixtures/gen-numbers.ts`).
 
 mod support;
