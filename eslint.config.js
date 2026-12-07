@@ -3,11 +3,11 @@ import tsPlugin from "@typescript-eslint/eslint-plugin";
 import reactHooks from "eslint-plugin-react-hooks";
 import globals from "globals";
 
-// tsconfig's bun types declare Node's globals for every file, so TypeScript accepts them in browser
-// code; this list is what refuses them.
-const nodeOnlyGlobals = Object.keys(globals.node)
+// tsconfig's bun types declare Node's and Bun's globals for every file, so TypeScript accepts them in
+// browser code; this list is what refuses them.
+const nonBrowserGlobals = [...new Set([...Object.keys(globals.node), ...Object.keys(globals.bunBuiltin)])]
   .filter((name) => !(name in globals.browser))
-  .map((name) => ({ name, message: "The web app runs in the browser, which has no Node globals." }));
+  .map((name) => ({ name, message: "The web app runs in the browser, which has no Node or Bun globals." }));
 
 export default [
   {
@@ -25,7 +25,7 @@ export default [
       "react-hooks/exhaustive-deps": "warn",
       "no-unused-vars": "off",
       "no-undef": "off",
-      "no-restricted-globals": ["error", ...nodeOnlyGlobals],
+      "no-restricted-globals": ["error", ...nonBrowserGlobals],
       "no-async-promise-executor": "error",
       "no-case-declarations": "error",
       "no-prototype-builtins": "error",
