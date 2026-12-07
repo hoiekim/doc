@@ -93,7 +93,7 @@ async fn login(ctx: &mut Ctx) -> Result<Reply> {
 }
 
 async fn logout(ctx: &mut Ctx) -> Result<Reply> {
-    let session = ctx.session().clone();
+    let session = ctx.require_session()?.clone();
     sign_out(ctx).await?;
     if session.auth_sid.as_deref().is_some_and(|sid| !sid.is_empty()) {
         return Ok(provider_logout(session.auth_refresh_token).await.into());
@@ -174,6 +174,7 @@ async fn reset_password(ctx: &mut Ctx) -> Result<Reply> {
 
 async fn change_password(ctx: &mut Ctx) -> Result<Reply> {
     require_local_login(PASSWORDS_OFF)?;
+    let session_id = ctx.require_session()?.id.clone();
     let body = input(read_json(ctx).await?);
     let current = body.string("currentPassword", TYPED_PASSWORD)?;
     let next = body.string("newPassword", PASSWORD_RULE)?;
@@ -183,7 +184,7 @@ async fn change_password(ctx: &mut Ctx) -> Result<Reply> {
         return Err(http_error(400, "invalid_password", "Current password is incorrect"));
     }
     db().execute(sql!("UPDATE users SET password_hash = {}, updated_at = now() WHERE id = {}", hash_password(&next).await?, &user.id)).await?;
-    revoke_user_sessions(&user.id, Some(&ctx.session().id)).await?;
+    revoke_user_sessions(&user.id, Some(&session_id)).await?;
     send_mail(render_mail(
         &user.email,
         "Your password was changed",
@@ -197,6 +198,7 @@ async fn change_password(ctx: &mut Ctx) -> Result<Reply> {
 }
 
 async fn sessions(ctx: &mut Ctx) -> Result<Reply> {
+    let current = ctx.require_session()?.id.clone();
     let rows = db()
         .query(sql!(
             "SELECT id, user_agent, ip, created_at, last_seen_at FROM sessions
@@ -204,7 +206,6 @@ async fn sessions(ctx: &mut Ctx) -> Result<Reply> {
             &ctx.user().id
         ))
         .await?;
-    let current = &ctx.session().id;
     Ok(Value::Array(
         rows.iter()
             .map(|r| {
@@ -214,7 +215,7 @@ async fn sessions(ctx: &mut Ctx) -> Result<Reply> {
                     "ip": r.opt_str("ip"),
                     "createdAt": r.iso("created_at"),
                     "lastSeenAt": r.iso("last_seen_at"),
-                    "current": &r.str("id") == current,
+                    "current": r.str("id") == current,
                 })
             })
             .collect(),
@@ -223,9 +224,10 @@ async fn sessions(ctx: &mut Ctx) -> Result<Reply> {
 }
 
 async fn revoke_session(ctx: &mut Ctx) -> Result<Reply> {
+    let current = ctx.require_session()?.id.clone();
     let id = input(read_json(ctx).await?).uuid("id")?;
     db().execute(sql!("DELETE FROM sessions WHERE id = {} AND user_id = {}", &id, &ctx.user().id)).await?;
-    if id == ctx.session().id {
+    if id == current {
         ctx.cookies.push(cleared_session_cookie());
     }
     empty()

@@ -138,7 +138,7 @@ export interface ProviderRequest {
   at: number;
 }
 
-export type Endpoint = "discovery" | "jwks" | "token" | "revocation" | "authorize" | "logout";
+export type Endpoint = "discovery" | "jwks" | "token" | "introspection" | "revocation" | "authorize" | "logout";
 
 /** What the token endpoint answers a code or a refresh token with. */
 export interface TokenAnswer {
@@ -263,6 +263,10 @@ export interface FakeProvider {
   issueCode(grant: { person: Person; nonce: string; codeChallenge: string; redirectUri: string } & AuthorizeOptions): string;
   /** The refresh tokens issued so far that still work, with the person each belongs to. */
   refreshTokens: Map<string, Person>;
+  /** Active API keys for `/oauth/introspect`, keyed by the secret presented. */
+  apiKeys: Map<string, { person: Person; scopes: string[]; id: string }>;
+  /** Issues an API key for `person` with `scopes`, returning `{ id, secret }`. */
+  issueApiKey(person: Person, scopes: string[]): { id: string; secret: string };
   /** Refresh tokens the app revoked. */
   revoked: string[];
 
@@ -377,6 +381,7 @@ export const startFakeProvider = (options: ProviderOptions = {}): FakeProvider =
     "GET /.well-known/openid-configuration": "discovery",
     "GET /.well-known/jwks.json": "jwks",
     "POST /oauth/token": "token",
+    "POST /oauth/introspect": "introspection",
     "POST /oauth/revoke": "revocation",
     "GET /oauth/authorize": "authorize",
     "GET /logout": "logout",
@@ -399,7 +404,7 @@ export const startFakeProvider = (options: ProviderOptions = {}): FakeProvider =
   /** The answer to a request that breaks an `OidcRule`, reported as a violation; null for one that breaks none. Before any hook or hold. */
   const refusal = (request: ProviderRequest): Response | null => {
     const invalid = (rule: OidcRule, why: string) => refuse(request, rule, why, jsonResponse(400, { error: "invalid_request", error_description: why }));
-    if (request.endpoint !== "token" && request.endpoint !== "revocation") return null;
+    if (request.endpoint !== "token" && request.endpoint !== "introspection" && request.endpoint !== "revocation") return null;
     const type = (request.headers["content-type"] ?? "").split(";")[0]!.trim().toLowerCase();
     if (type !== "application/x-www-form-urlencoded") return invalid("content-type", `the body is ${type || "untyped"}, not a form`);
     const { form } = request;
@@ -415,7 +420,7 @@ export const startFakeProvider = (options: ProviderOptions = {}): FakeProvider =
       const missing = names.find((name) => !form.get(name));
       return missing ? invalid(missing, `${missing} is required`) : null;
     };
-    if (request.endpoint === "revocation") return required("token");
+    if (request.endpoint === "revocation" || request.endpoint === "introspection") return required("token");
     const grant = form.get("grant_type");
     if (!grant) return invalid("grant_type", "grant_type is required");
     if (grant === "authorization_code") {
@@ -475,6 +480,19 @@ export const startFakeProvider = (options: ProviderOptions = {}): FakeProvider =
     discovery: () => jsonResponse(200, provider.editDiscovery ? provider.editDiscovery(provider.discovery()) : provider.discovery()),
     jwks: () => jsonResponse(200, { keys: [...provider.extraJwks, ...provider.keys.map((key) => key.jwk)] }),
     token: tokenEndpoint,
+    introspection: (request) => {
+      const token = request.form.get("token") ?? "";
+      const key = provider.apiKeys.get(token);
+      if (!key) return jsonResponse(200, { active: false });
+      return jsonResponse(200, {
+        active: true,
+        sub: key.person.sub,
+        username: key.person.username,
+        role: key.person.role ?? "member",
+        scope: key.scopes.join(" "),
+        jti: key.id,
+      });
+    },
     revocation: (request) => {
       const token = request.form.get("token") ?? "";
       if (provider.refreshTokens.delete(token)) provider.revoked.push(token);
@@ -560,6 +578,7 @@ export const startFakeProvider = (options: ProviderOptions = {}): FakeProvider =
       issuer,
       authorization_endpoint: `${issuerBase}/oauth/authorize`,
       token_endpoint: `${issuerBase}/oauth/token`,
+      introspection_endpoint: `${issuerBase}/oauth/introspect`,
       revocation_endpoint: `${issuerBase}/oauth/revoke`,
       jwks_uri: `${issuerBase}/.well-known/jwks.json`,
       end_session_endpoint: `${issuerBase}/logout`,
@@ -626,6 +645,13 @@ export const startFakeProvider = (options: ProviderOptions = {}): FakeProvider =
       return code;
     },
     refreshTokens: new Map(),
+    apiKeys: new Map(),
+    issueApiKey(person, scopes) {
+      const id = `key_${nextId++}`;
+      const secret = `doc_key_${id}_${randomBytes(12).toString("hex")}`;
+      provider.apiKeys.set(secret, { person, scopes, id });
+      return { id, secret };
+    },
     revoked: [],
     async stop() {
       holds.clear();

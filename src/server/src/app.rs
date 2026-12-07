@@ -118,19 +118,29 @@ fn target(request: &Request<Incoming>) -> Target {
     }
 }
 
+/// Read-only `POST` endpoints that accept an API key with only the `read` scope.
+fn is_read_only_route(method: &str, route_path: &str) -> bool {
+    method == "GET"
+        || method == "HEAD"
+        || (method == "POST"
+            && matches!(route_path, "/bases/resolve-pages" | "/bases/:id/rows/query" | "/synced-blocks/lookup"))
+}
+
 async fn route(app: &App, request: Request<Incoming>, target: Target, ip: String, user_id: &mut Option<String>) -> Result<Response<Body>> {
     let auth = authenticate(request.headers()).await?;
     *user_id = auth.as_ref().map(|a| a.user.id.clone());
     if target.path == "/api/ws" {
         let Some(auth) = auth else { return Ok(fail(401, "unauthorized", "Sign in required")) };
-        return upgrade(request, auth.user, auth.session).await;
+        let Some(session) = auth.session else { return Ok(fail(401, "unauthorized", "Sign in required")) };
+        return upgrade(request, auth.user, session).await;
     }
     let (parts, body) = request.into_parts();
     let mut unread = Unread(Some(body));
     let method = parts.method.as_str().to_string();
     // The identity provider posts its events from its own server, each one signed.
     let provider_event = target.path == "/api/auth/events" && config().sso.is_some();
-    if method != "GET" && method != "HEAD" && !provider_event && !same_origin(&parts.headers) {
+    let is_api_key = auth.as_ref().is_some_and(|a| a.api_key_scopes.is_some());
+    if method != "GET" && method != "HEAD" && !provider_event && !is_api_key && !same_origin(&parts.headers) {
         return Err(http_error(403, "forbidden_origin", "Cross-origin request rejected"));
     }
     let sub_path = &target.path["/api".len()..];
@@ -140,8 +150,16 @@ async fn route(app: &App, request: Request<Incoming>, target: Target, ip: String
     if !found.route.is_public && auth.is_none() {
         return Err(unauthorized());
     }
+    if !found.route.is_public {
+        if let Some(scopes) = auth.as_ref().and_then(|a| a.api_key_scopes.as_ref()) {
+            let required = if is_read_only_route(&method, found.route.path) { "read" } else { "write" };
+            if !scopes.iter().any(|s| s == required) {
+                return Err(http_error(403, "forbidden", "API key lacks the required scope"));
+            }
+        }
+    }
     let (user, session, refreshed) = match auth {
-        Some(auth) => (Some(auth.user), Some(auth.session), auth.refreshed_cookie),
+        Some(auth) => (Some(auth.user), auth.session, auth.refreshed_cookie),
         None => (None, None, None),
     };
     let mut ctx = Ctx {

@@ -545,6 +545,9 @@ pub async fn apply_event(event: &AuthEvent) -> Result<()> {
         }
         "access.changed" => {
             let Some(sub) = event.sub.as_deref().filter(|s| !s.is_empty()) else { return Ok(()) };
+            if let Some(auth) = auth_client() {
+                auth.forget(Some(sub), None);
+            }
             match &event.role {
                 Some(Some(role)) => {
                     db().execute(sql!("UPDATE users SET role = {}, updated_at = now() WHERE auth_sub = {}", workspace_role(role), sub)).await?;
@@ -554,12 +557,49 @@ pub async fn apply_event(event: &AuthEvent) -> Result<()> {
         }
         "user.disabled" | "user.deleted" => {
             if let Some(sub) = event.sub.as_deref().filter(|s| !s.is_empty()) {
+                if let Some(auth) = auth_client() {
+                    auth.forget(Some(sub), None);
+                }
                 end_user_sessions(sub).await?;
+            }
+        }
+        "credential.revoked" => {
+            if let Some(auth) = auth_client() {
+                auth.forget(event.sub.as_deref().filter(|s| !s.is_empty()), event.id.as_deref().filter(|s| !s.is_empty()));
             }
         }
         _ => {}
     }
     Ok(())
+}
+
+/// Result of authenticating a request via a provider-issued API key.
+pub struct ApiKeyAuth {
+    pub user: UserRow,
+    pub scopes: Vec<String>,
+}
+
+/// Introspects a Bearer API key against the identity provider and resolves it
+/// to an active linked user. Returns `Ok(None)` when single sign-on is off, the
+/// key is invalid/revoked, or its owner is not an active linked user here.
+pub async fn authenticate_api_key(token: &str) -> Result<Option<ApiKeyAuth>> {
+    let Some(auth) = auth_client() else { return Ok(None) };
+    let answer = match auth.introspect(token).await {
+        Ok(Some(answer)) => answer,
+        Ok(None) => return Ok(None),
+        Err(AuthError::Unavailable(reason)) => {
+            logger::warn("API key introspection unavailable", json!({ "error": reason }));
+            return Err(crate::http::http_error(503, "auth_unavailable", "Authentication service unavailable"));
+        }
+        Err(error) => {
+            logger::error_with("API key introspection failed", &error, json!({}));
+            return Err(crate::http::http_error(503, "auth_unavailable", "Authentication service unavailable"));
+        }
+    };
+    let Some(row) = db().first(sql!("SELECT * FROM users WHERE auth_sub = {} AND deactivated_at IS NULL", &answer.sub)).await? else {
+        return Ok(None);
+    };
+    Ok(Some(ApiKeyAuth { user: UserRow::from_row(&row), scopes: answer.scopes }))
 }
 
 /// Ends the provider's side of a session at sign-out: revokes its refresh token

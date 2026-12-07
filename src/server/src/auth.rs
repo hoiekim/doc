@@ -11,7 +11,7 @@ use crate::db::{array, db, Row};
 use crate::http::{header, unauthorized, Ctx, Result};
 use crate::jsutil::{js_slice, js_trim};
 use crate::sql;
-use crate::sso::{end_session, recheck_session, DueRecheck, RECHECK_MS};
+use crate::sso::{authenticate_api_key, end_session, recheck_session, DueRecheck, RECHECK_MS};
 use crate::users::UserRow;
 
 pub type AuthUser = UserRow;
@@ -111,9 +111,25 @@ pub async fn sign_out(ctx: &mut Ctx) -> Result<()> {
 
 pub struct SessionLookup {
     pub user: AuthUser,
-    pub session: AuthSession,
+    pub session: Option<AuthSession>,
     /// Set when the session was extended and its cookie should be re-sent.
     pub refreshed_cookie: Option<String>,
+    /// Present when authenticated via an API key (`Authorization: Bearer …`).
+    pub api_key_scopes: Option<Vec<String>>,
+}
+
+/// Extracts the token from `Authorization: Bearer <token>`.
+fn read_bearer(headers: &HeaderMap) -> Option<String> {
+    let value = header(headers, "authorization")?;
+    let (scheme, rest) = value.split_once(' ')?;
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return None;
+    }
+    let token = js_trim(rest);
+    if token.is_empty() || crate::jsutil::utf16_len(token) > 512 {
+        return None;
+    }
+    Some(token.to_string())
 }
 
 /// The user of a session row joined with its user, after asking the identity
@@ -144,8 +160,18 @@ async fn session_user(row: &Row) -> Result<Option<AuthUser>> {
     recheck_session(due, user).await
 }
 
-/// Resolves the session cookie of a request to an active user.
+/// Resolves an `Authorization: Bearer` API key or `session` cookie to an active user.
 pub async fn authenticate(headers: &HeaderMap) -> Result<Option<SessionLookup>> {
+    if header(headers, "authorization").is_some() {
+        let Some(token) = read_bearer(headers) else { return Ok(None) };
+        let Some(api_key) = authenticate_api_key(&token).await? else { return Ok(None) };
+        return Ok(Some(SessionLookup {
+            user: api_key.user,
+            session: None,
+            refreshed_cookie: None,
+            api_key_scopes: Some(api_key.scopes),
+        }));
+    }
     let Some(value) = read_cookie(headers, COOKIE).filter(|v| !v.is_empty() && crate::jsutil::utf16_len(v) <= 100) else {
         return Ok(None);
     };
@@ -177,7 +203,7 @@ pub async fn authenticate(headers: &HeaderMap) -> Result<Option<SessionLookup>> 
         auth_sid: row.opt_str("session_auth_sid"),
         auth_refresh_token: row.opt_str("session_auth_refresh_token"),
     };
-    Ok(Some(SessionLookup { user, session, refreshed_cookie }))
+    Ok(Some(SessionLookup { user, session: Some(session), refreshed_cookie, api_key_scopes: None }))
 }
 
 /// Of these sessions, the ones still signed in: not ended or expired, their

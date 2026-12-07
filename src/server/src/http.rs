@@ -253,8 +253,8 @@ impl Ctx {
         self.user.as_ref().expect("route requires a session")
     }
 
-    pub fn session(&self) -> &AuthSession {
-        self.session.as_ref().expect("route requires a session")
+    pub fn require_session(&self) -> Result<&AuthSession> {
+        self.session.as_ref().ok_or_else(|| http_error(403, "forbidden", "Session required"))
     }
 }
 
@@ -276,13 +276,14 @@ pub type Handler = for<'a> fn(&'a mut Ctx) -> HandlerFuture<'a>;
 
 pub struct Route {
     pub method: &'static str,
+    pub path: &'static str,
     pub segments: Vec<&'static str>,
     pub is_public: bool,
     pub handler: Handler,
 }
 
 fn define(method: &'static str, path: &'static str, is_public: bool, handler: Handler) -> Route {
-    Route { method, segments: path.split('/').filter(|s| !s.is_empty()).collect(), is_public, handler }
+    Route { method, path, segments: path.split('/').filter(|s| !s.is_empty()).collect(), is_public, handler }
 }
 
 pub fn get(path: &'static str, handler: Handler) -> Route {
