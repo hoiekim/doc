@@ -49,7 +49,7 @@ export interface Answer {
  */
 export const TRANSPORT = new Set(["date", "content-length", "transfer-encoding", "connection"]);
 
-/** The cookies the server sets: the session (auth.rs:52) and the sign-in in progress (auth_client.rs:68). */
+/** The cookies the server sets: the session (auth.rs:52) and the sign-in in progress (auth_client.rs:59). */
 type CookieName = "session" | "__Host-login";
 
 const NOSNIFF = { "x-content-type-options": "nosniff" };
@@ -61,10 +61,10 @@ const RANGE = /^bytes (\d+-\d+|\*)\/\d+$/;
 const APP_CSP = /^default-src 'self'; script-src 'self' https:\/\/\S+; .*; frame-ancestors 'self'$/;
 /** Other pages (static_files.rs:42). */
 const FRAME_CSP = "sandbox allow-scripts allow-popups allow-downloads; frame-ancestors 'self'";
-/** Stored files other than PDFs (files.rs:225-227). */
+/** Stored files other than PDFs (files.rs:226-228). */
 const FILE_CSP = "sandbox; default-src 'none'; img-src 'self' data:; media-src 'self'; style-src 'unsafe-inline'";
 
-/** The content type the server gives a static file by its extension (static_files.rs:46-83). */
+/** The content type the server gives a static file by its extension (static_files.rs:47-83). */
 const STATIC_TYPES: Record<string, string> = {
   html: "text/html;charset=utf-8",
   htm: "text/html;charset=utf-8",
@@ -125,9 +125,9 @@ export const KINDS = {
     where: "src/server/src/app.rs:179 (handle_api), http.rs:164",
     required: { "content-type": "application/json;charset=utf-8", "cache-control": "no-store", ...NOSNIFF },
   },
-  /** A stored file or image (files.rs:211-256; routes/files.rs:168-196). */
+  /** A stored file or image (files.rs:212-260; routes/files.rs:168-196). */
   file: {
-    where: "src/server/src/files.rs:211 (serve_object)",
+    where: "src/server/src/files.rs:212 (serve_object)",
     required: {
       // The type stored with the file, whatever it is (routes/files.rs:169).
       "content-type": /./,
@@ -193,9 +193,9 @@ export const KINDS = {
     where: "src/server/src/static_files.rs:131 (serve_static), http.rs:186 (text_response)",
     required: { "content-type": "text/plain;charset=utf-8" },
   },
-  /** A file of the built web app other than an HTML page (static_files.rs:143-150, 106-127). */
+  /** A file of the built web app other than an HTML page (static_files.rs:143-150, 109-128). */
   "static-file": {
-    where: "src/server/src/static_files.rs:143 (serve_static), 106 (file_response)",
+    where: "src/server/src/static_files.rs:143 (serve_static), 109 (file_response)",
     required: { "content-type": /./, ...NOSNIFF, "cache-control": /./ },
     optional: { "content-range": RANGE },
   },
@@ -240,7 +240,7 @@ const pathOf = (target: string) => {
   }
 };
 
-/** The file a static path names, as `normalize` in static_files.rs:86-99 reads it: decoded, empty and dot segments dropped. */
+/** The file a static path names, as `normalize` in static_files.rs:86-98 reads it: decoded, empty and dot segments dropped. */
 const staticFile = (path: string) => {
   let decoded = path;
   try {
@@ -283,7 +283,7 @@ export const kindOf = (answer: Answer, headers: Map<string, string>): KindName |
 
 const matches = (value: string, rule: Value) => (typeof rule === "string" ? value === rule : rule.test(value));
 
-/** The cookie rules (auth.rs:48-58, auth_client.rs:68-73 and 441, routes/sso.rs:19). */
+/** The cookie rules (auth.rs:48-58, auth_client.rs:59-64 and 432, routes/sso.rs:19). */
 const cookieProblem = (cookie: string, allowed: readonly string[], appUrl: string | undefined): string | null => {
   const name = cookie.slice(0, Math.max(0, cookie.indexOf("=")));
   if (!allowed.includes(name)) return `sets a cookie this answer does not set: ${cookie}`;
@@ -310,7 +310,7 @@ const refine = (kind: KindName, answer: Answer, headers: Map<string, string>): R
       "cache-control": image ? "public, max-age=31536000, immutable" : "private, no-cache",
       // Images carry no modification time (routes/files.rs:195).
       ...(image ? {} : { "last-modified": HTTP_DATE }),
-      // A PDF is shown by the browser's viewer, which a sandbox would break (files.rs:225).
+      // A PDF is shown by the browser's viewer, which a sandbox would break (files.rs:226).
       ...(type === "application/pdf" ? {} : { "content-security-policy": FILE_CSP }),
       ...([206, 416].includes(answer.status) ? { "content-range": RANGE } : {}),
     };
@@ -346,7 +346,7 @@ export const check = (answer: Answer): string[] => {
   const spec: Kind = KINDS[kind];
   const required: Record<string, Value> = { ...spec.required, ...refine(kind, answer, headers) };
   const optional: Record<string, Value> = { ...spec.optional };
-  // The server's `if-none-match` answer is the 200's headers on a 304 (files.rs:231-234).
+  // The server's `if-none-match` answer is the 200's headers on a 304 (files.rs:232-235).
   if (kind === "file" && answer.status === 304) delete required["content-range"];
   if (kind === "file" && answer.status !== 206 && answer.status !== 416) delete optional["content-range"];
   const problems: string[] = [];
