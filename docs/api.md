@@ -4,9 +4,14 @@ All endpoints live under `/api`. Requests and responses are JSON unless noted.
 
 - Success: HTTP 2xx with `{ "data": <payload> }`.
 - Failure: HTTP 4xx/5xx with `{ "error": { "code": "<snake_case>", "message": "<human readable>" } }`.
-- Authentication: an HttpOnly `session` cookie (`SameSite=Lax`, `Secure` when `APP_URL` is https). The cookie
-  holds a random token; the database stores only its SHA-256 hash. Sessions last 30 days and slide on use.
-- Every endpoint requires a session unless marked **public**.
+- Authentication: an HttpOnly `session` cookie (`SameSite=Lax`, `Secure` when `APP_URL` is https), or, when single
+  sign-on is configured, an `Authorization: Bearer <api-key>` header introspected against the identity provider. The
+  cookie holds a random token; the database stores only its SHA-256 hash. Sessions last 30 days and slide on use.
+  API keys are scoped: `read` covers `GET`/`HEAD` and read-only queries (`POST /bases/resolve-pages`,
+  `POST /bases/:id/rows/query`, `POST /synced-blocks/lookup`), and `write` covers mutating `POST` routes; a missing
+  scope fails with `403 forbidden`. Session-management endpoints (`/auth/logout`, `/auth/change-password`,
+  `/auth/sessions`, `/auth/sessions/revoke`) and `/ws` require a session cookie.
+- Every endpoint requires authentication unless marked **public**.
 - IDs are UUIDs. Pages also have a `slugId` (10 base-62 chars); endpoints taking `:page` accept either.
 - Timestamps are ISO strings.
 

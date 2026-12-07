@@ -1,15 +1,15 @@
 //! The OpenID Connect client.
 //!
 //! It speaks discovery, the authorization-code flow with PKCE, EdDSA JWT
-//! verification against the provider's JWKS, refresh, revocation, signed
-//! event tokens and the logout URL. `sso.rs` and `routes/sso.rs` are its only
-//! callers, and they branch on the class of every failure, so each failure
-//! keeps its [`AuthError`] variant and its message, and the checks keep their
-//! order. `tests/fixtures/auth-client.json` pins all three.
+//! verification against the provider's JWKS, refresh, revocation, token
+//! introspection (for API keys), signed event tokens and the logout URL.
+//! `sso.rs` and `routes/sso.rs` are its only callers, and they branch on the
+//! class of every failure, so each failure keeps its [`AuthError`] variant and
+//! its message, and the checks keep their order. `tests/fixtures/auth-client.json`
+//! pins all three.
 //!
-//! There is no token introspection (app passwords and API keys): the server
-//! never calls it. Access tokens are verified only inside
-//! [`AuthClient::finish_login`] and [`AuthClient::refresh`].
+//! Access tokens are verified only inside [`AuthClient::finish_login`] and
+//! [`AuthClient::refresh`].
 //!
 //! # Shared state
 //!
@@ -61,6 +61,9 @@ const LOGIN_TTL_S: f64 = 300.0;
 const TIMEOUT_MS: u64 = 5_000;
 const JWKS_TTL_MS: f64 = 3_600_000.0;
 const JWKS_MIN_INTERVAL_MS: f64 = 30_000.0;
+const INTROSPECT_FRESH_MS: f64 = 60_000.0;
+const INTROSPECT_STALE_MS: f64 = 600_000.0;
+const INTROSPECT_CACHE_MAX: usize = 512;
 const COOKIE_ATTRIBUTES: &str = "Path=/; Secure; HttpOnly; SameSite=Lax";
 
 /// The message of the `TypeError` that `new URL(value)` throws in JavaScript.
@@ -248,11 +251,27 @@ pub struct StartedLogin {
 /// required endpoints are known to be strings; the optional ones are kept as
 /// the provider wrote them, because only their truthiness is tested before
 /// they are used.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Introspection {
+    pub sub: String,
+    pub username: String,
+    pub role: String,
+    pub scopes: Vec<String>,
+    pub id: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct CachedIntrospection {
+    answer: Introspection,
+    at: f64,
+}
+
 #[derive(Debug)]
 struct Discovery {
     authorization_endpoint: String,
     token_endpoint: String,
     jwks_uri: String,
+    introspection_endpoint: Option<Value>,
     revocation_endpoint: Option<Value>,
     end_session_endpoint: Option<Value>,
 }
@@ -274,6 +293,8 @@ struct State {
     keys_fetched_at: f64,
     last_keys_attempt: f64,
     keys_loading: Option<Slot<()>>,
+    /// Cached introspection answers, keyed by SHA-256 hex digest of the secret.
+    introspection_cache: HashMap<String, CachedIntrospection>,
     next_id: u64,
 }
 
@@ -369,6 +390,7 @@ impl AuthClient {
                     keys_fetched_at: f64::NEG_INFINITY,
                     last_keys_attempt: f64::NEG_INFINITY,
                     keys_loading: None,
+                    introspection_cache: HashMap::new(),
                     next_id: 0,
                 }),
             }),
@@ -535,6 +557,103 @@ impl AuthClient {
             access_token: access_token.clone(),
             refresh_token: answer.get("refresh_token").and_then(Value::as_str).map(str::to_string),
         })
+    }
+
+    /// Asks the provider about an API key. `None` when the provider does not
+    /// vouch for it or is rate limiting the question. An answer is served from
+    /// memory for a minute, and for ten while the provider cannot be reached.
+    pub async fn introspect(&self, secret: &str) -> Result<Option<Introspection>, AuthError> {
+        let inner = &self.inner;
+        if inner.client_secret.is_none() {
+            return Err(other("introspection needs a confidential client"));
+        }
+        // Keyed by digest so the cache never holds a usable secret.
+        let key = crate::auth::hash_token(secret);
+        let hit = inner.state().introspection_cache.get(&key).cloned();
+        if let Some(cached) = &hit {
+            if inner.now() - cached.at < INTROSPECT_FRESH_MS {
+                return Ok(Some(cached.answer.clone()));
+            }
+        }
+        let asked: Result<(reqwest::StatusCode, Option<Json>), AuthError> = async {
+            let discovery = inner.discover().await?;
+            let Some(Value::String(endpoint)) = &discovery.introspection_endpoint else {
+                return Err(other("the provider has no introspection endpoint"));
+            };
+            let res = inner.post(endpoint, &[("token", secret)]).await?;
+            let status = res.status();
+            let body = if status.as_u16() == 429 { None } else { Some(inner.read_json(res).await?) };
+            Ok((status, body))
+        }
+        .await;
+        let (status, body) = match asked {
+            Ok(asked) => asked,
+            Err(error) => {
+                if let (AuthError::Unavailable(_), Some(cached)) = (&error, &hit) {
+                    if inner.now() - cached.at < INTROSPECT_STALE_MS {
+                        return Ok(Some(cached.answer.clone()));
+                    }
+                }
+                return Err(error);
+            }
+        };
+        if status.as_u16() == 429 {
+            return Ok(None);
+        }
+        let body = body.unwrap_or_default();
+        if !status.is_success() {
+            return Err(other(format!("introspection refused the request ({})", error_code(&body, status.as_u16()))));
+        }
+        if body.get("active") != Some(&Value::Bool(true)) {
+            inner.state().introspection_cache.remove(&key);
+            return Ok(None);
+        }
+        let text = |field: &str| body.get(field).and_then(Value::as_str).map(str::to_string);
+        let (Some(sub), Some(username), Some(role)) = (text("sub"), text("username"), text("role")) else {
+            return Err(unavailable("introspection answered without sub, username or role"));
+        };
+        let result = Introspection {
+            sub,
+            username,
+            role,
+            scopes: body
+                .get("scope")
+                .and_then(Value::as_str)
+                .map(|scope| scope.split(' ').filter(|s| !s.is_empty()).map(str::to_string).collect())
+                .unwrap_or_default(),
+            id: text("jti"),
+        };
+        let now = inner.now();
+        let mut state = inner.state();
+        if state.introspection_cache.len() >= INTROSPECT_CACHE_MAX && !state.introspection_cache.contains_key(&key) {
+            if let Some(oldest) = state
+                .introspection_cache
+                .iter()
+                .min_by(|(_, a), (_, b)| a.at.total_cmp(&b.at))
+                .map(|(k, _)| k.clone())
+            {
+                state.introspection_cache.remove(&oldest);
+            }
+        }
+        state.introspection_cache.insert(key, CachedIntrospection { answer: result.clone(), at: now });
+        Ok(Some(result))
+    }
+
+    /// Drops remembered introspection answers matching `sub` and/or `id`,
+    /// so the next check asks the provider. When both are given, both must match.
+    pub fn forget(&self, sub: Option<&str>, id: Option<&str>) {
+        if sub.is_none() && id.is_none() {
+            return;
+        }
+        self.inner.state().introspection_cache.retain(|_, cached| {
+            let matches = match (sub, id) {
+                (Some(s), Some(i)) => cached.answer.sub == s && cached.answer.id.as_deref() == Some(i),
+                (Some(s), None) => cached.answer.sub == s,
+                (None, Some(i)) => cached.answer.id.as_deref() == Some(i),
+                (None, None) => false,
+            };
+            !matches
+        });
     }
 
     /// Revokes a refresh token.
@@ -761,6 +880,7 @@ impl Inner {
             authorization_endpoint,
             token_endpoint,
             jwks_uri,
+            introspection_endpoint: doc.remove("introspection_endpoint"),
             revocation_endpoint: doc.remove("revocation_endpoint"),
             end_session_endpoint: doc.remove("end_session_endpoint"),
         }))
@@ -1234,5 +1354,68 @@ mod tests {
         assert_eq!(read_cookie(None, LOGIN_COOKIE), None);
         assert_eq!(random().len(), 43);
         assert_ne!(random(), random());
+    }
+
+    #[test]
+    fn forget_drops_matching_introspection_entries() {
+        let client = AuthClient::new(AuthClientOptions {
+            issuer: "https://auth.example.test".into(),
+            back_channel_url: None,
+            client_id: "doc".into(),
+            client_secret: Some("secret".into()),
+            redirect_uri: "https://doc.example.test/api/auth/callback".into(),
+            audience: None,
+        })
+        .unwrap();
+        {
+            let mut state = client.inner.state();
+            state.introspection_cache.insert(
+                "k1".into(),
+                CachedIntrospection {
+                    answer: Introspection {
+                        sub: "usr_a".into(),
+                        username: "alice".into(),
+                        role: "member".into(),
+                        scopes: vec!["read".into()],
+                        id: Some("key_1".into()),
+                    },
+                    at: 1000.0,
+                },
+            );
+            state.introspection_cache.insert(
+                "k2".into(),
+                CachedIntrospection {
+                    answer: Introspection {
+                        sub: "usr_a".into(),
+                        username: "alice".into(),
+                        role: "member".into(),
+                        scopes: vec!["write".into()],
+                        id: Some("key_2".into()),
+                    },
+                    at: 1000.0,
+                },
+            );
+            state.introspection_cache.insert(
+                "k3".into(),
+                CachedIntrospection {
+                    answer: Introspection {
+                        sub: "usr_b".into(),
+                        username: "bob".into(),
+                        role: "member".into(),
+                        scopes: vec!["read".into()],
+                        id: Some("key_3".into()),
+                    },
+                    at: 1000.0,
+                },
+            );
+        }
+        client.forget(Some("usr_a"), Some("key_1"));
+        assert!(!client.inner.state().introspection_cache.contains_key("k1"));
+        assert!(client.inner.state().introspection_cache.contains_key("k2"));
+        assert!(client.inner.state().introspection_cache.contains_key("k3"));
+
+        client.forget(Some("usr_a"), None);
+        assert!(!client.inner.state().introspection_cache.contains_key("k2"));
+        assert!(client.inner.state().introspection_cache.contains_key("k3"));
     }
 }
