@@ -125,7 +125,7 @@ export const KINDS = {
     where: "src/server/src/app.rs:179 (handle_api), http.rs:164",
     required: { "content-type": "application/json;charset=utf-8", "cache-control": "no-store", ...NOSNIFF },
   },
-  /** A stored file or image (files.rs:212-257; routes/files.rs:168-196). */
+  /** A stored file or image (files.rs:212-260; routes/files.rs:168-196). */
   file: {
     where: "src/server/src/files.rs:212 (serve_object)",
     required: {
@@ -193,9 +193,9 @@ export const KINDS = {
     where: "src/server/src/static_files.rs:131 (serve_static), http.rs:186 (text_response)",
     required: { "content-type": "text/plain;charset=utf-8" },
   },
-  /** A file of the built web app other than an HTML page (static_files.rs:143-150, 107-127). */
+  /** A file of the built web app other than an HTML page (static_files.rs:143-150, 109-128). */
   "static-file": {
-    where: "src/server/src/static_files.rs:143 (serve_static), 106 (file_response)",
+    where: "src/server/src/static_files.rs:143 (serve_static), 109 (file_response)",
     required: { "content-type": /./, ...NOSNIFF, "cache-control": /./ },
     optional: { "content-range": RANGE },
   },
