@@ -565,7 +565,9 @@ pub async fn apply_event(event: &AuthEvent) -> Result<()> {
         }
         "credential.revoked" => {
             if let Some(auth) = auth_client() {
-                auth.forget(event.sub.as_deref().filter(|s| !s.is_empty()), event.id.as_deref().filter(|s| !s.is_empty()));
+                let sub = event.sub.as_deref().filter(|s| !s.is_empty());
+                let id = event.id.as_deref().filter(|s| !s.is_empty());
+                auth.forget(sub, id);
             }
         }
         _ => {}
@@ -599,7 +601,13 @@ pub async fn authenticate_api_key(token: &str) -> Result<Option<ApiKeyAuth>> {
     let Some(row) = db().first(sql!("SELECT * FROM users WHERE auth_sub = {} AND deactivated_at IS NULL", &answer.sub)).await? else {
         return Ok(None);
     };
-    Ok(Some(ApiKeyAuth { user: UserRow::from_row(&row), scopes: answer.scopes }))
+    let mut user = UserRow::from_row(&row);
+    let role = workspace_role(&answer.role);
+    if user.role != role {
+        db().execute(sql!("UPDATE users SET role = {}, updated_at = now() WHERE id = {}", role, &user.id)).await?;
+        user.role = role.to_string();
+    }
+    Ok(Some(ApiKeyAuth { user, scopes: answer.scopes }))
 }
 
 /// Ends the provider's side of a session at sign-out: revokes its refresh token

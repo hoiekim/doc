@@ -639,16 +639,20 @@ impl AuthClient {
         Ok(Some(result))
     }
 
-    /// Drops remembered introspection answers for a person (`sub`) or one
-    /// credential (`id`), so the next check asks the provider.
+    /// Drops remembered introspection answers matching `sub` and/or `id`,
+    /// so the next check asks the provider. When both are given, both must match.
     pub fn forget(&self, sub: Option<&str>, id: Option<&str>) {
         if sub.is_none() && id.is_none() {
             return;
         }
         self.inner.state().introspection_cache.retain(|_, cached| {
-            let match_sub = sub.is_some_and(|s| cached.answer.sub == s);
-            let match_id = id.is_some_and(|i| cached.answer.id.as_deref() == Some(i));
-            !(match_sub || match_id)
+            let matches = match (sub, id) {
+                (Some(s), Some(i)) => cached.answer.sub == s && cached.answer.id.as_deref() == Some(i),
+                (Some(s), None) => cached.answer.sub == s,
+                (None, Some(i)) => cached.answer.id.as_deref() == Some(i),
+                (None, None) => false,
+            };
+            !matches
         });
     }
 
@@ -1405,7 +1409,7 @@ mod tests {
                 },
             );
         }
-        client.forget(None, Some("key_1"));
+        client.forget(Some("usr_a"), Some("key_1"));
         assert!(!client.inner.state().introspection_cache.contains_key("k1"));
         assert!(client.inner.state().introspection_cache.contains_key("k2"));
         assert!(client.inner.state().introspection_cache.contains_key("k3"));

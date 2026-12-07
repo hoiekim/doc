@@ -150,12 +150,10 @@ async fn route(app: &App, request: Request<Incoming>, target: Target, ip: String
     if !found.route.is_public && auth.is_none() {
         return Err(unauthorized());
     }
-    if !found.route.is_public {
-        if let Some(scopes) = auth.as_ref().and_then(|a| a.api_key_scopes.as_ref()) {
-            let required = if is_read_only_route(&method, found.route.path) { "read" } else { "write" };
-            if !scopes.iter().any(|s| s == required) {
-                return Err(http_error(403, "forbidden", "API key lacks the required scope"));
-            }
+    if let Some(scopes) = auth.as_ref().and_then(|a| a.api_key_scopes.as_ref()) {
+        let required = if is_read_only_route(&method, found.route.path) { "read" } else { "write" };
+        if !scopes.iter().any(|s| s == required) {
+            return Err(http_error(403, "forbidden", "API key lacks the required scope"));
         }
     }
     let (user, session, refreshed) = match auth {
