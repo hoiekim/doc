@@ -1,3 +1,4 @@
+import { Delete, Insert, Update, col } from "@hoie/database-client";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { startServer, type Client, type TestServer } from "./harness";
 import { apiError } from "./harness/errors";
@@ -115,7 +116,7 @@ describe("GET /public/shares/:key", () => {
 
   test("a page whose document was never stored has null content", async () => {
     const page = await newPage("No content");
-    await t.sql`UPDATE pages SET content = NULL WHERE id = ${page.id}`;
+    await t.db.update(Update.table("pages").key([page.id]).set("content", null));
     const shared = await share(page.id);
     expect((await visitor().get(`/public/shares/${shared.key}`)).body.data.page.content).toBeNull();
   });
@@ -142,9 +143,9 @@ describe("GET /public/shares/:key", () => {
       expect([key, res.status, res.body]).toEqual([key, 404, SHARE_NOT_FOUND]);
     }
     // A key of another length that exists (arranged) is found too: the format is 1 to 32 of 0-9a-z.
-    await t.sql`UPDATE shares SET key = 'k' WHERE id = ${shared.id}`;
+    await t.db.update(Update.table("shares").key([shared.id]).set("key", "k"));
     expect((await visitor().get("/public/shares/k")).status).toBe(200);
-    await t.sql`UPDATE shares SET key = ${"z".repeat(32)} WHERE id = ${shared.id}`;
+    await t.db.update(Update.table("shares").key([shared.id]).set("key", "z".repeat(32)));
     expect((await visitor().get(`/public/shares/${"z".repeat(32)}`)).status).toBe(200);
   });
 
@@ -166,7 +167,7 @@ describe("GET /public/shares/:key", () => {
   test("a share row left on a trashed page (arranged) is not served", async () => {
     const page = await newPage("Trashed with a share row");
     await owner.post(`/pages/${page.id}/delete`);
-    await t.sql`INSERT INTO shares (key, page_id, include_children) VALUES ('leftover00', ${page.id}, true)`;
+    await t.db.insert(Insert.into("shares").set("key", "leftover00").set("page_id", page.id).set("include_children", true));
     const res = await visitor().get("/public/shares/leftover00");
     expect([res.status, res.body]).toEqual([404, SHARE_NOT_FOUND]);
     const asPage = await visitor().get(`/public/shares/leftover00/pages/${page.id}`);
@@ -408,10 +409,15 @@ describe("GET /public/shares/:key: the tree of a share with children", () => {
     const created = await owner.post("/spaces", { name: "Huge", slug: "huge-tree" });
     const space = created.body.data.space.id as string;
     const root = (await owner.post("/pages", { spaceId: space, title: "Huge root" })).body.data.page as PageRef;
-    await t.sql`
-      INSERT INTO pages (slug_id, space_id, parent_id, position, title, text_content)
-      SELECT 'cap' || lpad(i::text, 7, '0'), ${space}, ${root.id}, 'n' || lpad(i::text, 5, '0'), 'Cap ' || i, ''
-      FROM generate_series(1, 5001) AS i`;
+    await t.db.exclusive(async (tx) => {
+      for (let start = 1; start <= 5001; start += 500) {
+        let ins = Insert.into("pages").columns(["slug_id", "space_id", "parent_id", "position", "title", "text_content"]);
+        for (let i = start; i < start + 500 && i <= 5001; i++) {
+          ins = ins.values([`cap${String(i).padStart(7, "0")}`, space, root.id, `n${String(i).padStart(5, "0")}`, `Cap ${i}`, ""]);
+        }
+        await tx.insert(ins);
+      }
+    });
     const shared = await share(root.id, { includeChildren: true });
     const res = await visitor().get(`/public/shares/${shared.key}`);
     expect(res.status).toBe(200);
@@ -658,7 +664,7 @@ describe("a shared base", () => {
 
   test("a base without views (arranged) has a null view and every row", async () => {
     const base = await newBase("No views");
-    await t.sql`DELETE FROM base_views WHERE page_id = ${base.id}`;
+    await t.db.delete(Delete.from("base_views").filter(col("page_id").eq(base.id)));
     const shared = await share(base.id);
     const res = await visitor().get(`/public/shares/${shared.key}`);
     expect(res.body.data.page.base.view).toBeNull();
@@ -668,13 +674,19 @@ describe("a shared base", () => {
   test("at most 1000 rows are sent, and `truncated` says when there are more", async () => {
     const base = await newBase("Many rows");
     // One row is seeded; 999 more make exactly 1000.
-    await t.sql`
-      INSERT INTO base_rows (page_id, cells, position)
-      SELECT ${base.id}, '{}'::jsonb, 'n' || lpad(i::text, 5, '0') FROM generate_series(1, 999) AS i`;
+    await t.db.exclusive(async (tx) => {
+      for (let start = 1; start <= 999; start += 500) {
+        let ins = Insert.into("base_rows").columns(["page_id", "cells", "position"]);
+        for (let i = start; i < start + 500 && i <= 999; i++) {
+          ins = ins.values([base.id, {}, `n${String(i).padStart(5, "0")}`]);
+        }
+        await tx.insert(ins);
+      }
+    });
     const shared = await share(base.id);
     const full = (await visitor().get(`/public/shares/${shared.key}`)).body.data.page.base;
     expect([full.rows.length, full.truncated]).toEqual([1000, false]);
-    await t.sql`INSERT INTO base_rows (page_id, cells, position) VALUES (${base.id}, '{}'::jsonb, 'n99999')`;
+    await t.db.insert(Insert.into("base_rows").set("page_id", base.id).set("cells", {}).set("position", "n99999"));
     const over = (await visitor().get(`/public/shares/${shared.key}`)).body.data.page.base;
     expect([over.rows.length, over.truncated]).toEqual([1000, true]);
     expect(over.rows[999].position).toBe("n00999");
@@ -847,7 +859,7 @@ describe("public shares while sharing is disabled", () => {
     const space = created.body.data.space.id as string;
     const page = (await owner.post("/pages", { spaceId: space, title: "Has a row" })).body.data.page;
     expect((await owner.post(`/spaces/${space}/update`, { settings: { sharingDisabled: true } })).status).toBe(200);
-    await t.sql`INSERT INTO shares (key, page_id) VALUES ('arranged00', ${page.id})`;
+    await t.db.insert(Insert.into("shares").set("key", "arranged00").set("page_id", page.id));
     const res = await visitor().get("/public/shares/arranged00");
     expect([res.status, res.body]).toEqual([404, SHARE_NOT_FOUND]);
   });

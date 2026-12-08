@@ -17,10 +17,12 @@
     "test:server": "cargo test -p doc-server",
     "test:api": "bun run build-server && bun test src/api-tests",
     "lint": "bun --bun eslint src",
-    "typecheck": "bun run --bun tsc --noEmit"
+    "typecheck": "bun run --bun tsc --noEmit",
+    "db:migrate-from-postgres": "bun scripts/migrate-from-postgres.ts"
   },
   "dependencies": {},
   "devDependencies": {
+    "@hoie/database-client": "0.1.4",
     "@types/bun": "1.3.1",
     "@types/react": "19.2.2",
     "@types/react-dom": "19.2.2",

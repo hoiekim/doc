@@ -6,12 +6,12 @@ use argon2::password_hash::rand_core::OsRng;
 use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
 use argon2::{Algorithm, Argon2, Params, Version};
 use chrono::DateTime;
+use hoie_database_client::Query;
 use serde_json::{json, Map, Value};
 
 use crate::config::config;
-use crate::db::{array, db, micros_to_iso, Conn, Row};
+use crate::db::{db, micros_to_iso, Conn, Row};
 use crate::http::{AppError, Result};
-use crate::sql;
 
 /// A row of `users`.
 #[derive(Debug, Clone)]
@@ -164,7 +164,7 @@ pub fn user_ref(id: &str, name: &str, avatar: Option<&str>) -> Value {
 }
 
 pub async fn find_user_by_id(id: &str) -> Result<Option<UserRow>> {
-    Ok(db().first(sql!("SELECT * FROM users WHERE id = {}", id)).await?.map(|row| UserRow::from_row(&row)))
+    Ok(db().first(Query::table("users").key([id])).await?.map(|row| UserRow::from_row(&row)))
 }
 
 /// User refs for a list of ids, in the given order, skipping unknown ids.
@@ -172,7 +172,9 @@ pub async fn user_refs(conn: Conn<'_>, ids: &[String]) -> Result<Vec<Value>> {
     if ids.is_empty() {
         return Ok(Vec::new());
     }
-    let rows = conn.query(sql!("SELECT id, name, avatar FROM users WHERE id = ANY({}::uuid[])", array(ids))).await?;
+    let rows = conn
+        .query(Query::table("users").keys(ids.iter().map(|id| [id.as_str()])).columns(["id", "name", "avatar"]))
+        .await?;
     Ok(ids
         .iter()
         .filter_map(|id| rows.iter().find(|row| &row.str("id") == id))

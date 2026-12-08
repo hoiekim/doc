@@ -1,20 +1,26 @@
 //! Public shares: a page, and optionally its subpages, at a public link.
 
+use hoie_database_client::{coalesce, col, scalar, val, Expr, KeyRange, Query, Type};
 use serde_json::{json, Value};
 
 use crate::common::text::try_encoded_title_slug;
 use crate::config::config;
-use crate::db::{db, Row, Sql};
+use crate::db::{db, Row};
 use crate::http::{AppError, Result};
-use crate::sql;
 
-/// Shares aliased `sh` joined to their page (`sp`) so the public URL can be built.
-pub fn share_query() -> Sql {
-    Sql::raw(
-        "SELECT sh.id, sh.key, sh.page_id, sh.include_children, sh.search_indexing, sh.created_at,
-           sp.title AS page_title, sp.slug_id AS page_slug_id
-         FROM shares sh JOIN pages sp ON sp.id = sh.page_id",
-    )
+/// Selects shares (aliased `sh`) joined to their page (`sp`) so the public URL can be built.
+pub fn select_share(query: Query) -> Query {
+    query
+        .alias("sh")
+        .join(Query::table("pages").alias("sp").key([col("sh.page_id")]))
+        .select("id", col("sh.id"))
+        .select("key", col("sh.key"))
+        .select("page_id", col("sh.page_id"))
+        .select("include_children", col("sh.include_children"))
+        .select("search_indexing", col("sh.search_indexing"))
+        .select("created_at", col("sh.created_at"))
+        .select("page_title", col("sp.title"))
+        .select("page_slug_id", col("sp.slug_id"))
 }
 
 /// The parts of a share and its page that make up the `Share` the API returns.
@@ -44,7 +50,7 @@ pub fn share_json(share: &ShareParts) -> Result<Value> {
     }))
 }
 
-/// [`share_json`] for a row of [`share_query`].
+/// [`share_json`] for a row of [`select_share`].
 pub fn to_share(row: &Row) -> Result<Value> {
     share_json(&ShareParts {
         id: &row.str("id"),
@@ -58,12 +64,15 @@ pub fn to_share(row: &Row) -> Result<Value> {
     })
 }
 
-/// SQL condition: sharing is not disabled for the workspace or for the space aliased `alias`.
-pub fn sharing_enabled(space_alias: &str) -> Sql {
-    Sql::raw(format!(
-        "NOT coalesce((SELECT (settings->>'sharingDisabled')::boolean FROM workspace WHERE id = 1), false)
-         AND NOT coalesce(({space_alias}.settings->>'sharingDisabled')::boolean, false)"
-    ))
+/// Condition: sharing is not disabled for the workspace or for the space aliased `space_alias`.
+pub fn sharing_enabled(space_alias: &str) -> Expr {
+    let workspace_disabled = scalar(
+        Query::table("workspace")
+            .key([1])
+            .select("disabled", col("settings").json_text(["sharingDisabled"]).try_cast(Type::Bool)),
+    );
+    let space_disabled = col(&format!("{space_alias}.settings")).json_text(["sharingDisabled"]).try_cast(Type::Bool);
+    coalesce([workspace_disabled, val(false)]).not().and(coalesce([space_disabled, val(false)]).not())
 }
 
 fn is_share_key(key: &str) -> bool {
@@ -77,14 +86,22 @@ pub async fn find_public_share(key: &str) -> Result<Option<Row>> {
         return Ok(None);
     }
     Ok(db()
-        .first(sql!(
-            "SELECT sh.id, sh.key, sh.page_id, sh.include_children, sh.search_indexing, sh.created_at,
-               sp.title AS page_title, sp.slug_id AS page_slug_id, sp.space_id
-             FROM shares sh JOIN pages sp ON sp.id = sh.page_id JOIN spaces s ON s.id = sp.space_id
-             WHERE sh.key = {} AND sp.deleted_at IS NULL AND {}",
-            key,
-            sharing_enabled("s")
-        ))
+        .first(
+            Query::table("shares")
+                .alias("sh")
+                .index("shares_key_key", KeyRange::eq([key]))
+                .join(Query::table("pages").alias("sp").key([col("sh.page_id")]).filter(col("sp.deleted_at").is_null()))
+                .join(Query::table("spaces").alias("s").key([col("sp.space_id")]).filter(sharing_enabled("s")))
+                .select("id", col("sh.id"))
+                .select("key", col("sh.key"))
+                .select("page_id", col("sh.page_id"))
+                .select("include_children", col("sh.include_children"))
+                .select("search_indexing", col("sh.search_indexing"))
+                .select("created_at", col("sh.created_at"))
+                .select("page_title", col("sp.title"))
+                .select("page_slug_id", col("sp.slug_id"))
+                .select("space_id", col("sp.space_id")),
+        )
         .await?)
 }
 
@@ -100,18 +117,14 @@ pub async fn share_allows_page(key: &str, page_id: &str) -> Result<bool> {
         return Ok(false);
     }
     let row = db()
-        .first(sql!(
-            "WITH RECURSIVE chain AS (
-               SELECT id, parent_id, 0 AS depth FROM pages WHERE id = {} AND deleted_at IS NULL
-               UNION ALL
-               SELECT p.id, p.parent_id, chain.depth + 1 FROM pages p JOIN chain ON p.id = chain.parent_id
-               WHERE chain.depth < 1000 AND chain.id <> {}
-             )
-             SELECT EXISTS (SELECT 1 FROM chain WHERE id = {}) AS allowed",
-            page_id,
-            &shared,
-            &shared
-        ))
+        .first(
+            Query::table("pages")
+                .ancestors([[page_id]], "parent_id")
+                .stop_at(col("id").eq(shared.as_str()).or(col("deleted_at").is_not_null()))
+                .filter(col("id").eq(shared.as_str()).and(col("deleted_at").is_null()))
+                .select("id", col("id"))
+                .limit(1),
+        )
         .await?;
-    Ok(row.is_some_and(|row| row.bool("allowed")))
+    Ok(row.is_some())
 }

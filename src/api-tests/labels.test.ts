@@ -1,5 +1,6 @@
+import { Query, Update, col, count } from "@hoie/database-client";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { startServer, type Client, type TestServer } from "./harness";
+import { selectOne, startServer, type Client, type TestServer } from "./harness";
 import {
   NO_SUCH_ID,
   anyId,
@@ -108,7 +109,7 @@ describe("POST /pages/:id/labels", () => {
   test("names that come to the same label are one label; names that come to nothing are dropped", async () => {
     const page = await newPage("Merged");
     expect(names(await addLabels(owner, page.id, ["Dup", "dup", "  DUP  ", "d u p", "D  U\tP", "-", "---", "- -"]))).toEqual(["d-u-p", "dup"]);
-    const [{ n }] = await t.sql`SELECT count(*)::int AS n FROM labels WHERE name IN ('dup', 'd-u-p', '')`;
+    const { n } = (await selectOne(Query.table("labels").filter(col("name").inList(["dup", "d-u-p", ""])).select("n", count())))!;
     expect(n).toBe(2);
     expectInvalid(await addLabels(owner, page.id, ["-", " -- "]), "names is required");
   });
@@ -119,7 +120,7 @@ describe("POST /pages/:id/labels", () => {
     const first = data(await addLabels(owner, a.id, ["Shared Label"]));
     const second = data(await addLabels(writer.client, b.id, ["shared-label", "only-b"]));
     expect(second.find((l: any) => l.name === "shared-label")).toEqual(first[0]);
-    const [{ n }] = await t.sql`SELECT count(*)::int AS n FROM labels WHERE name = 'shared-label'`;
+    const { n } = (await selectOne(Query.table("labels").filter(col("name").eq("shared-label")).select("n", count())))!;
     expect(n).toBe(1);
   });
 
@@ -172,7 +173,7 @@ describe("POST /pages/:id/labels/remove", () => {
     expect(data(await addLabels(owner, a.id, ["on-both"])).find((l: any) => l.name === "on-both")).toEqual(both);
     // Removing the last use deletes the label: adding the name again makes a new one.
     expect(data(await owner.post(`/pages/${a.id}/labels/remove`, { labelId: onlyA.id }))).toEqual({});
-    const [{ n }] = await t.sql`SELECT count(*)::int AS n FROM labels WHERE id = ${onlyA.id}`;
+    const { n } = (await selectOne(Query.table("labels").key([onlyA.id]).select("n", count())))!;
     expect(n).toBe(0);
     const again = data(await addLabels(owner, a.id, ["only-on-a"])).find((l: any) => l.name === "only-on-a");
     expect(again.id).not.toBe(onlyA.id);
@@ -240,7 +241,7 @@ describe("GET /labels and GET /labels/:id/pages", () => {
     await add(pages.secret, ["glv-common", "glv-secret-only"]);
     data(await owner.post(`/pages/${pages.trashed.id}/delete`));
     for (const [i, key] of ["one", "two", "three", "secret"].entries()) {
-      await t.sql`UPDATE pages SET updated_at = ${`2025-04-0${i + 1}T12:00:00Z`}::timestamptz WHERE id = ${pages[key].id}`;
+      await t.db.update(Update.table("pages").key([pages[key].id]).set("updated_at", new Date(`2025-04-0${i + 1}T12:00:00Z`)));
     }
   });
 

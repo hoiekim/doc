@@ -1,13 +1,17 @@
 //! `/pages/*`: pages, their tree, content, history, trash and links.
 
+use std::collections::{HashMap, HashSet};
+
+use hoie_database_client::{any, coalesce, col, now, when, Delete, Expr, Insert, KeyRange, Query, Update, Value as DbValue};
 use serde_json::{json, Map, Value};
 
 use crate::common::editor::doc_schema::empty_doc;
 use crate::common::ids::{is_uuid, slug_id};
 use crate::common::text::doc_text;
 use crate::content::validate_doc;
-use crate::db::{begin, db, Row};
+use crate::db::{self, begin, db, Row};
 use crate::duplicate::duplicate_page;
+use crate::handler;
 use crate::http::{bad_request, empty, get, http_error, not_found, post, read_json, read_json_limit, AppError, Ctx, Reply, Result, Route};
 use crate::jsutil::{encode_uri_component, utf16_len};
 use crate::logger;
@@ -23,7 +27,6 @@ use crate::realtime::leader::is_leader;
 use crate::spaces::{find_space, space_ref_json, to_space};
 use crate::users::{user_ref, user_refs};
 use crate::validate::{input, max, min_max, Input, Nullable, StringRule};
-use crate::{handler, sql};
 
 const TITLE_RULE: StringRule = min_max(0, 500);
 const ICON_RULE: StringRule = max(100);
@@ -34,7 +37,7 @@ const READER: PageOptions = PageOptions { with_content: false, allow_deleted: fa
 const ALLOW_DELETED: PageOptions = PageOptions { with_content: false, allow_deleted: true };
 
 async fn page_by_id(id: &str) -> Result<Value> {
-    let row = db().first(sql!("SELECT {}, p.content FROM pages p WHERE p.id = {}", page_columns(), id)).await?;
+    let row = db().first(page_columns(Query::table("pages").alias("p").key([id])).select("content", col("p.content"))).await?;
     to_page(&row.ok_or_else(|| AppError::other("the page disappeared"))?).await
 }
 
@@ -45,15 +48,7 @@ async fn page_reply(id: &str) -> Result<Reply> {
 /// Ids of a page and all of its descendants, trashed or not.
 async fn subtree_ids(page_id: &str) -> Result<Vec<String>> {
     let rows = db()
-        .query(sql!(
-            "WITH RECURSIVE subtree AS (
-               SELECT id, 0 AS depth FROM pages WHERE id = {}
-               UNION ALL
-               SELECT p.id, s.depth + 1 FROM pages p JOIN subtree s ON p.parent_id = s.id WHERE s.depth < 1000
-             )
-             SELECT id FROM subtree",
-            page_id
-        ))
+        .query(Query::table("pages").descendants([[page_id]], "parent_id", "pages_parent_idx").max_depth(1000).columns(["id"]))
         .await?;
     Ok(rows.iter().map(|r| r.str("id")).collect())
 }
@@ -118,14 +113,16 @@ async fn space_pages(ctx: &mut Ctx) -> Result<Reply> {
     let space_id = require_space_id(ctx.param("id"))?;
     require_space_role(ctx.user(), &space_id, "reader").await?;
     let parent_id = Input::query(ctx).optional_uuid("parentId")?.into_option();
+    let parent_expr = match &parent_id {
+        Some(id) => Expr::from(id.as_str()),
+        None => Expr::from(DbValue::Null),
+    };
     let rows = db()
-        .query(sql!(
-            "SELECT {} FROM pages p
-             WHERE p.space_id = {} AND p.parent_id IS NOT DISTINCT FROM {}::uuid AND p.deleted_at IS NULL
-             ORDER BY p.position, p.id",
-            tree_columns(),
-            &space_id,
-            parent_id
+        .query(tree_columns(
+            Query::table("pages")
+                .alias("p")
+                .index("pages_tree_idx", KeyRange::is([Expr::from(space_id.as_str()), parent_expr]))
+                .filter(col("p.deleted_at").is_null()),
         ))
         .await?;
     Ok(Value::Array(rows.iter().map(|r| Value::Object(to_tree_item(r))).collect()).into())
@@ -137,26 +134,28 @@ async fn recent(ctx: &mut Ctx) -> Result<Reply> {
     let creator_id = query.optional_uuid("creatorId")?.into_option();
     let limit = query.integer("limit", 1, 100)?.unwrap_or(20);
     let offset = query.integer("offset", 0, 100_000)?.unwrap_or(0);
-    let rows = db()
-        .query(sql!(
-            "SELECT {}, p.updated_at, {} AS space,
-               u.id AS editor_id, u.name AS editor_name, u.avatar AS editor_avatar
-             FROM pages p JOIN spaces s ON s.id = p.space_id LEFT JOIN users u ON u.id = p.last_editor_id
-             WHERE p.deleted_at IS NULL AND p.space_id IN {}
-               AND ({}::uuid IS NULL OR p.space_id = {}::uuid)
-               AND ({}::uuid IS NULL OR p.creator_id = {}::uuid)
-             ORDER BY p.updated_at DESC, p.id LIMIT {} OFFSET {}",
-            tree_columns(),
-            space_ref_json("s"),
-            readable_space_ids(&ctx.user().id),
-            space_id.clone(),
-            space_id,
-            creator_id.clone(),
-            creator_id,
-            limit,
-            offset
-        ))
-        .await?;
+    let mut q = tree_columns(
+        Query::table("pages")
+            .alias("p")
+            .index("pages_updated_idx", KeyRange::all())
+            .join(Query::table("spaces").alias("s").key([col("p.space_id")]))
+            .left_join(Query::table("users").alias("u").key([col("p.last_editor_id")]))
+            .filter(col("p.space_id").in_list(readable_space_ids(&ctx.user().id))),
+    )
+    .select("updated_at", col("p.updated_at"))
+    .select("space", space_ref_json("s"))
+    .select("editor_id", col("u.id"))
+    .select("editor_name", col("u.name"))
+    .select("editor_avatar", col("u.avatar"))
+    .offset(offset as u64)
+    .limit(limit as u64);
+    if let Some(space_id) = &space_id {
+        q = q.filter(col("p.space_id").eq(space_id.as_str()));
+    }
+    if let Some(creator_id) = &creator_id {
+        q = q.filter(col("p.creator_id").eq(creator_id.as_str()));
+    }
+    let rows = db().query(q).await?;
     let list: Vec<Value> = rows
         .iter()
         .map(|r| {
@@ -198,33 +197,40 @@ async fn create(ctx: &mut Ctx) -> Result<Reply> {
     };
     let id = begin(async |tx| -> Result<String> {
         if let Some(parent_id) = &parent_id {
-            let parent = tx.first(sql!("SELECT id FROM pages WHERE id = {} AND space_id = {} AND deleted_at IS NULL", parent_id, &space_id)).await?;
+            let parent = tx
+                .first(
+                    Query::table("pages")
+                        .key([parent_id.as_str()])
+                        .filter(col("space_id").eq(space_id.as_str()))
+                        .filter(col("deleted_at").is_null())
+                        .columns(["id"]),
+                )
+                .await?;
             if parent.is_none() {
                 return Err(not_found("Parent page"));
             }
         }
         let place = after_id.as_deref().map_or(Place::Last, Place::After);
         let position = sibling_position(tx, &space_id, parent_id.as_deref(), place, None).await?;
+        let parent_val = parent_id.as_deref().map_or(DbValue::Null, |id| DbValue::Text(id.to_string()));
         let row = tx
-            .first(sql!(
-                "INSERT INTO pages (slug_id, space_id, parent_id, position, title, icon, content, text_content,
-                   creator_id, last_editor_id, contributor_ids)
-                 VALUES ({}, {}, {}, {}, {}, {}, {}::jsonb, {},
-                   {}, {}, ARRAY[{}]::uuid[])
-                 RETURNING id",
-                slug_id(),
-                &space_id,
-                parent_id.clone(),
-                position,
-                title.clone(),
-                icon.clone(),
-                &content,
-                doc_text(Some(&content)),
-                &user.id,
-                &user.id,
-                &user.id
-            ))
-            .await?;
+            .insert(
+                Insert::into("pages")
+                    .set("slug_id", slug_id())
+                    .set("space_id", space_id.as_str())
+                    .set("parent_id", parent_val)
+                    .set("position", position)
+                    .set("title", db::opt_text(title.as_deref()))
+                    .set("icon", db::opt_text(icon.as_deref()))
+                    .set("content", db::json(&content))
+                    .set("text_content", db::text(&doc_text(Some(&content))))
+                    .set("creator_id", user.id.as_str())
+                    .set("last_editor_id", user.id.as_str())
+                    .set("contributor_ids", db::uuids(std::slice::from_ref(&user.id)))
+                    .returning(["id"]),
+            )
+            .await?
+            .first();
         let id = row.map(|r| r.str("id")).unwrap_or_default();
         index_page_content(tx, &id, &content).await?;
         Ok(id)
@@ -244,24 +250,17 @@ async fn update(ctx: &mut Ctx) -> Result<Reply> {
     let icon = body.nullable_string("icon", ICON_RULE)?;
     let cover = body.nullable_string("cover", COVER_RULE)?;
     let tree_changed = title.is_given() || icon.is_given();
-    db().execute(sql!(
-        "UPDATE pages SET
-           title = CASE WHEN {} THEN {} ELSE title END,
-           icon = CASE WHEN {} THEN {} ELSE icon END,
-           cover = CASE WHEN {} THEN {} ELSE cover END,
-           last_editor_id = {},
-           updated_at = now()
-         WHERE id = {}",
-        title.is_given(),
-        title.into_option(),
-        icon.is_given(),
-        icon.into_option(),
-        cover.is_given(),
-        cover.into_option(),
-        &user.id,
-        &page_id
-    ))
-    .await?;
+    let mut upd = Update::table("pages").key([page_id.as_str()]).set("last_editor_id", user.id.as_str()).set("updated_at", now());
+    if title.is_given() {
+        upd = upd.set("title", db::opt_text(title.into_option().as_deref()));
+    }
+    if icon.is_given() {
+        upd = upd.set("icon", db::opt_text(icon.into_option().as_deref()));
+    }
+    if cover.is_given() {
+        upd = upd.set("cover", db::opt_text(cover.into_option().as_deref()));
+    }
+    db().update(upd).await?;
     let updated = page_by_id(&page_id).await?;
     if tree_changed {
         emit_tree(&[&space_id]);
@@ -295,7 +294,15 @@ async fn move_page(ctx: &mut Ctx) -> Result<Reply> {
     let after_id = body.optional_uuid("afterId")?.into_option();
     begin(async |tx| -> Result<()> {
         if let Some(parent_id) = &parent_id {
-            let parent = tx.first(sql!("SELECT id FROM pages WHERE id = {} AND space_id = {} AND deleted_at IS NULL", parent_id, &space_id)).await?;
+            let parent = tx
+                .first(
+                    Query::table("pages")
+                        .key([parent_id.as_str()])
+                        .filter(col("space_id").eq(space_id.as_str()))
+                        .filter(col("deleted_at").is_null())
+                        .columns(["id"]),
+                )
+                .await?;
             if parent.is_none() {
                 return Err(not_found("Parent page"));
             }
@@ -308,7 +315,8 @@ async fn move_page(ctx: &mut Ctx) -> Result<Reply> {
         }
         let place = after_id.as_deref().map_or(Place::First, Place::After);
         let position = sibling_position(tx, &space_id, parent_id.as_deref(), place, Some(&page_id)).await?;
-        tx.execute(sql!("UPDATE pages SET parent_id = {}, position = {} WHERE id = {}", parent_id.clone(), position, &page_id)).await?;
+        let parent_val = parent_id.as_deref().map_or(DbValue::Null, |id| DbValue::Text(id.to_string()));
+        tx.update(Update::table("pages").key([page_id.as_str()]).set("parent_id", parent_val).set("position", position)).await?;
         Ok(())
     })
     .await?;
@@ -325,29 +333,33 @@ async fn move_to_space(ctx: &mut Ctx) -> Result<Reply> {
     if target != space_id {
         begin(async |tx| -> Result<()> {
             let position = sibling_position(tx, &target, None, Place::Last, None).await?;
-            tx.execute(sql!(
-                "WITH RECURSIVE subtree AS (
-                   SELECT id FROM pages WHERE id = {}
-                   UNION
-                   SELECT p.id FROM pages p JOIN subtree s ON p.parent_id = s.id
-                 ),
-                 moved_files AS (UPDATE files SET space_id = {} WHERE page_id IN (SELECT id FROM subtree)),
-                 dropped_shares AS (
-                   DELETE FROM shares WHERE page_id IN (SELECT id FROM subtree)
-                     AND (SELECT coalesce((settings->>'sharingDisabled')::boolean, false) FROM spaces WHERE id = {})
-                 )
-                 UPDATE pages SET space_id = {},
-                   parent_id = CASE WHEN id = {} THEN NULL ELSE parent_id END,
-                   position = CASE WHEN id = {} THEN {} ELSE position END
-                 WHERE id IN (SELECT id FROM subtree)",
-                &page_id,
-                &target,
-                &target,
-                &target,
-                &page_id,
-                &page_id,
-                position
-            ))
+            let subtree = tx
+                .query(Query::table("pages").descendants([[page_id.as_str()]], "parent_id", "pages_parent_idx").columns(["id"]))
+                .await?;
+            let ids: Vec<String> = subtree.iter().map(|r| r.str("id")).collect();
+            if ids.is_empty() {
+                return Ok(());
+            }
+            tx.update(
+                Update::rows(Query::table("files").index_ranges("files_page_idx", ids.iter().map(|id| KeyRange::eq([id.as_str()]))))
+                    .set("space_id", target.as_str()),
+            )
+            .await?;
+            let target_space = tx.first(Query::table("spaces").key([target.as_str()]).columns(["settings"])).await?;
+            let sharing_disabled =
+                target_space.and_then(|s| s.json("settings").get("sharingDisabled").and_then(Value::as_bool)).unwrap_or(false);
+            if sharing_disabled {
+                tx.delete(Delete::rows(
+                    Query::table("shares").index_ranges("shares_page_id_key", ids.iter().map(|id| KeyRange::eq([id.as_str()]))),
+                ))
+                .await?;
+            }
+            tx.update(
+                Update::rows(Query::table("pages").keys(ids.iter().map(|id| [id.as_str()])))
+                    .set("space_id", target.as_str())
+                    .set("parent_id", when(col("id").eq(page_id.as_str()), DbValue::Null, col("parent_id")))
+                    .set("position", when(col("id").eq(page_id.as_str()), position, col("position"))),
+            )
             .await?;
             Ok(())
         })
@@ -400,18 +412,23 @@ async fn trash_list(ctx: &mut Ctx) -> Result<Reply> {
     let space_id = require_space_id(ctx.param("id"))?;
     require_space_role(ctx.user(), &space_id, "reader").await?;
     let rows = db()
-        .query(sql!(
-            "SELECT {}, p.deleted_at, u.id AS deleter_id, u.name AS deleter_name, u.avatar AS deleter_avatar
-             FROM pages p
-             LEFT JOIN pages parent ON parent.id = p.parent_id
-             LEFT JOIN users u ON u.id = p.deleted_by
-             WHERE p.space_id = {} AND p.deleted_at IS NOT NULL
-               AND (parent.id IS NULL OR parent.deleted_at IS NULL OR parent.deleted_at <> p.deleted_at)
-             ORDER BY p.deleted_at DESC, p.id
-             LIMIT 1000",
-            tree_columns(),
-            &space_id
-        ))
+        .query(
+            tree_columns(
+                Query::table("pages")
+                    .alias("p")
+                    .index("pages_deleted_idx", KeyRange::eq([space_id.as_str()]))
+                    .left_join(Query::table("pages").alias("parent").key([col("p.parent_id")]))
+                    .left_join(Query::table("users").alias("u").key([col("p.deleted_by")]))
+                    .filter(any([col("parent.id").is_null(), col("parent.deleted_at").is_null(), col("parent.deleted_at").ne(col("p.deleted_at"))])),
+            )
+            .select("deleted_at", col("p.deleted_at"))
+            .select("deleter_id", col("u.id"))
+            .select("deleter_name", col("u.name"))
+            .select("deleter_avatar", col("u.avatar"))
+            .order_by(col("p.deleted_at").desc())
+            .order_by(col("p.id"))
+            .limit(1000),
+        )
         .await?;
     let list: Vec<Value> = rows
         .iter()
@@ -442,11 +459,12 @@ fn find_ref(refs: &[Value], id: Option<&str>) -> Value {
 async fn versions(ctx: &mut Ctx) -> Result<Reply> {
     let page_id = require_page(ctx.user(), ctx.param("id"), "reader", READER).await?.id();
     let rows = db()
-        .query(sql!(
-            "SELECT v.id, v.title, v.created_at, v.editor_id FROM page_versions v
-             WHERE v.page_id = {} ORDER BY v.created_at DESC LIMIT 500",
-            &page_id
-        ))
+        .query(
+            Query::table("page_versions")
+                .index("page_versions_page_idx", KeyRange::eq([page_id.as_str()]))
+                .columns(["id", "title", "created_at", "editor_id"])
+                .limit(500),
+        )
         .await?;
     let editors = user_refs(db(), &unique(rows.iter().filter_map(|r| r.opt_str("editor_id")))).await?;
     let list: Vec<Value> = rows
@@ -469,11 +487,11 @@ async fn version(ctx: &mut Ctx) -> Result<Reply> {
         return Err(not_found("Version"));
     }
     let row = db()
-        .first(sql!(
-            "SELECT v.id, v.page_id, v.title, v.icon, v.content, v.editor_id, v.contributor_ids::text[] AS contributor_ids, v.created_at
-             FROM page_versions v WHERE v.id = {}",
-            &id
-        ))
+        .first(
+            Query::table("page_versions")
+                .key([id.as_str()])
+                .columns(["id", "page_id", "title", "icon", "content", "editor_id", "contributor_ids", "created_at"]),
+        )
         .await?;
     let Some(row) = row else { return Err(not_found("Version")) };
     require_page(ctx.user(), &row.str("page_id"), "reader", READER).await?;
@@ -497,11 +515,14 @@ async fn version(ctx: &mut Ctx) -> Result<Reply> {
 async fn files(ctx: &mut Ctx) -> Result<Reply> {
     let page_id = require_page(ctx.user(), ctx.param("id"), "reader", READER).await?.id();
     let rows = db()
-        .query(sql!(
-            "SELECT f.id, f.name, f.mime, f.size, f.created_at, f.uploader_id
-             FROM files f WHERE f.page_id = {} AND f.purpose = 'page' ORDER BY f.created_at DESC LIMIT 500",
-            &page_id
-        ))
+        .query(
+            Query::table("files")
+                .index("files_page_idx", KeyRange::eq([page_id.as_str()]))
+                .filter(col("purpose").eq("page"))
+                .columns(["id", "name", "mime", "size", "created_at", "uploader_id"])
+                .order_by(col("created_at").desc())
+                .limit(500),
+        )
         .await?;
     let uploaders = user_refs(db(), &unique(rows.iter().filter_map(|r| r.opt_str("uploader_id")))).await?;
     let list: Vec<Value> = rows
@@ -524,20 +545,24 @@ async fn files(ctx: &mut Ctx) -> Result<Reply> {
 async fn linked(ctx: &mut Ctx, incoming: bool) -> Result<Reply> {
     let user = ctx.user().clone();
     let page_id = require_page(&user, ctx.param("id"), "reader", READER).await?.id();
-    let (join, filter) = if incoming { ("l.source_id", "l.target_id") } else { ("l.target_id", "l.source_id") };
+    let (base, join_col) = if incoming {
+        (Query::table("page_links").alias("l").index("page_links_target_idx", KeyRange::eq([page_id.as_str()])), "l.source_id")
+    } else {
+        (Query::table("page_links").alias("l").range(KeyRange::eq([page_id.as_str()])), "l.target_id")
+    };
     let rows = db()
-        .query(sql!(
-            "SELECT {}, {} AS space
-             FROM page_links l JOIN pages p ON p.id = {} JOIN spaces s ON s.id = p.space_id
-             WHERE {} = {} AND p.deleted_at IS NULL AND p.space_id IN {}
-             ORDER BY lower(coalesce(p.title, '')), p.id LIMIT 500",
-            tree_columns(),
-            space_ref_json("s"),
-            crate::db::Sql::raw(join),
-            crate::db::Sql::raw(filter),
-            &page_id,
-            readable_space_ids(&user.id)
-        ))
+        .query(
+            tree_columns(
+                base.join(Query::table("pages").alias("p").key([col(join_col)]))
+                    .join(Query::table("spaces").alias("s").key([col("p.space_id")]))
+                    .filter(col("p.deleted_at").is_null())
+                    .filter(col("p.space_id").in_list(readable_space_ids(&user.id))),
+            )
+            .select("space", space_ref_json("s"))
+            .order_by(coalesce([col("p.title"), Expr::from("")]).lower())
+            .order_by(col("p.id"))
+            .limit(500),
+        )
         .await?;
     Ok(Value::Array(rows.iter().map(with_space).collect()).into())
 }
@@ -556,34 +581,53 @@ async fn synced_blocks(ctx: &mut Ctx) -> Result<Reply> {
         Some(Value::Array(raw)) if raw.len() <= 100 => raw,
         _ => return Err(bad_request("refs must be a list of at most 100 references")),
     };
-    let mut refs: Vec<Value> = Vec::with_capacity(raw.len());
-    for (ord, reference) in raw.iter().enumerate() {
+    let mut refs: Vec<(String, String)> = Vec::with_capacity(raw.len());
+    for reference in raw {
         let page_id = reference.get("pageId").and_then(Value::as_str).filter(|id| is_uuid(id));
         let block_id = reference.get("blockId").and_then(Value::as_str).filter(|id| !id.is_empty() && utf16_len(id) <= 100);
         let (Some(page_id), Some(block_id)) = (page_id, block_id) else { return Err(bad_request("Each ref needs a pageId and blockId")) };
-        refs.push(json!({ "page_id": page_id.to_lowercase(), "block_id": block_id, "ord": ord }));
+        refs.push((page_id.to_lowercase(), block_id.to_string()));
     }
     if refs.is_empty() {
         return Ok(json!([]).into());
     }
-    let rows = db()
-        .query(sql!(
-            "SELECT r.page_id, r.block_id, sb.content
-             FROM jsonb_to_recordset({}::jsonb) AS r(page_id uuid, block_id text, ord int)
-             LEFT JOIN pages p ON p.id = r.page_id AND p.deleted_at IS NULL AND p.space_id IN {}
-             LEFT JOIN synced_blocks sb ON sb.page_id = p.id AND sb.block_id = r.block_id
-             ORDER BY r.ord",
-            Value::Array(refs),
-            readable_space_ids(&ctx.user().id)
-        ))
+    let page_ids = unique(refs.iter().map(|(page_id, _)| page_id.clone()));
+    let allowed_rows = db()
+        .query(
+            Query::table("pages")
+                .keys(page_ids.iter().map(|id| [id.as_str()]))
+                .filter(col("deleted_at").is_null())
+                .filter(col("space_id").in_list(readable_space_ids(&ctx.user().id)))
+                .columns(["id"]),
+        )
         .await?;
-    let list: Vec<Value> = rows
+    let allowed: HashSet<String> = allowed_rows.into_iter().map(|r| r.str("id")).collect();
+    let allowed_refs: Vec<(&str, &str)> = refs
         .iter()
-        .map(|r| {
+        .filter(|(page_id, _)| allowed.contains(page_id))
+        .map(|(page_id, block_id)| (page_id.as_str(), block_id.as_str()))
+        .collect();
+    let mut contents: HashMap<(String, String), Value> = HashMap::new();
+    if !allowed_refs.is_empty() {
+        let block_rows = db()
+            .query(
+                Query::table("synced_blocks")
+                    .keys(allowed_refs.iter().map(|(p, b)| [Expr::from(*p), Expr::from(db::text(b))]))
+                    .columns(["page_id", "block_id", "content"]),
+            )
+            .await?;
+        for r in block_rows {
+            contents.insert((r.str("page_id"), r.str("block_id")), r.json("content"));
+        }
+    }
+    let list: Vec<Value> = refs
+        .into_iter()
+        .map(|(page_id, block_id)| {
+            let content = contents.get(&(page_id.clone(), block_id.clone())).cloned().unwrap_or(Value::Null);
             let mut block = Map::new();
-            block.insert("pageId".into(), r.value("page_id"));
-            block.insert("blockId".into(), r.value("block_id"));
-            block.insert("content".into(), r.json("content"));
+            block.insert("pageId".into(), Value::String(page_id));
+            block.insert("blockId".into(), Value::String(block_id));
+            block.insert("content".into(), content);
             Value::Object(block)
         })
         .collect();

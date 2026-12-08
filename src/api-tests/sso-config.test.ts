@@ -151,8 +151,8 @@ describe("starting with single sign-on settings that are wrong", () => {
     await plain.close();
     const server = await startServer({ env: { ...VALID, AUTH_CLIENT_SECRET: undefined }, expectExit: true });
     expect(await server.exited).toBe(1);
-    const tables = await server.sql`SELECT table_name FROM information_schema.tables WHERE table_schema = 'public'`;
-    expect([...tables]).toEqual([]);
+    const tables = await server.db.describe();
+    expect(tables).toEqual([]);
     expect(await checkedFetch(`${server.base}/api/health`).then(
       () => "answered",
       () => "refused",

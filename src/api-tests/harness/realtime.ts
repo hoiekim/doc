@@ -1,6 +1,6 @@
-import type { SQL } from "bun";
+import { col, now, Query, type Client as DbClient } from "@hoie/database-client";
 import type { Client } from "./client";
-import { until, type TestServer } from "./server";
+import { select, selectOne, until, type TestServer } from "./server";
 import { connect, type Message, type Socket } from "./ws";
 
 /** Helpers for the realtime tests: pages, steps and what the server stored. */
@@ -101,19 +101,21 @@ export interface StoredPage {
 }
 
 /** The page's row as stored, or null when it is gone. */
-export const storedPage = async (sql: SQL, pageId: string): Promise<StoredPage | null> => {
-  const [row] = await sql`
-    SELECT content, text_content, doc_version::int AS doc_version, last_editor_id, contributor_ids::text[] AS contributor_ids,
-      updated_at, created_at, deleted_at
-    FROM pages WHERE id = ${pageId}`;
-  return row ?? null;
+export const storedPage = async (db: DbClient, pageId: string): Promise<StoredPage | null> => {
+  const row = await selectOne(
+    Query.table("pages")
+      .key([pageId])
+      .columns(["content", "text_content", "doc_version", "last_editor_id", "contributor_ids", "updated_at", "created_at", "deleted_at"]),
+    db,
+  );
+  return (row as StoredPage | undefined) ?? null;
 };
 
 /** Waits until the page is stored at `version` and returns its row. */
 export const untilStored = (server: TestServer, pageId: string, version: number, timeoutMs = 5000): Promise<StoredPage> =>
   until(
     async () => {
-      const row = await storedPage(server.sql, pageId);
+      const row = await storedPage(server.db, pageId);
       return row && row.doc_version === version ? row : null;
     },
     timeoutMs,
@@ -149,41 +151,18 @@ export const editAfterBothLeave = async (server: TestServer, client: Client, spa
 };
 
 /**
- * Runs `statement` in a transaction of the suite's own connection and keeps
- * its locks until the returned function is called.
+ * Opens an exclusive write transaction on the database so every other writer
+ * (including the server) waits until the returned function is called.
  */
-export const hold = async (sql: SQL, statement: string): Promise<() => Promise<void>> => {
-  let release = () => {};
-  let done: Promise<unknown> = Promise.resolve();
-  await new Promise<void>((locked, failed) => {
-    done = sql.begin(async (tx) => {
-      await tx.unsafe(statement);
-      locked();
-      await new Promise<void>((resolve) => (release = resolve));
-    });
-    done.catch(failed);
-  });
+export const hold = async (db: DbClient): Promise<() => Promise<void>> => {
+  const tx = await db.begin();
   let released = false;
   return async () => {
     if (released) return;
     released = true;
-    release();
-    await done;
+    await tx.rollback();
   };
 };
-
-/** Waits until some query of another connection waits on a lock. */
-export const untilBlocked = (sql: SQL) =>
-  until(
-    async () => {
-      const [row] = await sql`
-        SELECT count(*)::int AS n FROM pg_stat_activity
-        WHERE datname = current_database() AND wait_event_type = 'Lock' AND pid <> pg_backend_pid()`;
-      return row.n > 0;
-    },
-    5000,
-    "a query to wait on the lock",
-  );
 
 /** The colour the server gives a user's caret: one of eight, picked by a hash of the user's id. */
 export const PRESENCE_COLORS = ["#e5484d", "#f76b15", "#ffb224", "#30a46c", "#12a594", "#0090ff", "#6e56cf", "#d6409f"];
@@ -240,38 +219,19 @@ export interface LeaseRow {
 }
 
 /** The lease row(s) of the copy that leads realtime. */
-export const leaseRows = async (sql: SQL): Promise<LeaseRow[]> =>
-  sql`SELECT id, holder, expires_at, (extract(epoch FROM expires_at - clock_timestamp()) * 1000)::int AS remaining_ms FROM realtime_leader`;
-
-/**
- * Makes every claim or renewal of the realtime lease take `seconds` longer
- * (once per transaction, however the server writes the row), until the
- * returned function is called.
- */
-export const slowClaims = async (sql: SQL, seconds: number): Promise<() => Promise<void>> => {
-  await sql.unsafe(`
-    CREATE OR REPLACE FUNCTION slow_claim() RETURNS trigger LANGUAGE plpgsql AS $$
-    BEGIN
-      IF current_setting('doc_test.slept', true) IS DISTINCT FROM txid_current()::text THEN
-        PERFORM set_config('doc_test.slept', txid_current()::text, true);
-        PERFORM pg_sleep(${seconds});
-      END IF;
-      RETURN NEW;
-    END $$`);
-  await sql.unsafe(`CREATE OR REPLACE TRIGGER slow_claim BEFORE INSERT OR UPDATE ON realtime_leader FOR EACH ROW EXECUTE FUNCTION slow_claim()`);
-  let restored = false;
-  return async () => {
-    if (restored) return;
-    restored = true;
-    await sql.unsafe(`DROP TRIGGER IF EXISTS slow_claim ON realtime_leader`);
-    await sql.unsafe(`DROP FUNCTION IF EXISTS slow_claim`);
-  };
-};
-
-/** Whether a claim of the lease is being held up by `slowClaims` right now. */
-export const claimSleeping = async (sql: SQL): Promise<boolean> => {
-  const [row] = await sql`SELECT count(*)::int AS n FROM pg_stat_activity WHERE datname = current_database() AND wait_event = 'PgSleep'`;
-  return row.n > 0;
+export const leaseRows = async (db: DbClient): Promise<LeaseRow[]> => {
+  const rows = await select(
+    Query.table("realtime_leader")
+      .columns(["id", "holder", "expires_at"])
+      .select("remaining_us", col("expires_at").sub(now())),
+    db,
+  );
+  return rows.map((row) => ({
+    id: row.id as number,
+    holder: row.holder as string,
+    expires_at: row.expires_at as Date,
+    remaining_ms: Math.round(Number(row.remaining_us) / 1000),
+  }));
 };
 
 /** Adds a member to a space with a role, and returns the membership's id. */

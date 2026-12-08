@@ -112,8 +112,8 @@ fn push_text(into: &mut Vec<Value>, text: String, marks: &Marks) {
 }
 
 /// How deep a document may be nested: the limit `validate_doc` puts on a
-/// document that arrives whole.
-pub const MAX_DOC_DEPTH: usize = 100;
+/// document that arrives whole (fits within hoie-database's 100-level JSON cap).
+pub const MAX_DOC_DEPTH: usize = 46;
 
 /// Rebuilds nodes from tokens; `Ok(None)` when the tokens are not balanced.
 /// `base_depth` is the depth of the node the tokens are the content of (0 for

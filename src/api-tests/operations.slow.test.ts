@@ -1,11 +1,11 @@
+import { Query, Update, col, count, days, hours, minutes, now, seconds, type Expr } from "@hoie/database-client";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { existsSync } from "node:fs";
 import net from "node:net";
 import path from "node:path";
-import { connect, doc, startFakeSmtp, startServer, until, type Client, type Socket, type TestServer } from "./harness";
+import { connect, doc, select, selectOne, startFakeSmtp, startServer, until, type Client, type Socket, type TestServer } from "./harness";
 import { ISO, errorEntry } from "./harness/logs";
 import {
-  claimSleeping,
   createPage,
   editAfterBothLeave,
   hold,
@@ -13,8 +13,6 @@ import {
   join,
   sameSessionOn,
   sendSteps,
-  slowClaims,
-  untilBlocked,
   untilLeading,
   untilStored,
 } from "./harness/realtime";
@@ -103,13 +101,16 @@ describe.skipIf(process.env.API_TEST_SKIP_SLOW === "1")("with a minute's patienc
     const page = await createPage(owner, spaceId, doc(""));
     const socket = await open(owner);
     await join(socket, page.id, 0);
-    const first = new Date((await a.sql`SELECT clock_timestamp() AS now`)[0].now).getTime();
+    const first = (await a.db.now()).toDate().getTime();
     for (let version = 0; version < 26; version++) {
       await sendSteps(socket, page.id, version, [insertText(1, "x")]);
       await Bun.sleep(500);
     }
     const last = await untilStored(a, page.id, 26, 8000);
-    const snapshots = await a.sql`SELECT content, created_at FROM page_versions WHERE page_id = ${page.id} ORDER BY created_at`;
+    const snapshots = await select(
+      Query.table("page_versions").filter(col("page_id").eq(page.id)).orderBy(col("created_at")).columns(["content", "created_at"]),
+      a.db,
+    );
     return { first, last, snapshots };
   };
 
@@ -168,7 +169,7 @@ describe.skipIf(process.env.API_TEST_SKIP_SLOW === "1")("with a minute's patienc
 
     // The session runs out.
     const expired = await open(members.expires!.client);
-    await a.sql`UPDATE sessions SET expires_at = now() - interval '1 second' WHERE user_id = ${members.expires!.user.id}`;
+    await a.db.update(Update.table("sessions").filter(col("user_id").eq(members.expires!.user.id)).set("expires_at", now().sub(seconds(1))));
 
     // Someone who just keeps their session.
     const kept = await open(members.stays!.client);
@@ -209,23 +210,25 @@ describe.skipIf(process.env.API_TEST_SKIP_SLOW === "1")("with a minute's patienc
     returned.send({ t: "join", pageId: back.id, version: 0, clientId: "b" });
     const caughtUp = [await returned.next(about(back.id)), await returned.next(about(back.id))];
 
-    // Four seconds before the third page's minute is over its content is replaced, and the save is held up.
-    await at(56_000, importing.leftAt);
-    const unlock = await hold(a.sql, `SELECT id FROM pages WHERE id = '${importing.id}' FOR UPDATE`);
+    // Three seconds before the third page's minute is over its content is replaced, and the save is held up.
+    await at(57_000, importing.leftAt);
+    // Open these sockets before holding the database write lock: after a minute,
+    // authenticate() refreshes sessions.last_seen_at, which would block on hold().
+    const late = await open(owner);
+    const joiner = await open(owner);
+    const unlock = await hold(a.db);
     try {
       const replacing = owner.post(`/pages/${importing.id}/content`, { content: doc("imported") });
-      await untilBlocked(a.sql);
-      await at(62_000, importing.leftAt);
+      await Bun.sleep(250);
+      await at(61_500, importing.leftAt);
 
       // The first page: its minute is over.
-      const late = await open(owner);
       const lateJoin = await join(late, gone.id, 0, "b");
 
       // The second page: the editor who came back types on.
       const typedOn = await sendSteps(returned, back.id, 1, [insertText(7, "!")], "b");
 
       // The third page: an editor joins while the replacement is still being saved.
-      const joiner = await open(owner);
       joiner.send({ t: "join", pageId: importing.id, version: 1, clientId: "e" });
       const duringImport = [await joiner.next(about(importing.id)), await joiner.next(about(importing.id))];
       await unlock();
@@ -240,17 +243,17 @@ describe.skipIf(process.env.API_TEST_SKIP_SLOW === "1")("with a minute's patienc
   /** Trash, sessions and tokens of every age wait for the housekeeping of the three copies. */
   const housekeepingScenario = async (second: Promise<TestServer>, third: Promise<TestServer>) => {
     const fileOf = async (pageId: string) => {
-      const [row] = await a.sql`SELECT storage_key FROM files WHERE page_id = ${pageId}`;
+      const row = await selectOne(Query.table("files").filter(col("page_id").eq(pageId)).columns(["storage_key"]), a.db);
       return row ? path.join(a.storageDir, row.storage_key as string) : null;
     };
     /** A page trashed `age` ago, with an uploaded file and a child page. */
-    const trashed = async (label: string, age: string) => {
+    const trashed = async (label: string, age: Expr) => {
       const page = await createPage(owner, spaceId, doc(label), { title: label });
       const child = await createPage(owner, spaceId, doc(`${label} child`), { parentId: page.id });
       expect((await owner.uploadFile(new File([`${label} file`], `${label}.txt`), page.id)).status).toBe(200);
       const file = (await fileOf(page.id))!;
       expect((await owner.post(`/pages/${page.id}/delete`)).status).toBe(200);
-      await a.sql`UPDATE pages SET deleted_at = now() - ${age}::interval WHERE id IN (${page.id}, ${child.id})`;
+      await a.db.update(Update.rows(Query.table("pages").keys([[page.id], [child.id]])).set("deleted_at", now().sub(age)));
       return { label, id: page.id, childId: child.id, file };
     };
     type Trashed = Awaited<ReturnType<typeof trashed>>;
@@ -258,8 +261,8 @@ describe.skipIf(process.env.API_TEST_SKIP_SLOW === "1")("with a minute's patienc
     const left = async (pages: Trashed[]) => {
       const result: Record<string, string> = {};
       for (const page of pages) {
-        const rows = await a.sql`SELECT id FROM pages WHERE id IN (${page.id}, ${page.childId})`;
-        const files = await a.sql`SELECT id FROM files WHERE page_id = ${page.id}`;
+        const rows = await select(Query.table("pages").keys([[page.id], [page.childId]]).columns(["id"]), a.db);
+        const files = await select(Query.table("files").filter(col("page_id").eq(page.id)).columns(["id"]), a.db);
         result[page.label] = rows.length === 2 && files.length === 1 && existsSync(page.file) ? "kept" : rows.length === 0 && files.length === 0 && !existsSync(page.file) ? "gone" : "partly gone";
       }
       return result;
@@ -268,19 +271,29 @@ describe.skipIf(process.env.API_TEST_SKIP_SLOW === "1")("with a minute's patienc
 
     // Before the first run: the workspace has no retention setting, which means 30 days.
     const pages = [
-      await trashed("thirty days and a minute", "30 days 1 minute"),
-      await trashed("just under thirty days", "29 days 23 hours 50 minutes"),
-      await trashed("seven days and a minute", "7 days 1 minute"),
-      await trashed("just under seven days", "6 days 23 hours 50 minutes"),
+      await trashed("thirty days and a minute", days(30).add(minutes(1))),
+      await trashed("just under thirty days", days(29).add(hours(23)).add(minutes(50))),
+      await trashed("seven days and a minute", days(7).add(minutes(1))),
+      await trashed("just under seven days", days(6).add(hours(23)).add(minutes(50))),
     ];
     const live = await createPage(owner, spaceId, doc("not in the trash"));
-    await a.sql`UPDATE pages SET created_at = now() - interval '1 year', updated_at = now() - interval '1 year' WHERE id = ${live.id}`;
+    await a.db.update(Update.table("pages").key([live.id]).set("created_at", now().sub(days(365))).set("updated_at", now().sub(days(365))));
     // A password-reset token that has run out, and one that has not.
-    await a.sql`UPDATE user_tokens SET expires_at = now() - interval '1 second' WHERE user_id = ${members["expired-token"]!.user.id}`;
-    const tokens = async () => (await a.sql`SELECT u.email FROM user_tokens t JOIN users u ON u.id = t.user_id ORDER BY u.email`).map((r: { email: string }) => r.email);
+    await a.db.update(Update.table("user_tokens").filter(col("user_id").eq(members["expired-token"]!.user.id)).set("expires_at", now().sub(seconds(1))));
+    const tokens = async () =>
+      (
+        await select(
+          Query.table("user_tokens")
+            .alias("t")
+            .join(Query.table("users").alias("u").key([col("t.user_id")]))
+            .orderBy(col("u.email"))
+            .select("email", col("u.email")),
+          a.db,
+        )
+      ).map((r) => r.email as string);
     const tokensBefore = await tokens();
-    const expiredSessions = async () => (await a.sql`SELECT count(*)::int AS n FROM sessions WHERE expires_at < now()`)[0].n as number;
-    const liveSessions = async () => (await a.sql`SELECT count(*)::int AS n FROM sessions WHERE expires_at >= now()`)[0].n as number;
+    const expiredSessions = async () => (await selectOne(Query.table("sessions").filter(col("expires_at").lt(now())).select("n", count()), a.db))!.n as number;
+    const liveSessions = async () => (await selectOne(Query.table("sessions").filter(col("expires_at").ge(now())).select("n", count()), a.db))!.n as number;
 
     // The first copy's run, a minute after it started.
     await at(58_000);
@@ -291,7 +304,7 @@ describe.skipIf(process.env.API_TEST_SKIP_SLOW === "1")("with a minute's patienc
       ranAfter: new Date(firstLog.t).getTime() - startTime(a),
       log: firstLog,
       pages: await left(pages),
-      liveKept: (await a.sql`SELECT count(*)::int AS n FROM pages WHERE id = ${live.id}`)[0].n === 1,
+      liveKept: (await selectOne(Query.table("pages").key([live.id]).columns(["id"]), a.db)) !== undefined,
       tokensBefore,
       tokens: await tokens(),
       liveSessions: await liveSessions(),
@@ -303,14 +316,14 @@ describe.skipIf(process.env.API_TEST_SKIP_SLOW === "1")("with a minute's patienc
     const secondRun = { ranAfter: new Date(secondLog.t).getTime() - startTime(await second), log: secondLog, pages: await left(pages) };
 
     // For the third copy's run the stored setting is not a whole number of days: it counts as unset.
-    await a.sql`UPDATE workspace SET settings = jsonb_set(settings, '{trashRetentionDays}', '2.5')`;
-    const more = [await trashed("twenty days", "20 days"), await trashed("forty days", "40 days")];
+    await a.db.update(Update.table("workspace").set("settings", col("settings").jsonMerge({ trashRetentionDays: 2.5 })));
+    const more = [await trashed("twenty days", days(20)), await trashed("forty days", days(40))];
     const thirdLog = await purgeLog(await third);
     const thirdRun = { log: thirdLog, pages: await left([...pages, ...more]) };
     return { before, first, second: secondRun, third: thirdRun };
   };
 
-  /** Once the other copies are gone, every renewal of `a`'s lease is made to take 14 seconds. */
+  /** Once the other copies are gone, the database write lock is held so `a`'s lease renewals block past the 10-second lease. */
   const hangScenario = async () => {
     await housekeeping.catch(() => undefined);
     await Promise.all([retried.catch(() => undefined), ended.catch(() => undefined), idle.catch(() => undefined)]);
@@ -318,26 +331,25 @@ describe.skipIf(process.env.API_TEST_SKIP_SLOW === "1")("with a minute's patienc
     const page = await createPage(owner, spaceId, doc("hello"));
     const editor = await open(owner);
     const lostBefore = a.logEntries().filter((e) => e.msg === "no longer leading realtime").length;
-    const restore = await slowClaims(a.sql, 14);
+    const unlock = await hold(a.db);
     const began = Date.now();
     try {
       // The editor sends nothing.
       const closed = await Promise.race([editor.closed, Bun.sleep(13_000).then(() => "still open" as const)]);
       const closedAfter = Date.now() - began;
-      const renewalStillRunning = await claimSleeping(a.sql);
+      // Still holding the write lock: the leader did not wait for the blocked renewal to come back.
       const refused = await owner.post(`/pages/${page.id}/content`, { content: doc("x") });
-      await restore();
+      await unlock();
       const leadsAgainAfter = await untilLeading(owner, 15_000);
       return {
         closed,
         closedAfter,
-        renewalStillRunning,
         refusedStatus: refused.status,
         lost: a.logEntries().filter((e) => e.msg === "no longer leading realtime").length - lostBefore,
         leadsAgainAfter,
       };
     } finally {
-      await restore();
+      await unlock();
     }
   };
 
@@ -378,15 +390,15 @@ describe.skipIf(process.env.API_TEST_SKIP_SLOW === "1")("with a minute's patienc
     const { first, last, snapshots } = await burst;
     // The first save of the page made its only snapshot.
     expect(snapshots).toHaveLength(1);
-    const savedAfter = new Date(snapshots[0].created_at).getTime() - first;
+    const savedAfter = new Date(snapshots[0]!.created_at).getTime() - first;
     expect(savedAfter).toBeGreaterThanOrEqual(9950);
     expect(savedAfter).toBeLessThan(12_500);
     // It holds what had been typed by then, at two characters a second.
-    const typed = snapshots[0].content.content[0].content[0].text as string;
+    const typed = snapshots[0]!.content.content[0].content[0].text as string;
     expect(typed).toMatch(/^x{15,22}$/);
     // The rest was saved two seconds after the last step.
     expect(last.content).toEqual(doc("x".repeat(26)));
-    expect(new Date(last.updated_at).getTime() - new Date(snapshots[0].created_at).getTime()).toBeGreaterThan(2000);
+    expect(new Date(last.updated_at).getTime() - new Date(snapshots[0]!.created_at).getTime()).toBeGreaterThan(2000);
   }, 120_000);
 
   test("a mail server that does not answer is given 30 seconds", async () => {
@@ -467,7 +479,8 @@ describe.skipIf(process.env.API_TEST_SKIP_SLOW === "1")("with a minute's patienc
     // The page and its child.
     expect(first.log).toEqual({ t: expect.stringMatching(ISO), level: "info", msg: "trash purged", pages: 2 });
     expect(first.ranAfter).toBeGreaterThan(59_500);
-    expect(first.ranAfter).toBeLessThan(62_500);
+    // idleScenario holds the database write lock briefly across the 60 s mark, which can delay the first purge write.
+    expect(first.ranAfter).toBeLessThan(68_000);
     expect(first.liveKept).toBe(true);
 
     expect(before.expiredSessions).toBeGreaterThanOrEqual(1);
@@ -503,14 +516,12 @@ describe.skipIf(process.env.API_TEST_SKIP_SLOW === "1")("with a minute's patienc
   }, 120_000);
 
   test("a leader whose renewals hang closes its sockets with 1013 when its lease runs out, and leads again afterwards", async () => {
-    const { closed, closedAfter, renewalStillRunning, refusedStatus, lost, leadsAgainAfter } = await hang;
+    const { closed, closedAfter, refusedStatus, lost, leadsAgainAfter } = await hang;
     expect(closed).toEqual({ code: 1013, reason: "not the realtime leader" });
     // The lease ran ten seconds from the last renewal that went through, at most three seconds before.
     expect(closedAfter).toBeGreaterThan(6500);
     expect(closedAfter).toBeLessThan(11_500);
-    // It did not wait for the renewal to come back and say so.
-    expect(renewalStillRunning).toBe(true);
-    // From then on it does not replace page content either.
+    // From then on it does not replace page content either (checked while the write lock was still held).
     expect(refusedStatus).toBe(503);
     expect(lost).toBe(1);
     expect(leadsAgainAfter).toBeLessThan(12_000);

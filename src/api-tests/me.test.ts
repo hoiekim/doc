@@ -1,6 +1,7 @@
+import { Query, Update, col, count } from "@hoie/database-client";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
-import { startServer, type Client, type TestServer } from "./harness";
+import { select, selectOne, startServer, type Client, type TestServer } from "./harness";
 import {
   GIF,
   ISO,
@@ -16,7 +17,6 @@ import {
   imageFile,
   imagePath,
   imageStored,
-  rows,
   userShape,
 } from "./harness/admin";
 
@@ -112,7 +112,7 @@ describe("POST /me/update", () => {
         const res = await client.post("/me/update", { name: `  ${name}\t` });
         expect({ name, status: res.status, answered: res.body.data?.user.name }).toEqual({ name, status: 200, answered: name });
       }
-      expect((await rows(t.sql`SELECT name FROM users WHERE id = ${user.id}`))[0].name).toBe("line\nbreak");
+      expect((await selectOne(Query.table("users").key([user.id]).columns(["name"])))!.name).toBe("line\nbreak");
       expect((await client.get("/me")).body.data.user.name).toBe("line\nbreak");
     });
 
@@ -240,7 +240,7 @@ describe("POST /me/update", () => {
       await client.post("/me/update", { preferences: { fullPageWidth: true, editorToolbar: true, pageEditMode: "read", theme: "system", notifyComments: false } });
       const res = await client.post("/me/update", { preferences: { fullPageWidth: null, pageEditMode: null, theme: null, notifyPageUpdates: null, unknown: "x", THEME: "dark", nested: { a: 1 } } });
       expect(res.body.data.user.preferences).toEqual({ editorToolbar: true, notifyComments: false });
-      expect((await rows(t.sql`SELECT preferences FROM users WHERE id = ${user.id}`))[0].preferences).toEqual({ editorToolbar: true, notifyComments: false });
+      expect((await selectOne(Query.table("users").key([user.id]).columns(["preferences"])))!.preferences).toEqual({ editorToolbar: true, notifyComments: false });
       const cleared = await client.post("/me/update", { preferences: { editorToolbar: null, notifyComments: null } });
       expect(cleared.body.data.user.preferences).toEqual({});
     });
@@ -373,7 +373,7 @@ describe("POST /me/update", () => {
 
     test("an account without a password cannot change its address", async () => {
       const { client, user } = await newMember();
-      await t.sql`UPDATE users SET password_hash = NULL WHERE id = ${user.id}`;
+      await t.db.update(Update.table("users").key([user.id]).set("password_hash", null));
       expectBody(await client.post("/me/update", { email: "elsewhere@example.com", currentPassword: "member-password" }), 400, WRONG);
       expectBody(await client.post("/me/update", { email: "elsewhere@example.com" }), 400, WRONG);
     });
@@ -485,7 +485,13 @@ describe("POST /me/avatar", () => {
 
     const name = url.split("/").pop()!;
     expect([...readFileSync(imagePath(t, url))]).toEqual([...bytes]);
-    expect(await rows(t.sql`SELECT purpose, page_id, space_id, uploader_id, name, mime, size::int AS size, storage_key FROM files WHERE uploader_id = ${user.id}`)).toEqual([
+    expect(
+      await select(
+        Query.table("files")
+          .filter(col("uploader_id").eq(user.id))
+          .columns(["purpose", "page_id", "space_id", "uploader_id", "name", "mime", "size", "storage_key"]),
+      ),
+    ).toEqual([
       { purpose: "avatar", page_id: null, space_id: null, uploader_id: user.id, name, mime, size: bytes.length, storage_key: `images/${name}` },
     ]);
 
@@ -528,7 +534,7 @@ describe("POST /me/avatar", () => {
     }
     expect((await client.get("/me")).body.data.user.avatarUrl).toBe(kept);
     expect(imageStored(t, kept)).toBe(true);
-    expect(await rows(t.sql`SELECT count(*)::int AS n FROM files WHERE uploader_id = ${user.id}`)).toEqual([{ n: 1 }]);
+    expect(await select(Query.table("files").filter(col("uploader_id").eq(user.id)).select("n", count()))).toEqual([{ n: 1 }]);
   });
 
   test("a new avatar replaces the old one, whose file and record are removed", async () => {
@@ -539,7 +545,7 @@ describe("POST /me/avatar", () => {
     expect(second).toMatch(/\.jpg$/);
     expect(imageStored(t, first)).toBe(false);
     expect(imageStored(t, second)).toBe(true);
-    expect(await rows(t.sql`SELECT name FROM files WHERE uploader_id = ${user.id}`)).toEqual([{ name: second.split("/").pop() }]);
+    expect(await select(Query.table("files").filter(col("uploader_id").eq(user.id)).columns(["name"]))).toEqual([{ name: second.split("/").pop() }]);
     expectError(await t.client().get(first.slice("/api".length)), 404, "not_found", "Image not found");
     expect((await t.client().fetch(second)).status).toBe(200);
   });
@@ -564,7 +570,7 @@ describe("POST /me/avatar/remove", () => {
     expectBody(res, 200, { data: { user: userShape({ id: user.id, avatarUrl: null }) } });
     expectApiHeaders(res.headers);
     expect(imageStored(t, url)).toBe(false);
-    expect(await rows(t.sql`SELECT 1 AS n FROM files WHERE uploader_id = ${user.id}`)).toEqual([]);
+    expect(await select(Query.table("files").filter(col("uploader_id").eq(user.id)).columns(["id"]))).toEqual([]);
     expectError(await t.client().get(url.slice("/api".length)), 404, "not_found", "Image not found");
     expectBody(await client.post("/me/avatar/remove"), 200, { data: { user: userShape({ id: user.id, avatarUrl: null }) } });
   });

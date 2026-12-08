@@ -1,5 +1,6 @@
+import { Delete, Insert, Query, Update, Uuid, col, count } from "@hoie/database-client";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { doc, startServer, type Client, type TestServer } from "./harness";
+import { doc, select, selectOne, startServer, type Client, type TestServer } from "./harness";
 import {
   NO_SUCH_ID,
   SLUG_ID_RE,
@@ -126,8 +127,10 @@ describe("POST /pages", () => {
     expect(res.body).toEqual({ data: { page: newPage() } });
     const page = res.body.data.page;
     expect(page.updatedAt).toBe(page.createdAt);
-    const [row] = await t.sql`
-      SELECT text_content, creator_id, last_editor_id, contributor_ids::text[] AS contributor_ids, deleted_by, cover FROM pages WHERE id = ${page.id}`;
+    const row = await selectOne(
+      Query.table("pages").key([page.id]).columns(["text_content", "creator_id", "last_editor_id", "contributor_ids", "deleted_by", "cover"]),
+      t.db,
+    );
     expect(row).toEqual({ text_content: "", creator_id: ownerUser.id, last_editor_id: ownerUser.id, contributor_ids: [ownerUser.id], deleted_by: null, cover: null });
   });
 
@@ -160,7 +163,7 @@ describe("POST /pages", () => {
       },
     });
     expect(titles(await owner.get(`/spaces/${team.id}/pages?parentId=${parent.id}`))).toEqual(["First", "Roadmap 2026", "Last"]);
-    const [row] = await t.sql`SELECT text_content FROM pages WHERE id = ${res.body.data.page.id}`;
+    const row = (await selectOne(Query.table("pages").key([res.body.data.page.id]).columns(["text_content"]), t.db))!;
     expect(row.text_content).toBe("Plan\nShip it soon");
   });
 
@@ -261,7 +264,7 @@ describe("POST /pages", () => {
     const page = await createPage(writer.client, { spaceId: team.id, title: "Mentions at birth", content });
     expect(data(await writer.client.get(`/pages/${page.id}/watch`))).toEqual({ watching: true });
     expect(data(await owner.get(`/pages/${page.id}/watch`))).toEqual({ watching: false });
-    const watchers = await t.sql`SELECT user_id FROM watchers WHERE page_id = ${page.id}`;
+    const watchers = await select(Query.table("watchers").filter(col("page_id").eq(page.id)).columns(["user_id"]), t.db);
     expect(watchers.map((w: any) => w.user_id)).toEqual([writer.id]);
     expect(data(await reader.client.get("/notifications"))).toEqual([]);
   });
@@ -299,11 +302,10 @@ describe("POST /pages", () => {
     data(await owner.post(`/pages/${page.id}/delete-permanently`));
   });
 
-  test("a NUL character in a title or in the text is a server error", async () => {
-    // Accident: PostgreSQL refuses the character and the failure surfaces as a 500 instead of a 400.
-    expectError(await owner.post("/pages", { spaceId: team.id, title: "a\u0000b" }), 500, "internal_error", "Something went wrong");
-    expectError(await owner.post("/pages", { spaceId: team.id, content: doc("a\u0000b") }), 500, "internal_error", "Something went wrong");
-    expectError(await owner.post("/pages", { spaceId: team.id, icon: "\u0000x" }), 500, "internal_error", "Something went wrong");
+  test("a NUL character in a title, content or icon is accepted and stored as-is", async () => {
+    expect(data(await owner.post("/pages", { spaceId: team.id, title: "a\u0000b" })).page.title).toBe("a\u0000b");
+    expect(data(await owner.post("/pages", { spaceId: team.id, content: doc("a\u0000b") })).page.content).toEqual(doc("a\u0000b"));
+    expect(data(await owner.post("/pages", { spaceId: team.id, icon: "\u0000x" })).page.icon).toBe("\u0000x");
   });
 
   test("an unpaired surrogate in a title is stored as U+FFFD", async () => {
@@ -458,8 +460,8 @@ describe("POST /pages/:id/update", () => {
     });
     expect(Date.parse(res.body.data.page.updatedAt)).toBeGreaterThanOrEqual(Date.parse(page.updatedAt));
     expect(data(await owner.get(`/pages/${page.id}`)).page).toEqual(res.body.data.page);
-    const [row] = await t.sql`SELECT contributor_ids::text[] AS ids, doc_version::int AS v FROM pages WHERE id = ${page.id}`;
-    expect(row).toEqual({ ids: [ownerUser.id], v: 0 });
+    const row = (await selectOne(Query.table("pages").key([page.id]).columns(["contributor_ids", "doc_version"]), t.db))!;
+    expect({ ids: row.contributor_ids, v: row.doc_version }).toEqual({ ids: [ownerUser.id], v: 0 });
   });
 
   test("absent fields are kept; null and blank clear; an empty body only records the editor", async () => {
@@ -471,7 +473,7 @@ describe("POST /pages/:id/update", () => {
     expect(await update({ title: "  ", icon: "🔑" })).toMatchObject({ title: null, icon: "🔑", cover: "c1" });
     expect(await update({ cover: "" })).toMatchObject({ title: null, icon: "🔑", cover: null });
     expect(await update({ title: "Back", cover: null })).toMatchObject({ title: "Back", icon: "🔑", cover: null });
-    await t.sql`UPDATE pages SET updated_at = '2020-01-01T00:00:00Z' WHERE id = ${page.id}`;
+    await t.db.update(Update.table("pages").key([page.id]).set("updated_at", new Date("2020-01-01T00:00:00Z")));
     const touched = data(await writer.client.post(`/pages/${page.id}/update`, {})).page;
     expect(touched).toMatchObject({ title: "Back", icon: "🔑", cover: null, lastEditor: userRef(writer.user) });
     expect(Date.parse(touched.updatedAt)).toBeGreaterThan(Date.parse("2026-01-01T00:00:00Z"));
@@ -566,7 +568,7 @@ describe("GET /pages/recent", () => {
     const child = await createPage(owner, { spaceId: space.id, parentId: pages[3].id, title: "Trashed child" });
     data(await owner.post(`/pages/${child.id}/delete`));
     for (const [i, page] of pages.entries()) {
-      await t.sql`UPDATE pages SET updated_at = ${`2025-03-0${i + 1}T10:00:00.250Z`}::timestamptz WHERE id = ${page.id}`;
+      await t.db.update(Update.table("pages").key([page.id]).set("updated_at", new Date(`2025-03-0${i + 1}T10:00:00.250Z`)));
     }
     pages.push(mine);
   });
@@ -656,12 +658,18 @@ describe("GET /pages/recent", () => {
 describe("GET /pages/:id/versions and GET /versions/:id", () => {
   // Versions are written when content is saved through the realtime path; here their rows are arranged directly.
   const insertVersion = async (pageId: string, v: { title?: string | null; icon?: string | null; content?: unknown; editorId?: string | null; contributorIds?: string[]; at: string }) => {
-    const [row] = await t.sql`
-      INSERT INTO page_versions (page_id, title, icon, content, editor_id, contributor_ids, created_at)
-      VALUES (${pageId}, ${v.title ?? null}, ${v.icon ?? null}, ${v.content === undefined ? null : v.content}::jsonb, ${v.editorId ?? null},
-        ${t.sql.array(v.contributorIds ?? [], "uuid")}::uuid[], ${v.at}::timestamptz)
-      RETURNING id`;
-    return row.id as string;
+    const res = await t.db.insert(
+      Insert.into("page_versions")
+        .set("page_id", pageId)
+        .set("title", v.title ?? null)
+        .set("icon", v.icon ?? null)
+        .set("content", v.content === undefined ? null : (v.content as any))
+        .set("editor_id", v.editorId ?? null)
+        .set("contributor_ids", (v.contributorIds ?? []).map((id) => Uuid.parse(id)))
+        .set("created_at", new Date(v.at))
+        .returning(["id"]),
+    );
+    return String(res.one().get("id"));
   };
 
   test("a new page has no versions", async () => {
@@ -744,9 +752,12 @@ describe("GET /pages/:id/versions and GET /versions/:id", () => {
 
   test("at most the 500 newest versions are listed", async () => {
     const page = await createPage(owner, { spaceId: team.id, title: "Long history" });
-    await t.sql`
-      INSERT INTO page_versions (page_id, title, created_at)
-      SELECT ${page.id}, 'v' || n, '2025-01-01T00:00:00Z'::timestamptz + make_interval(mins => n) FROM generate_series(1, 501) AS n`;
+    let ins = Insert.into("page_versions").columns(["page_id", "title", "created_at"]);
+    const baseMs = Date.parse("2025-01-01T00:00:00Z");
+    for (let n = 1; n <= 501; n++) {
+      ins = ins.values([page.id, `v${n}`, new Date(baseMs + n * 60_000)]);
+    }
+    await t.db.insert(ins);
     const list = data(await owner.get(`/pages/${page.id}/versions`));
     expect(list).toHaveLength(500);
     expect([list[0].title, list[499].title]).toEqual(["v501", "v2"]);
@@ -800,14 +811,16 @@ describe("GET /pages/:id/files", () => {
   test("at most the 500 newest files are listed", async () => {
     const page = await createPage(owner, { spaceId: team.id, title: "Many files" });
     // Rows only: listing does not look at the stored bytes.
-    await t.sql`
-      INSERT INTO files (purpose, page_id, space_id, name, size, storage_key, created_at)
-      SELECT 'page', ${page.id}, ${team.id}, 'f' || n || '.txt', n, 'files/none/' || n, '2025-01-01T00:00:00Z'::timestamptz + make_interval(mins => n)
-      FROM generate_series(1, 501) AS n`;
+    let ins = Insert.into("files").columns(["purpose", "page_id", "space_id", "name", "size", "storage_key", "created_at"]);
+    const baseMs = Date.parse("2025-01-01T00:00:00Z");
+    for (let n = 1; n <= 501; n++) {
+      ins = ins.values(["page", page.id, team.id, `f${n}.txt`, n, `files/none/${n}`, new Date(baseMs + n * 60_000)]);
+    }
+    await t.db.insert(ins);
     const list = data(await owner.get(`/pages/${page.id}/files`));
     expect(list).toHaveLength(500);
     expect([list[0].name, list[0].size, list[499].name]).toEqual(["f501.txt", 501, "f2.txt"]);
-    await t.sql`DELETE FROM files WHERE page_id = ${page.id}`;
+    await t.db.delete(Delete.from("files").filter(col("page_id").eq(page.id)));
   });
 });
 
@@ -845,7 +858,7 @@ describe("GET /pages/:id/backlinks and /links", () => {
     }
     expect(data(await owner.get(`/pages/${target.id}/links`))).toEqual([]);
     expect(data(await owner.get(`/pages/${source.id}/backlinks`))).toEqual([]);
-    const rows = await t.sql`SELECT target_id FROM page_links WHERE source_id = ${source.id}`;
+    const rows = await select(Query.table("page_links").filter(col("source_id").eq(source.id)).columns(["target_id"]), t.db);
     expect(rows.map((r: any) => r.target_id).sort()).toEqual([target.id, bySlug.id, byHref.id].sort());
   });
 
@@ -988,7 +1001,7 @@ describe("page routes and notifications", () => {
     for (const who of [owner, writer.client, reader.client, spaceAdmin.client]) {
       expect(data(await who.get("/notifications"))).toEqual([]);
     }
-    const [{ n }] = await t.sql`SELECT count(*)::int AS n FROM notifications`;
+    const n = (await selectOne(Query.table("notifications").select("n", count()), t.db))!.n;
     expect(n).toBe(0);
     expect(general.slug).toBe("general");
   });

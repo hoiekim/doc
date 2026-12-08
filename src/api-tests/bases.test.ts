@@ -1,6 +1,7 @@
+import { Query, Update, col, count } from "@hoie/database-client";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import type { Base, Row } from "client/common/bases";
-import { connect, doc, startServer, type Client, type TestServer } from "./harness";
+import { connect, doc, select, selectOne, startServer, type Client, type TestServer } from "./harness";
 import {
   addProperty,
   addRow,
@@ -172,9 +173,11 @@ describe("POST /bases", () => {
 
   test("stores the page with an empty document, the creator as editor and contributor, and makes the creator watch it", async () => {
     const page = ok(await writer.post("/bases", { spaceId, title: "Stored" })).page;
-    const [row] = await t.sql`
-      SELECT is_base, content, text_content, creator_id, last_editor_id, contributor_ids::text[] AS contributor_ids, doc_version::int AS doc_version,
-        deleted_at, cover FROM pages WHERE id = ${page.id}`;
+    const row = await selectOne(
+      Query.table("pages")
+        .key([page.id])
+        .columns(["is_base", "content", "text_content", "creator_id", "last_editor_id", "contributor_ids", "doc_version", "deleted_at", "cover"]),
+    );
     expect(row).toEqual({
       is_base: true,
       content: { type: "doc", content: [{ type: "paragraph", attrs: { id: null, indent: 0, textAlign: null } }] },
@@ -186,7 +189,7 @@ describe("POST /bases", () => {
       deleted_at: null,
       cover: null,
     });
-    expect<unknown>(await t.sql`SELECT user_id FROM watchers WHERE page_id = ${page.id}`).toEqual([{ user_id: writerId }]);
+    expect<unknown>(await select(Query.table("watchers").filter(col("page_id").eq(page.id)).columns(["user_id"]))).toEqual([{ user_id: writerId }]);
     // The page API shows it as a page that is a base.
     const fetched = ok(await owner.get(`/pages/${page.id}`)).page;
     expect(fetched).toMatchObject({ id: page.id, isBase: true, title: "Stored", docVersion: 0 });
@@ -322,8 +325,12 @@ describe("POST /bases", () => {
         expectError(await owner.post("/bases", { spaceId: space, parentId }), 404, "not_found", "Parent page not found");
       }
       // Nothing was created by the refused requests.
-      const [{ count }] = await t.sql`SELECT count(*)::int AS count FROM pages WHERE space_id = ${space} AND parent_id IN (${elsewhere.id}, ${trashed.id})`;
-      expect(count).toBe(0);
+      const { count: n } = (await selectOne(
+        Query.table("pages")
+          .filter(col("space_id").eq(space).and(col("parent_id").inList([elsewhere.id, trashed.id])))
+          .select("count", count()),
+      ))!;
+      expect(n).toBe(0);
     });
   });
 
@@ -438,12 +445,12 @@ describe("POST /pages/:id/convert-to-base", () => {
   test("a page that is not marked as a base but still holds base data answers 409", async () => {
     const base = await createBase(owner, spaceId);
     // No endpoint turns a base back into a page; the state is arranged directly.
-    await t.sql`UPDATE pages SET is_base = false WHERE id = ${base.id}`;
+    await t.db.update(Update.table("pages").key([base.id]).set("is_base", false));
     expectError(await owner.post(`/pages/${base.id}/convert-to-base`, {}), 409, "already_base", "This page already has base data");
-    const [row] = await t.sql`SELECT is_base FROM pages WHERE id = ${base.id}`;
+    const row = (await selectOne(Query.table("pages").key([base.id]).columns(["is_base"])))!;
     expect(row.is_base).toBe(false);
-    const [{ count }] = await t.sql`SELECT count(*)::int AS count FROM base_properties WHERE page_id = ${base.id}`;
-    expect(count).toBe(3);
+    const { count: n } = (await selectOne(Query.table("base_properties").filter(col("page_id").eq(base.id)).select("count", count())))!;
+    expect(n).toBe(3);
   });
 
   test("needs a session and the writer role on the page's space; trashed and unknown pages are not found", async () => {
@@ -640,9 +647,9 @@ describe("access to the endpoints of a base", () => {
 
   /** What the database holds for a base, to prove a refused request changed nothing. */
   const snapshot = async (baseId: string) => ({
-    properties: await t.sql`SELECT id, name, type, options, position, updated_at FROM base_properties WHERE page_id = ${baseId} ORDER BY id`,
-    rows: await t.sql`SELECT id, cells, position, updated_at FROM base_rows WHERE page_id = ${baseId} ORDER BY id`,
-    views: await t.sql`SELECT id, name, type, config, position, updated_at FROM base_views WHERE page_id = ${baseId} ORDER BY id`,
+    properties: await select(Query.table("base_properties").filter(col("page_id").eq(baseId)).orderBy(col("id")).columns(["id", "name", "type", "options", "position", "updated_at"])),
+    rows: await select(Query.table("base_rows").filter(col("page_id").eq(baseId)).orderBy(col("id")).columns(["id", "cells", "position", "updated_at"])),
+    views: await select(Query.table("base_views").filter(col("page_id").eq(baseId)).orderBy(col("id")).columns(["id", "name", "type", "config", "position", "updated_at"])),
   });
 
   test("every endpoint needs a session", async () => {

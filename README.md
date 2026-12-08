@@ -3,7 +3,7 @@
 A self-hosted, real-time collaborative wiki that fits in a small machine. Write pages together with live
 cursors, organize them in spaces and nested trees, comment inline, and publish pages to the web.
 
-The server is a single Rust process with no runtime dependencies beyond Postgres, and idles at well under
+The server is a single Rust process with no runtime dependencies beyond hoie-database, and idles at well under
 128 MB of memory.
 
 ## Features
@@ -39,7 +39,7 @@ services:
       - "3000:3000"
     environment:
       APP_URL: https://docs.example.com
-      DATABASE_URL: postgres://doc:secret@postgres:5432/doc
+      DATABASE_URL: database://doc:secret@database:5454
       MAIL_DRIVER: smtp
       SMTP_HOST: smtp.example.com
       SMTP_USERNAME: docs@example.com
@@ -48,23 +48,21 @@ services:
     volumes:
       - ./data:/app/data
     depends_on:
-      - postgres
-  postgres:
-    image: postgres:16-alpine
+      - database
+  database:
+    image: hoie/database:0.1.4
     environment:
-      POSTGRES_USER: doc
-      POSTGRES_PASSWORD: secret
-      POSTGRES_DB: doc
+      DATABASE_ADMIN_PASSWORD: admin-secret
     volumes:
-      - ./postgres:/var/lib/postgresql/data
+      - ./database:/data
 ```
 
-Open the app and create the first account; it becomes the workspace owner. Database migrations run
-automatically on start. All settings are listed in [`.env.example`](.env.example).
+Provision the `doc` database once (`docker compose exec -e DATABASE_PASSWORD=secret database database create doc`),
+then open the app and create the first account; it becomes the workspace owner. The schema is created and
+updated automatically on start. All settings are listed in [`.env.example`](.env.example).
 
 The server reads its settings from the environment only: pass them as above or with `env_file:`, not as a
-`.env` file inside the container. It cannot reach Postgres over TLS: with `sslmode=require` (or `verify-ca`,
-`verify-full`) in `DATABASE_URL` it refuses to start.
+`.env` file inside the container.
 
 Put the app behind a reverse proxy that terminates TLS and forwards WebSocket upgrades on `/api/ws`, and
 set `TRUST_PROXY=true` so rate limiting sees real client IPs.
@@ -175,7 +173,7 @@ since nothing can re-check them any more.
 ## Development
 
 Requirements: [Bun](https://bun.sh), Rust (through `rustup`, which installs the version
-`rust-toolchain.toml` pins) and a local Postgres.
+`rust-toolchain.toml` pins) and a local `hoie-database` server.
 
 ```sh
 bun install
@@ -200,11 +198,10 @@ stand-ins for outside services refuse what the real services refuse (`src/api-te
 test database:
 
 ```sh
-TEST_DATABASE_URL=postgres://localhost:5432/doc_test bun run test:api
+TEST_DATABASE_URL=database://doc:doc@127.0.0.1:5454 bun run test:api
 ```
 
-`src/server/README.md` says how the server is held to its behaviour, and lists its limits (the main one: it
-cannot connect to Postgres over TLS).
+`src/server/README.md` says how the server is held to its behaviour, and lists its limits.
 
 ## Architecture
 
@@ -216,8 +213,8 @@ cannot connect to Postgres over TLS).
   clipboard, node views.
 - `src/client/app` — the React web app.
 - `src/server` — the server in Rust: HTTP API (`docs/api.md`), WebSocket collaboration
-  (`src/server/src/realtime`), Postgres access through `tokio-postgres`, migrations in
-  `src/server/migrations`.
+  (`src/server/src/realtime`), database access through `hoie-database-client`, declarative schema in
+  `src/server/src/schema.rs`.
 - `src/api-tests` — the API suite the server passes.
 
 Collaboration uses a central authority: the server holds each open document and a version number and

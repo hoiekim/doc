@@ -1,5 +1,6 @@
+import { Query, Update, col } from "@hoie/database-client";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { doc, startServer, type Client, type TestServer } from "./harness";
+import { doc, selectOne, startServer, type Client, type TestServer } from "./harness";
 import {
   NO_SUCH_ID,
   anyId,
@@ -8,7 +9,6 @@ import {
   createSpace,
   data,
   docOf,
-  expectError,
   expectForbidden,
   expectInvalid,
   expectNotFound,
@@ -91,7 +91,12 @@ describe("POST /comments", () => {
     const list = await reader.client.get(`/pages/${page.slugId}/comments`);
     expect(list.status).toBe(200);
     expect(list.body).toEqual({ data: [res.body.data.comment] });
-    const [row] = await t.sql`SELECT author_id, resolved_by, updated_at = created_at AS untouched FROM comments WHERE id = ${res.body.data.comment.id}`;
+    const row = await selectOne(
+      Query.table("comments")
+        .key([res.body.data.comment.id])
+        .columns(["author_id", "resolved_by"])
+        .select("untouched", col("updated_at").eq(col("created_at"))),
+    );
     expect(row).toEqual({ author_id: writer.id, resolved_by: null, untouched: true });
   });
 
@@ -191,10 +196,11 @@ describe("POST /comments", () => {
     expect((await listed(reader.client, page.id)).map((c) => c.body)).toEqual([doc("admins too")]);
   });
 
-  test("a NUL character in the quote is a server error", async () => {
+  test("a NUL character in the quote is kept", async () => {
     const page = await newPage();
-    // Accident: PostgreSQL refuses the character and the failure surfaces as a 500.
-    expectError(await owner.post("/comments", { pageId: page.id, body: doc("x"), quote: "a\u0000b" }), 500, "internal_error", "Something went wrong");
+    const res = await owner.post("/comments", { pageId: page.id, body: doc("x"), quote: "a\u0000b" });
+    expect(res.status).toBe(200);
+    expect(res.body.data.comment.quote).toBe("a\u0000b");
   });
 });
 
@@ -235,7 +241,7 @@ describe("replies", () => {
   test("comments made at the same moment are listed by id", async () => {
     const page = await newPage();
     const made = [await say(owner, page.id, "a"), await say(owner, page.id, "b"), await say(owner, page.id, "c")];
-    await t.sql`UPDATE comments SET created_at = '2025-02-02T02:02:02Z' WHERE page_id = ${page.id}`;
+    await t.db.update(Update.table("comments").filter(col("page_id").eq(page.id)).set("created_at", new Date("2025-02-02T02:02:02Z")));
     expect((await listed(owner, page.id)).map((c) => c.id)).toEqual(made.map((c) => c.id).sort());
     expect((await listed(owner, page.id))[0].createdAt).toBe("2025-02-02T02:02:02.000Z");
   });
@@ -275,7 +281,7 @@ describe("POST /comments/:id/update", () => {
     expect(res.body).toEqual({ data: { comment: { ...c, body: doc("First"), editedAt: anyTime() } } });
     expect(await listed(owner, page.id)).toEqual([res.body.data.comment]);
     // Edited again, the time moves on.
-    await t.sql`UPDATE comments SET edited_at = '2020-01-01T00:00:00Z' WHERE id = ${c.id}`;
+    await t.db.update(Update.table("comments").key([c.id]).set("edited_at", new Date("2020-01-01T00:00:00Z")));
     const again = data(await writer.client.post(`/comments/${c.id}/update`, { body: docOf(paragraph(text("x", [{ type: "link", attrs: { href: "javascript:x" } }]))) })).comment;
     expect(Date.parse(again.editedAt)).toBeGreaterThan(Date.parse("2026-01-01T00:00:00Z"));
     expect(again.body).toEqual(docOf(paragraph(text("x", [{ type: "link", attrs: { href: "" } }]))));
@@ -328,7 +334,7 @@ describe("POST /comments/:id/resolve", () => {
     expect(res.body).toEqual({ data: { comment: { ...c, resolvedAt: anyTime(), resolvedBy: userRef(writer.user) } } });
     const first = res.body.data.comment;
     // Resolved again by someone else: the time stays, the name changes.
-    await t.sql`UPDATE comments SET resolved_at = '2025-03-03T03:03:03Z' WHERE id = ${c.id}`;
+    await t.db.update(Update.table("comments").key([c.id]).set("resolved_at", new Date("2025-03-03T03:03:03Z")));
     const second = data(await other.client.post(`/comments/${c.id.toUpperCase()}/resolve`, { resolved: "true" })).comment;
     expect(second).toEqual({ ...c, resolvedAt: "2025-03-03T03:03:03.000Z", resolvedBy: userRef(other.user) });
     const reopened = data(await spaceAdmin.client.post(`/comments/${c.id}/resolve`, { resolved: false })).comment;

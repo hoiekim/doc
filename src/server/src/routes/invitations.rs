@@ -1,12 +1,14 @@
 //! `/invitations/*`: inviting people by email or link, and accepting.
 
+use hoie_database_client::{col, days, now, Delete, Insert, KeyRange, Query, Update, Value as DbValue};
 use serde_json::{json, Value};
 
 use crate::auth::{hash_token, same_hash, sign_in};
 use crate::common::ids::{is_uuid, token};
 use crate::config::config;
-use crate::db::{array, begin, db, Row};
+use crate::db::{begin, db, text, uuids, Row};
 use crate::emails::{render_mail, Action};
+use crate::handler;
 use crate::http::{bad_request, conflict, empty, get, http_error, not_found, post, public_get, public_post, read_json, AppError, Ctx, Reply, Result, Route};
 use crate::jsutil::{encode_uri_component, utf16_len};
 use crate::mail::send_mail;
@@ -16,7 +18,6 @@ use crate::spaces::{email_domains, get_workspace};
 use crate::sso::require_local_login;
 use crate::users::{hash_password, to_user, user_ref, UserRow};
 use crate::validate::{input, max, normalize_email, Input, NAME_RULE, PASSWORD_RULE};
-use crate::{handler, sql};
 
 fn invite_url(id: &str, value: &str) -> String {
     format!("{}/invites/{id}?token={}", config().app_url, encode_uri_component(value))
@@ -52,12 +53,12 @@ async fn verify_invitation(id: Option<&Value>, value: Option<&Value>) -> Result<
         return Err(invalid_invitation());
     };
     let invitation = db()
-        .first(sql!(
-            "SELECT id, email, role, group_ids::text[] AS group_ids, token_hash, invited_by FROM invitations
-             WHERE id = {} AND created_at > now() - make_interval(days => {})",
-            id,
-            INVITATION_TTL_DAYS
-        ))
+        .first(
+            Query::table("invitations")
+                .key([id])
+                .filter(col("created_at").gt(now() - days(INVITATION_TTL_DAYS)))
+                .columns(["id", "email", "role", "group_ids", "token_hash", "invited_by"]),
+        )
         .await?;
     match invitation {
         Some(invitation) if same_hash(&invitation.str("token_hash"), &hash_token(value)) => Ok(invitation),
@@ -68,8 +69,15 @@ async fn verify_invitation(id: Option<&Value>, value: Option<&Value>) -> Result<
 async fn rotate(id: &str) -> Result<(String, String)> {
     let value = token();
     let row = db()
-        .first(sql!("UPDATE invitations SET token_hash = {}, created_at = now() WHERE id = {} RETURNING id, email", hash_token(&value), id))
-        .await?;
+        .update(
+            Update::table("invitations")
+                .key([id])
+                .set("token_hash", hash_token(&value))
+                .set("created_at", now())
+                .returning(["id", "email"]),
+        )
+        .await?
+        .first();
     let Some(row) = row else { return Err(not_found("Invitation")) };
     Ok((invite_url(&row.str("id"), &value), row.str("email")))
 }
@@ -77,11 +85,21 @@ async fn rotate(id: &str) -> Result<(String, String)> {
 async fn list(ctx: &mut Ctx) -> Result<Reply> {
     require_workspace_admin(ctx.user())?;
     let rows = db()
-        .query(sql!(
-            "SELECT i.id, i.email, i.role, i.group_ids::text[] AS group_ids, i.created_at,
-               u.id AS inviter_id, u.name AS inviter_name, u.avatar AS inviter_avatar
-             FROM invitations i LEFT JOIN users u ON u.id = i.invited_by ORDER BY i.created_at DESC"
-        ))
+        .query(
+            Query::table("invitations")
+                .alias("i")
+                .whole()
+                .left_join(Query::table("users").alias("u").key([col("i.invited_by")]))
+                .select("id", col("i.id"))
+                .select("email", col("i.email"))
+                .select("role", col("i.role"))
+                .select("group_ids", col("i.group_ids"))
+                .select("created_at", col("i.created_at"))
+                .select("inviter_id", col("u.id"))
+                .select("inviter_name", col("u.name"))
+                .select("inviter_avatar", col("u.avatar"))
+                .order_by(col("i.created_at").desc()),
+        )
         .await?;
     Ok(Value::Array(
         rows.iter()
@@ -124,14 +142,26 @@ async fn create(ctx: &mut Ctx) -> Result<Reply> {
     if !domains.is_empty() && emails.iter().any(|e| !domains.iter().any(|d| Some(d.as_str()) == e.split('@').nth(1))) {
         return Err(bad_request(format!("Only {} addresses can be invited", domains.join(", "))));
     }
-    let valid_groups: Vec<String> = db()
-        .query(sql!("SELECT id FROM groups WHERE id = ANY({}::uuid[]) AND NOT is_default", array(&group_ids)))
+    let valid_groups: Vec<String> = if group_ids.is_empty() {
+        Vec::new()
+    } else {
+        db().query(
+            Query::table("groups")
+                .keys(group_ids.iter().map(|id| [id.as_str()]))
+                .filter(col("is_default").eq(false))
+                .columns(["id"]),
+        )
         .await?
         .iter()
         .map(|row| row.str("id"))
-        .collect();
+        .collect()
+    };
     let members: Vec<String> = db()
-        .query(sql!("SELECT lower(email) AS email FROM users WHERE lower(email) = ANY({}::text[])", array(&emails)))
+        .query(
+            Query::table("users")
+                .index_ranges("users_email_key", emails.iter().map(|e| KeyRange::eq([text(e)])))
+                .select("email", col("email").lower()),
+        )
         .await?
         .iter()
         .map(|row| row.str("email"))
@@ -141,20 +171,20 @@ async fn create(ctx: &mut Ctx) -> Result<Reply> {
     for email in emails.iter().filter(|e| !members.contains(e)) {
         let value = token();
         let row = db()
-            .first(sql!(
-                "INSERT INTO invitations (email, role, group_ids, token_hash, invited_by)
-                 VALUES ({}, {}, {}::uuid[], {}, {})
-                 ON CONFLICT (lower(email)) DO UPDATE SET
-                   role = excluded.role, group_ids = excluded.group_ids, token_hash = excluded.token_hash,
-                   invited_by = excluded.invited_by, created_at = now()
-                 RETURNING id",
-                email,
-                &role,
-                array(&valid_groups),
-                hash_token(&value),
-                &user.id
-            ))
-            .await?;
+            .insert(
+                Insert::into("invitations")
+                    .set("email", text(email))
+                    .set("role", &role)
+                    .set("group_ids", uuids(&valid_groups))
+                    .set("token_hash", hash_token(&value))
+                    .set("invited_by", &user.id)
+                    .on_conflict_update("invitations_email_key")
+                    .update_excluded(["role", "group_ids", "token_hash", "invited_by"])
+                    .update("created_at", now())
+                    .returning(["id"]),
+            )
+            .await?
+            .first();
         let id = row.map(|r| r.str("id")).unwrap_or_default();
         let url = invite_url(&id, &value);
         invitation_mail(email, &url, &user.name).await?;
@@ -183,7 +213,7 @@ async fn link(ctx: &mut Ctx) -> Result<Reply> {
 async fn revoke(ctx: &mut Ctx) -> Result<Reply> {
     require_workspace_admin(ctx.user())?;
     let id = input(read_json(ctx).await?).uuid("id")?;
-    db().execute(sql!("DELETE FROM invitations WHERE id = {}", &id)).await?;
+    db().delete(Delete::from("invitations").key([&id])).await?;
     empty()
 }
 
@@ -208,42 +238,52 @@ async fn accept(ctx: &mut Ctx) -> Result<Reply> {
     let email = invitation.str("email");
     let invited_by = invitation.opt_str("invited_by");
     let user = begin(async |tx| -> Result<UserRow> {
-        let claimed = tx.first(sql!("DELETE FROM invitations WHERE id = {} RETURNING id", &invitation_id)).await?;
+        let claimed = tx.delete(Delete::from("invitations").key([&invitation_id]).returning(["id"])).await?.first();
         if claimed.is_none() {
             return Err(invalid_invitation());
         }
-        if tx.first(sql!("SELECT 1 AS taken FROM users WHERE lower(email) = {}", email.to_lowercase())).await?.is_some() {
+        if tx
+            .first(Query::table("users").index("users_email_key", KeyRange::eq([text(&email.to_lowercase())])).columns(["id"]))
+            .await?
+            .is_some()
+        {
             return Err(conflict("email_taken", "An account with this email already exists"));
         }
         let created = tx
-            .first(sql!(
-                "INSERT INTO users (email, name, password_hash, role, invited_by)
-                 VALUES ({}, {}, {}, {}, {})
-                 RETURNING *",
-                &email,
-                &name,
-                &password_hash,
-                invitation.str("role"),
-                invited_by.clone()
-            ))
+            .insert(
+                Insert::into("users")
+                    .set("email", text(&email))
+                    .set("name", text(&name))
+                    .set("password_hash", &password_hash)
+                    .set("role", invitation.str("role"))
+                    .set("invited_by", invited_by.as_deref().map_or(DbValue::Null, DbValue::from))
+                    .returning_all(),
+            )
             .await?
+            .first()
             .ok_or_else(|| AppError::other("creating the user returned no row"))?;
         let created = UserRow::from_row(&created);
-        tx.execute(sql!(
-            "INSERT INTO group_members (group_id, user_id)
-             SELECT id, {} FROM groups
-             WHERE is_default OR id = ANY({}::uuid[])
-             ON CONFLICT DO NOTHING",
-            &created.id,
-            array(&invitation.strings("group_ids"))
-        ))
+        let group_ids = invitation.strings("group_ids");
+        let group_filter = if group_ids.is_empty() {
+            col("is_default").eq(true)
+        } else {
+            col("is_default").eq(true).or(col("id").in_list(uuids(&group_ids)))
+        };
+        tx.insert(
+            Insert::into("group_members")
+                .columns(["group_id", "user_id"])
+                .from_query(Query::table("groups").filter(group_filter).select("group_id", col("id")).select("user_id", &created.id))
+                .on_conflict_do_nothing(),
+        )
         .await?;
         Ok(created)
     })
     .await?;
     sign_in(ctx, &user.id, None).await?;
     if let Some(inviter_id) = invited_by {
-        let inviter = db().first(sql!("SELECT email, name FROM users WHERE id = {} AND deactivated_at IS NULL", &inviter_id)).await?;
+        let inviter = db()
+            .first(Query::table("users").key([&inviter_id]).filter(col("deactivated_at").is_null()).columns(["email", "name"]))
+            .await?;
         if let Some(inviter) = inviter {
             send_mail(render_mail(
                 &inviter.str("email"),

@@ -2,18 +2,19 @@
 
 use std::sync::OnceLock;
 
+use hoie_database_client::{col, now, null, old, Query, Update};
 use regex::Regex;
 use serde_json::{json, Map, Value};
 
-use crate::db::{array, db};
+use crate::db::{self, db};
 use crate::files::{remove_image, save_image};
+use crate::handler;
 use crate::http::{bad_request, form_file, post, public_get, read_form, read_json, Ctx, Reply, Result, Route};
 use crate::jsutil::{is_integer, js_number, utf16_len};
 use crate::permissions::require_workspace_admin;
 use crate::spaces::get_workspace;
 use crate::users::image_url;
 use crate::validate::{input, max};
-use crate::{handler, sql};
 
 fn is_domain(value: &str) -> bool {
     static RE: OnceLock<Regex> = OnceLock::new();
@@ -46,7 +47,7 @@ fn parse_settings(raw: &Map<String, Value>) -> Result<Map<String, Value>> {
 }
 
 async fn public_info(_ctx: &mut Ctx) -> Result<Reply> {
-    let row = db().first(sql!("SELECT name, logo FROM workspace WHERE id = 1")).await?;
+    let row = db().first(Query::table("workspace").key([1]).columns(["name", "logo"])).await?;
     Ok(match row {
         Some(row) => json!({ "name": row.str("name"), "logoUrl": image_url(row.opt_str("logo").as_deref()) }),
         None => json!({ "name": "", "logoUrl": null }),
@@ -73,23 +74,24 @@ async fn update(ctx: &mut Ctx) -> Result<Reply> {
                 unique.push(domain);
             }
         }
-        array(&unique)
+        db::texts(&unique)
     });
-    db().execute(sql!(
-        "UPDATE workspace SET
-           name = COALESCE({}, name),
-           description = CASE WHEN {} THEN {} ELSE description END,
-           email_domains = COALESCE({}::text[], email_domains),
-           settings = settings || {}::jsonb,
-           updated_at = now()
-         WHERE id = 1",
-        name,
-        description.is_given(),
-        description.into_option(),
-        unique_domains,
-        Value::Object(settings.unwrap_or_default())
-    ))
-    .await?;
+    let mut stmt = Update::table("workspace").key([1]).set("updated_at", now());
+    if let Some(ref name) = name {
+        stmt = stmt.set("name", db::text(name));
+    }
+    if description.is_given() {
+        stmt = stmt.set("description", db::opt_text(description.into_option().as_deref()));
+    }
+    if let Some(domains) = unique_domains {
+        stmt = stmt.set("email_domains", domains);
+    }
+    if let Some(settings) = settings {
+        if !settings.is_empty() {
+            stmt = stmt.set("settings", col("settings").json_merge(db::json(&Value::Object(settings))));
+        }
+    }
+    db().update(stmt).await?;
     Ok(json!({ "workspace": get_workspace().await? }).into())
 }
 
@@ -98,20 +100,31 @@ async fn logo(ctx: &mut Ctx) -> Result<Reply> {
     let form = read_form(ctx, 11 * 1024 * 1024).await?;
     let name = save_image(&form_file(&form, "file")?, "workspace-logo", &ctx.user().id, None).await?;
     let previous = db()
-        .first(sql!(
-            "UPDATE workspace w SET logo = {}, updated_at = now() FROM workspace old
-             WHERE w.id = 1 AND old.id = 1 RETURNING old.logo",
-            &name
-        ))
-        .await?;
+        .update(
+            Update::table("workspace")
+                .key([1])
+                .set("logo", db::text(&name))
+                .set("updated_at", now())
+                .returning_expr("logo", old("logo")),
+        )
+        .await?
+        .first();
     remove_image(previous.and_then(|r| r.opt_str("logo")).as_deref()).await?;
     Ok(json!({ "workspace": get_workspace().await? }).into())
 }
 
 async fn remove_logo(ctx: &mut Ctx) -> Result<Reply> {
     require_workspace_admin(ctx.user())?;
-    let previous = db().first(sql!("SELECT logo FROM workspace WHERE id = 1")).await?;
-    db().execute(sql!("UPDATE workspace SET logo = NULL, updated_at = now() WHERE id = 1")).await?;
+    let previous = db()
+        .update(
+            Update::table("workspace")
+                .key([1])
+                .set("logo", null())
+                .set("updated_at", now())
+                .returning_expr("logo", old("logo")),
+        )
+        .await?
+        .first();
     remove_image(previous.and_then(|r| r.opt_str("logo")).as_deref()).await?;
     Ok(json!({ "workspace": get_workspace().await? }).into())
 }

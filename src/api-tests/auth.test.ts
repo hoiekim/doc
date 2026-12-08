@@ -1,5 +1,6 @@
+import { Delete, Query, Update, col, count, minutes, now, seconds } from "@hoie/database-client";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { connect, startServer, type Client, type TestServer } from "./harness";
+import { connect, select, selectOne, startServer, type Client, type TestServer } from "./harness";
 import {
   ARGON2_HASH,
   CLEARED_COOKIE,
@@ -19,7 +20,6 @@ import {
   mailHtml,
   mailsTo,
   resetToken,
-  rows,
   sha256,
   signIn,
   userShape,
@@ -115,8 +115,8 @@ describe("first-run setup on an empty database", () => {
 
   test("nothing was created by the refused attempts", async () => {
     expectBody(await s.client().get("/setup"), 200, { data: { needsSetup: true } });
-    expect(await s.sql`SELECT 1 FROM users`).toHaveLength(0);
-    expect(await s.sql`SELECT 1 FROM workspace`).toHaveLength(0);
+    expect(await select(Query.table("users").columns(["id"]), s.db)).toHaveLength(0);
+    expect(await select(Query.table("workspace").columns(["id"]), s.db)).toHaveLength(0);
   });
 
   test("setup creates the owner and signs them in; names are trimmed, the email is lower-cased, the password is kept as typed", async () => {
@@ -178,7 +178,10 @@ describe("first-run setup on an empty database", () => {
     const spaceMembers = await owner.get(`/spaces/${me.body.data.workspace.defaultSpaceId}/members`);
     expect(spaceMembers.body.data).toEqual([expect.objectContaining({ role: "admin", user: expect.objectContaining({ id: user.id, name }) })]);
 
-    const [row] = await s.sql`SELECT email, name, password_hash, role, invited_by, deactivated_at, auth_sub, email_from_provider FROM users`;
+    const row = (await selectOne(
+      Query.table("users").columns(["email", "name", "password_hash", "role", "invited_by", "deactivated_at", "auth_sub", "email_from_provider"]),
+      s.db,
+    ))!;
     expect(row).toEqual({
       email: "owner.name+tag@example.com",
       name,
@@ -190,7 +193,7 @@ describe("first-run setup on an empty database", () => {
       email_from_provider: false,
     });
     expect(await Bun.password.verify(password, row.password_hash)).toBe(true);
-    const [session] = await s.sql`SELECT user_id, token_hash, user_agent, ip FROM sessions`;
+    const session = (await selectOne(Query.table("sessions").columns(["user_id", "token_hash", "user_agent", "ip"]), s.db))!;
     expect(session).toEqual({ user_id: user.id, token_hash: sha256(owner.cookie!), user_agent: "Setup/1.0", ip: "203.0.113.5" });
 
     expectBody(await s.client().get("/setup"), 200, { data: { needsSetup: false } });
@@ -213,8 +216,8 @@ describe("first-run setup on an empty database", () => {
     // The same email is refused the same way, and the body is still validated first.
     expectError(await s.client().post("/setup", { ...valid, email: "owner.name+tag@example.com" }), 403, "forbidden", "Setup has already been completed");
     expectInvalid(await s.client().post("/setup", { ...valid, password: "short" }), "password is too short");
-    expect(await rows(s.sql`SELECT email FROM users`)).toEqual([{ email: "owner.name+tag@example.com" }]);
-    expect((await s.sql`SELECT name FROM workspace`)[0].name).toBe(workspaceName);
+    expect(await select(Query.table("users").columns(["email"]), s.db)).toEqual([{ email: "owner.name+tag@example.com" }]);
+    expect((await selectOne(Query.table("workspace").columns(["name"]), s.db))!.name).toBe(workspaceName);
   });
 });
 
@@ -238,11 +241,11 @@ describe("several setups at the same moment", () => {
     expect(attempts.map((res) => res.status).sort()).toEqual([200, 403, 403, 403]);
     for (const res of attempts.filter((r) => r.status === 403)) expectError(res, 403, "forbidden", "Setup has already been completed");
     const winner = attempts.find((res) => res.status === 200)!.body.data.user;
-    expect(await rows(s.sql`SELECT id, role FROM users`)).toEqual([{ id: winner.id, role: "owner" }]);
-    expect(await rows(s.sql`SELECT name FROM workspace`)).toEqual([{ name: `Workspace ${winner.email[0]}` }]);
-    expect(await rows(s.sql`SELECT name FROM groups`)).toEqual([{ name: "Everyone" }]);
-    expect(await rows(s.sql`SELECT slug FROM spaces`)).toEqual([{ slug: "general" }]);
-    expect(await rows(s.sql`SELECT user_id FROM sessions`)).toEqual([{ user_id: winner.id }]);
+    expect(await select(Query.table("users").columns(["id", "role"]), s.db)).toEqual([{ id: winner.id, role: "owner" }]);
+    expect(await select(Query.table("workspace").columns(["name"]), s.db)).toEqual([{ name: `Workspace ${winner.email[0]}` }]);
+    expect(await select(Query.table("groups").columns(["name"]), s.db)).toEqual([{ name: "Everyone" }]);
+    expect(await select(Query.table("spaces").columns(["slug"]), s.db)).toEqual([{ slug: "general" }]);
+    expect(await select(Query.table("sessions").columns(["user_id"]), s.db)).toEqual([{ user_id: winner.id }]);
   });
 });
 
@@ -260,7 +263,7 @@ describe("sign-in, sessions and passwords", () => {
     await t.close();
   });
 
-  const sessionRow = async (client: Client) => (await t.sql`SELECT * FROM sessions WHERE token_hash = ${sha256(client.cookie!)}`)[0];
+  const sessionRow = async (client: Client) => (await selectOne(Query.table("sessions").filter(col("token_hash").eq(sha256(client.cookie!)))))!;
 
   describe("GET /auth/config and the single sign-on endpoints, with single sign-on off", () => {
     test("the configuration says passwords only", async () => {
@@ -352,7 +355,7 @@ describe("sign-in, sessions and passwords", () => {
 
     test("an email stored with capitals is matched too, and answered as stored", async () => {
       const { user } = await t.addMember(owner, "capitals@example.com");
-      await t.sql`UPDATE users SET email = 'Capitals@Example.com' WHERE id = ${user.id}`;
+      await t.db.update(Update.table("users").key([user.id]).set("email", "Capitals@Example.com"));
       for (const email of ["capitals@example.com", "CAPITALS@EXAMPLE.COM", "Capitals@Example.com"]) {
         const res = await t.client().post("/auth/login", { email, password: "member-password" });
         expect(res.status).toBe(200);
@@ -429,7 +432,7 @@ describe("sign-in, sessions and passwords", () => {
     test("the user is answered as they were before this sign-in", async () => {
       // Accident: `lastLoginAt` in the answer is the previous sign-in, not this one.
       const { user } = await t.addMember(owner, "stale@example.com");
-      await t.sql`UPDATE users SET last_login_at = NULL WHERE id = ${user.id}`;
+      await t.db.update(Update.table("users").key([user.id]).set("last_login_at", null));
       const client = t.client();
       const res = await client.post("/auth/login", { email: "stale@example.com", password: "member-password" });
       expectBody(res, 200, { data: { user: userShape({ id: user.id, email: "stale@example.com", name: "stale", lastLoginAt: null }) } });
@@ -469,14 +472,14 @@ describe("sign-in, sessions and passwords", () => {
     });
 
     test("passwords are stored as argon2id hashes that Bun's own verifier accepts", async () => {
-      const rows = await t.sql`SELECT password_hash FROM users`;
-      expect(rows.length).toBeGreaterThan(1);
-      for (const row of rows) expect(row.password_hash).toMatch(ARGON2_HASH);
-      const [ownerRow] = await t.sql`SELECT password_hash FROM users WHERE id = ${ownerUser.id}`;
+      const userRows = await select(Query.table("users").columns(["password_hash"]));
+      expect(userRows.length).toBeGreaterThan(1);
+      for (const row of userRows) expect(row.password_hash).toMatch(ARGON2_HASH);
+      const ownerRow = (await selectOne(Query.table("users").key([ownerUser.id]).columns(["password_hash"])))!;
       expect(await Bun.password.verify("owner-password", ownerRow.password_hash)).toBe(true);
       expect(await Bun.password.verify("owner-passwore", ownerRow.password_hash)).toBe(false);
       // Each hash has its own salt.
-      expect(new Set(rows.map((row: any) => row.password_hash)).size).toBe(rows.length);
+      expect(new Set(userRows.map((row: any) => row.password_hash)).size).toBe(userRows.length);
     });
 
     test("hashes written elsewhere are accepted: by Bun's own hasher, and by the reference argon2 with other parameters", async () => {
@@ -490,7 +493,7 @@ describe("sign-in, sessions and passwords", () => {
         ["correct horse battery staple", "$argon2id$v=19$m=65536,t=3,p=4$exrNRqxFN6Pq6a2XjmHwPQ$JI9i9dr076DsFZIwSlBhI3WknTxKJ5t/Y+PagxNep/k"],
       ];
       for (const [password, hash] of hashes) {
-        await t.sql`UPDATE users SET password_hash = ${hash} WHERE id = ${user.id}`;
+        await t.db.update(Update.table("users").key([user.id]).set("password_hash", hash));
         expect((await t.client().post("/auth/login", { email: "imported@example.com", password })).status).toBe(200);
         expectBody(await t.client().post("/auth/login", { email: "imported@example.com", password: `${password}x` }), 401, INVALID_CREDENTIALS);
       }
@@ -499,7 +502,7 @@ describe("sign-in, sessions and passwords", () => {
     test("an account without a password, or with something that is no hash, cannot sign in with any", async () => {
       const { user } = await t.addMember(owner, "nopassword@example.com");
       for (const hash of [null, "", "member-password", "$argon2id$v=19$m=19456,t=2,p=1$bm90IGEgaGFzaA", "$2b$10$abcdefghijklmnopqrstuv"]) {
-        await t.sql`UPDATE users SET password_hash = ${hash} WHERE id = ${user.id}`;
+        await t.db.update(Update.table("users").key([user.id]).set("password_hash", hash));
         for (const password of ["member-password", "timing-equalizer", " "]) {
           expectBody(await t.client().post("/auth/login", { email: "nopassword@example.com", password }), 401, INVALID_CREDENTIALS);
         }
@@ -531,7 +534,7 @@ describe("sign-in, sessions and passwords", () => {
       expectBody(await client.post("/auth/login", { email: "owner@example.com", password: "owner-password" }), 429, RATE_LIMITED);
       // The session it already has still works.
       expect((await client.get("/me")).status).toBe(200);
-      await t.sql`DELETE FROM sessions WHERE ip = '198.51.100.23'`;
+      await t.db.delete(Delete.from("sessions").filter(col("ip").eq("198.51.100.23")));
     });
   });
 
@@ -545,7 +548,7 @@ describe("sign-in, sessions and passwords", () => {
       expectApiHeaders(res.headers);
       expect(res.headers.getSetCookie()).toEqual([CLEARED_COOKIE]);
       expect(first.cookie).toBeNull();
-      expect(await t.sql`SELECT 1 FROM sessions WHERE token_hash = ${sha256(value)}`).toHaveLength(0);
+      expect(await select(Query.table("sessions").filter(col("token_hash").eq(sha256(value))).columns(["id"]))).toHaveLength(0);
 
       const replay = t.client();
       replay.cookie = value;
@@ -570,7 +573,9 @@ describe("sign-in, sessions and passwords", () => {
 
     test("without single sign-on there is no provider to sign out of, even for a session that has a provider session id", async () => {
       const client = await signIn(t, "owner@example.com", "owner-password");
-      await t.sql`UPDATE sessions SET auth_sid = 'provider-session', auth_refresh_token = 'refresh' WHERE token_hash = ${sha256(client.cookie!)}`;
+      await t.db.update(
+        Update.table("sessions").filter(col("token_hash").eq(sha256(client.cookie!))).set("auth_sid", "provider-session").set("auth_refresh_token", "refresh"),
+      );
       expect((await client.get("/me")).status).toBe(200);
       const res = await client.post("/auth/logout");
       expectBody(res, 200, { data: {} });
@@ -589,10 +594,10 @@ describe("sign-in, sessions and passwords", () => {
 
       const id = async (client: Client) => (await sessionRow(client)).id;
       const [idA, idB, idC, idExpired] = [await id(a), await id(b), await id(c), await id(expired)];
-      await t.sql`UPDATE sessions SET last_seen_at = now() - interval '30 seconds' WHERE id = ${idA}`;
-      await t.sql`UPDATE sessions SET last_seen_at = now() - interval '10 seconds' WHERE id = ${idB}`;
-      await t.sql`UPDATE sessions SET last_seen_at = now() - interval '20 seconds' WHERE id = ${idC}`;
-      await t.sql`UPDATE sessions SET last_seen_at = now(), expires_at = now() - interval '1 second' WHERE id = ${idExpired}`;
+      await t.db.update(Update.table("sessions").key([idA]).set("last_seen_at", now().sub(seconds(30))));
+      await t.db.update(Update.table("sessions").key([idB]).set("last_seen_at", now().sub(seconds(10))));
+      await t.db.update(Update.table("sessions").key([idC]).set("last_seen_at", now().sub(seconds(20))));
+      await t.db.update(Update.table("sessions").key([idExpired]).set("last_seen_at", now()).set("expires_at", now().sub(seconds(1))));
 
       const res = await a.get("/auth/sessions");
       expectBody(res, 200, {
@@ -614,7 +619,7 @@ describe("sign-in, sessions and passwords", () => {
       // Nobody else's sessions are in it.
       const others = (await owner.get("/auth/sessions")).body.data;
       expect(others.some((s: any) => [idA, idB, idC].includes(s.id))).toBe(false);
-      expect((await t.sql`SELECT count(*)::int AS n FROM sessions WHERE user_id = ${user.id}`)[0].n).toBe(4);
+      expect((await selectOne(Query.table("sessions").filter(col("user_id").eq(user.id)).select("n", count())))!.n).toBe(4);
     });
 
     test("needs a session", async () => {
@@ -717,12 +722,20 @@ describe("sign-in, sessions and passwords", () => {
       );
 
       // Only the token's hash is stored, for 30 minutes.
-      const rows = await t.sql`SELECT purpose, token_hash, expires_at - created_at AS ttl, expires_at > now() AS live FROM user_tokens WHERE user_id = ${user.id}`;
-      expect(rows).toHaveLength(1);
-      expect(rows[0].purpose).toBe("password-reset");
-      expect(rows[0].token_hash).toBe(sha256(token));
-      expect(rows[0].live).toBe(true);
-      expect((await t.sql`SELECT 1 AS ok FROM user_tokens WHERE user_id = ${user.id} AND expires_at - created_at = interval '30 minutes'`)).toHaveLength(1);
+      const tokenRows = await select(
+        Query.table("user_tokens").filter(col("user_id").eq(user.id)).columns(["purpose", "token_hash", "created_at", "expires_at"]),
+      );
+      expect(tokenRows).toHaveLength(1);
+      expect(tokenRows[0]!.purpose).toBe("password-reset");
+      expect(tokenRows[0]!.token_hash).toBe(sha256(token));
+      expect(tokenRows[0]!.expires_at.getTime()).toBeGreaterThan(Date.now());
+      expect(
+        await select(
+          Query.table("user_tokens")
+            .filter(col("user_id").eq(user.id).and(col("expires_at").eq(col("created_at").add(minutes(30)))))
+            .columns(["id"]),
+        ),
+      ).toHaveLength(1);
       // Asking does not end sessions or change the password.
       expect((await t.client().post("/auth/login", { email: "forgot@example.com", password: "member-password" })).status).toBe(200);
     });
@@ -742,7 +755,7 @@ describe("sign-in, sessions and passwords", () => {
       const mails = await waitForMailsTo(t, "forgot-twice@example.com", 3);
       const [first, second] = [resetToken(mails[1]!), resetToken(mails[2]!)];
       expect(first).not.toBe(second);
-      expect(await rows(t.sql`SELECT token_hash FROM user_tokens WHERE user_id = ${user.id}`)).toEqual([{ token_hash: sha256(second) }]);
+      expect(await select(Query.table("user_tokens").filter(col("user_id").eq(user.id)).columns(["token_hash"]))).toEqual([{ token_hash: sha256(second) }]);
       expectBody(await t.client().post("/auth/reset-password", { token: first, password: "brand-new-password" }), 400, INVALID_RESET);
       expect((await t.client().post("/auth/reset-password", { token: second, password: "brand-new-password" })).status).toBe(200);
     });
@@ -768,10 +781,10 @@ describe("sign-in, sessions and passwords", () => {
     test("a workspace without a name is called `workspace` in the subject", async () => {
       // The API never leaves the name empty, so it is emptied in the database.
       await t.addMember(owner, "forgot-noname@example.com");
-      await t.sql`UPDATE workspace SET name = ''`;
+      await t.db.update(Update.table("workspace").key([1]).set("name", ""));
       await t.client().post("/auth/forgot-password", { email: "forgot-noname@example.com" });
       const mail = (await waitForMailsTo(t, "forgot-noname@example.com", 2))[1]!;
-      await t.sql`UPDATE workspace SET name = 'Acme'`;
+      await t.db.update(Update.table("workspace").key([1]).set("name", "Acme"));
       expect(mail.subject).toBe("Reset your workspace password");
     });
 
@@ -785,7 +798,7 @@ describe("sign-in, sessions and passwords", () => {
       await flushMail(t, owner);
       expect(mailsTo(t, "forgot-off@example.com")).toHaveLength(1);
       expect(mailsTo(t, "nobody@example.com")).toHaveLength(0);
-      expect(await t.sql`SELECT 1 FROM user_tokens WHERE user_id = ${user.id}`).toHaveLength(0);
+      expect(await select(Query.table("user_tokens").filter(col("user_id").eq(user.id)).columns(["id"]))).toHaveLength(0);
     });
 
     const invalid: [string, Record<string, unknown>, string][] = [
@@ -849,17 +862,17 @@ describe("sign-in, sessions and passwords", () => {
       expectBody(await before.get("/me"), 401, UNAUTHORIZED);
       expectBody(await other.get("/me"), 401, UNAUTHORIZED);
       // The only session left is the new one, recorded like a sign-in.
-      expect(await rows(t.sql`SELECT token_hash, user_agent, ip FROM sessions WHERE user_id = ${user.id}`)).toEqual([
+      expect(await select(Query.table("sessions").filter(col("user_id").eq(user.id)).columns(["token_hash", "user_agent", "ip"]))).toEqual([
         { token_hash: sha256(fresh.cookie!), user_agent: "Resetter", ip: "203.0.113.40" },
       ]);
       expect((await fresh.get("/me")).body.data.user.lastLoginAt).toBe(res.body.data.user.lastLoginAt);
 
       expectBody(await t.client().post("/auth/login", { email: "reset@example.com", password: "member-password" }), 401, INVALID_CREDENTIALS);
       expect((await t.client().post("/auth/login", { email: "reset@example.com", password: "brand-new-password" })).status).toBe(200);
-      const [row] = await t.sql`SELECT password_hash FROM users WHERE id = ${user.id}`;
+      const row = (await selectOne(Query.table("users").key([user.id]).columns(["password_hash"])))!;
       expect(row.password_hash).toMatch(ARGON2_HASH);
       expect(await Bun.password.verify("brand-new-password", row.password_hash)).toBe(true);
-      expect(await t.sql`SELECT 1 FROM user_tokens WHERE user_id = ${user.id}`).toHaveLength(0);
+      expect(await select(Query.table("user_tokens").filter(col("user_id").eq(user.id)).columns(["id"]))).toHaveLength(0);
 
       // Nobody else is signed out.
       ownerSocket.send({ t: "ping" });
@@ -879,11 +892,11 @@ describe("sign-in, sessions and passwords", () => {
 
     test("a link stops working 30 minutes after it was sent", async () => {
       const { user, token } = await memberWithToken("reset-late@example.com");
-      await t.sql`UPDATE user_tokens SET expires_at = now() - interval '1 second' WHERE user_id = ${user.id}`;
+      await t.db.update(Update.table("user_tokens").filter(col("user_id").eq(user.id)).set("expires_at", now().sub(seconds(1))));
       expectBody(await t.client().post("/auth/reset-password", { token, password: "brand-new-password" }), 400, INVALID_RESET);
       expect((await t.client().post("/auth/login", { email: "reset-late@example.com", password: "member-password" })).status).toBe(200);
       // A minute before the end it still works.
-      await t.sql`UPDATE user_tokens SET expires_at = now() + interval '1 minute' WHERE user_id = ${user.id}`;
+      await t.db.update(Update.table("user_tokens").filter(col("user_id").eq(user.id)).set("expires_at", now().add(minutes(1))));
       expect((await t.client().post("/auth/reset-password", { token, password: "brand-new-password" })).status).toBe(200);
     });
 
@@ -986,7 +999,7 @@ describe("sign-in, sessions and passwords", () => {
       expect((await client.get("/auth/sessions")).body.data.map((s: any) => s.current)).toEqual([true]);
       expectBody(await t.client().post("/auth/login", { email: "changer@example.com", password: "member-password" }), 401, INVALID_CREDENTIALS);
       expect((await t.client().post("/auth/login", { email: "changer@example.com", password: "next-password" })).status).toBe(200);
-      const [row] = await t.sql`SELECT password_hash FROM users WHERE id = ${user.id}`;
+      const row = (await selectOne(Query.table("users").key([user.id]).columns(["password_hash"])))!;
       expect(row.password_hash).toMatch(ARGON2_HASH);
       expect(await Bun.password.verify("next-password", row.password_hash)).toBe(true);
 
@@ -1059,9 +1072,9 @@ describe("sign-in, sessions and passwords", () => {
 
     test("an account without a password cannot change it", async () => {
       const { client, user } = await t.addMember(owner, "changer-none@example.com");
-      await t.sql`UPDATE users SET password_hash = NULL WHERE id = ${user.id}`;
+      await t.db.update(Update.table("users").key([user.id]).set("password_hash", null));
       expectBody(await client.post("/auth/change-password", { currentPassword: "member-password", newPassword: "next-password" }), 400, WRONG_PASSWORD);
-      expect((await t.sql`SELECT password_hash FROM users WHERE id = ${user.id}`)[0].password_hash).toBeNull();
+      expect((await selectOne(Query.table("users").key([user.id]).columns(["password_hash"])))!.password_hash).toBeNull();
     });
 
     test("needs a session", async () => {

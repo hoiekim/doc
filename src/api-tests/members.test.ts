@@ -1,5 +1,6 @@
+import { Query, Update, col, count } from "@hoie/database-client";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { connect, startServer, type Client, type TestServer } from "./harness";
+import { connect, select, selectOne, startServer, type Client, type TestServer } from "./harness";
 import {
   ISO,
   NOT_ADMIN,
@@ -12,7 +13,6 @@ import {
   imageFile,
   imageStored,
   inviteParts,
-  rows,
   signIn,
   userShape,
 } from "./harness/admin";
@@ -50,7 +50,7 @@ const person = async (role: "member" | "admin" | "owner" = "member") => {
   return created;
 };
 
-const roleOf = async (id: string) => (await rows(t.sql`SELECT role FROM users WHERE id = ${id}`))[0]?.role;
+const roleOf = async (id: string) => (await selectOne(Query.table("users").key([id]).columns(["role"])))?.role;
 const listed = async (id: string) => (await owner.get("/members?limit=500")).body.data.items.find((m: any) => m.id === id);
 
 beforeAll(async () => {
@@ -304,7 +304,7 @@ describe("POST /members/deactivate", () => {
     expect(await socket.closed).toEqual({ code: 4001, reason: "signed out" });
     expectBody(await client.get("/me"), 401, UNAUTHORIZED);
     expectBody(await second.get("/me"), 401, UNAUTHORIZED);
-    expect(await rows(t.sql`SELECT 1 AS n FROM sessions WHERE user_id = ${user.id}`)).toEqual([]);
+    expect(await select(Query.table("sessions").filter(col("user_id").eq(user.id)).columns(["id"]))).toEqual([]);
     expectError(await t.client().post("/auth/login", { email, password: "member-password" }), 401, "invalid_credentials", "Invalid email or password");
     const entry = await listed(user.id);
     expect(entry).toEqual(userShape({ id: user.id, email, name: user.name, deactivatedAt: expect.stringMatching(ISO) }));
@@ -313,7 +313,7 @@ describe("POST /members/deactivate", () => {
     expectBody(await owner.post("/members/deactivate", { userId: user.id.toUpperCase() }), 200, { data: {} });
     expect((await listed(user.id)).deactivatedAt).toBe(entry.deactivatedAt);
     // Everything else about them stays: their group memberships, for one.
-    expect(await rows(t.sql`SELECT count(*)::int AS n FROM group_members WHERE user_id = ${user.id}`)).toEqual([{ n: 1 }]);
+    expect(await select(Query.table("group_members").filter(col("user_id").eq(user.id)).select("n", count()))).toEqual([{ n: 1 }]);
   });
 
   test("admins deactivate members and other admins, owners anyone but themselves", async () => {
@@ -396,7 +396,7 @@ describe("POST /members/delete", () => {
     const { client, user, email } = await person();
     const avatar: string = (await client.upload("/me/avatar", { file: imageFile(PNG) })).body.data.user.avatarUrl;
     const invitedByThem = await person();
-    await t.sql`UPDATE users SET invited_by = ${user.id} WHERE id = ${invitedByThem.user.id}`;
+    await t.db.update(Update.table("users").key([invitedByThem.user.id]).set("invited_by", user.id));
     const socket = await connect(client);
     const before = (await owner.get("/members")).body.data.total;
 
@@ -409,14 +409,14 @@ describe("POST /members/delete", () => {
     expect(await listed(user.id)).toBeUndefined();
     expect((await owner.get("/members")).body.data.total).toBe(before - 1);
 
-    expect(await rows(t.sql`SELECT 1 AS n FROM users WHERE id = ${user.id}`)).toEqual([]);
-    expect(await rows(t.sql`SELECT 1 AS n FROM sessions WHERE user_id = ${user.id}`)).toEqual([]);
-    expect(await rows(t.sql`SELECT 1 AS n FROM group_members WHERE user_id = ${user.id}`)).toEqual([]);
+    expect(await select(Query.table("users").key([user.id]).columns(["id"]))).toEqual([]);
+    expect(await select(Query.table("sessions").filter(col("user_id").eq(user.id)).columns(["id"]))).toEqual([]);
+    expect(await select(Query.table("group_members").filter(col("user_id").eq(user.id)).columns(["user_id"]))).toEqual([]);
     expect(imageStored(t, avatar)).toBe(false);
-    expect(await rows(t.sql`SELECT 1 AS n FROM files WHERE storage_key = ${`images/${avatar.split("/").pop()}`}`)).toEqual([]);
+    expect(await select(Query.table("files").filter(col("storage_key").eq(`images/${avatar.split("/").pop()}`)).columns(["id"]))).toEqual([]);
     expectError(await t.client().get(avatar.slice("/api".length)), 404, "not_found", "Image not found");
     // People they invited stay.
-    expect(await rows(t.sql`SELECT invited_by FROM users WHERE id = ${invitedByThem.user.id}`)).toEqual([{ invited_by: null }]);
+    expect(await select(Query.table("users").key([invitedByThem.user.id]).columns(["invited_by"]))).toEqual([{ invited_by: null }]);
     expect((await invitedByThem.client.get("/me")).status).toBe(200);
 
     expectBody(await owner.post("/members/delete", { userId: user.id }), 404, NO_USER);

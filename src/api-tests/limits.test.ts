@@ -31,11 +31,11 @@ describe("a step whose slice opens nodes inside each other", () => {
     return [{ stepType: "replace", from: 0, to: 0, slice }];
   };
 
-  test("is taken while the document stays within a hundred levels", async () => {
+  test("is taken while the document stays within 46 levels", async () => {
     const page = await createPage(owner, spaceId, doc("hello"));
     const editor = await connect(owner);
     await join(editor, page.id, 0, "a");
-    editor.send({ t: "steps", pageId: page.id, version: 0, clientId: "a", steps: nested(99) });
+    editor.send({ t: "steps", pageId: page.id, version: 0, clientId: "a", steps: nested(45) });
     expect(await editor.nextOf("steps", { pageId: page.id })).toMatchObject({ version: 1, clientIds: ["a"] });
     await editor.close();
   });
@@ -109,9 +109,8 @@ describe("a request whose client goes away before the answer", () => {
     };
     await until(hears, 5000, "space events while in the group");
 
-    // Leaving the group takes a second in the database; the administrator's connection closes meanwhile.
-    await t.sql.unsafe(`CREATE FUNCTION slow_leave() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_sleep(1); RETURN OLD; END $$`);
-    await t.sql.unsafe(`CREATE TRIGGER slow_leave BEFORE DELETE ON group_members FOR EACH ROW EXECUTE FUNCTION slow_leave()`);
+    // Hold the database's write lock so leaving the group pauses while the administrator's connection closes.
+    let hold: Awaited<ReturnType<typeof t.db.begin>> | null = await t.db.begin();
     try {
       const gone = new AbortController();
       const request = owner
@@ -127,12 +126,13 @@ describe("a request whose client goes away before the answer", () => {
       await Bun.sleep(300);
       gone.abort();
       expect(await request).toBe("aborted");
+      await hold.rollback();
+      hold = null;
       // The removal happened, and what follows it did too: the open socket was looked at again.
       await until(async () => (await member.get(`/spaces/${space}/pages`)).status === 404, 5000, "the member to be out of the space");
       await until(async () => !(await hears()), 5000, "no space events after leaving the group");
     } finally {
-      await t.sql.unsafe(`DROP TRIGGER slow_leave ON group_members`);
-      await t.sql.unsafe(`DROP FUNCTION slow_leave`);
+      if (hold) await hold.rollback().catch(() => {});
       await socket.close();
     }
   }, 30_000);

@@ -14,10 +14,11 @@
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
+use hoie_database_client::{col, excluded, now, seconds_f64, Delete, Insert, PRIMARY};
+
 use crate::common::ids::uuid;
 use crate::db::{db, DbError};
 use crate::logger;
-use crate::sql;
 
 const LEASE: Duration = Duration::from_millis(10_000);
 const RENEW: Duration = Duration::from_millis(3_000);
@@ -95,19 +96,20 @@ fn check() {
 
 async fn claim() -> Result<(), DbError> {
     let asked = Instant::now();
-    let rows = db()
-        .query(sql!(
-            "INSERT INTO realtime_leader (holder, expires_at)
-             VALUES ({}, now() + {}::float8 * interval '1 second')
-             ON CONFLICT (id) DO UPDATE SET holder = excluded.holder, expires_at = excluded.expires_at
-             WHERE realtime_leader.holder = excluded.holder OR realtime_leader.expires_at < now()
-             RETURNING holder",
-            holder(),
-            LEASE.as_secs_f64()
-        ))
+    let written = db()
+        .insert(
+            Insert::into("realtime_leader")
+                .set("holder", holder())
+                .set("expires_at", now() + seconds_f64(LEASE.as_secs_f64()))
+                .on_conflict_update(PRIMARY)
+                .update("holder", excluded("holder"))
+                .update("expires_at", excluded("expires_at"))
+                .update_where(col("holder").eq(excluded("holder")).or(col("expires_at").lt(now())))
+                .returning(["holder"]),
+        )
         .await?;
     let mut s = state();
-    s.lead_until = if !rows.is_empty() && s.running { Some(asked + LEASE) } else { None };
+    s.lead_until = if !written.rows.is_empty() && s.running { Some(asked + LEASE) } else { None };
     Ok(())
 }
 
@@ -157,5 +159,6 @@ pub fn stop_leading() {
 
 pub async fn release_lease() -> Result<(), DbError> {
     let _claiming = claiming().lock().await;
-    db().execute(sql!("DELETE FROM realtime_leader WHERE holder = {}", holder())).await
+    db().delete(Delete::from("realtime_leader").key([1]).filter(col("holder").eq(holder()))).await?;
+    Ok(())
 }

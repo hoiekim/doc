@@ -1,3 +1,4 @@
+import { Delete, Update, col, minutes, now } from "@hoie/database-client";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { connect, startServer, type Client, type Socket, type TestServer } from "./harness";
 import {
@@ -53,7 +54,7 @@ describe.skipIf(process.env.API_TEST_SKIP_SLOW === "1")("single sign-on, over ti
   const enter = (person: Person) => signIn(t.base, idp, person);
   const refreshesOf = (token: string) => idp.seen("token").filter((request) => request.form.get("refresh_token") === token).length;
   const due = (client: Client, minutesAgo: number) =>
-    t.sql`UPDATE sessions SET auth_recheck_at = now() - make_interval(mins => ${minutesAgo}) WHERE token_hash = ${sha256Hex(client.cookie!)}`;
+    t.db.update(Update.table("sessions").filter(col("token_hash").eq(sha256Hex(client.cookie!))).set("auth_recheck_at", now().sub(minutes(minutesAgo))));
   const until = async (time: number) => {
     const left = time - Date.now();
     if (left > 0) await Bun.sleep(left);
@@ -76,15 +77,15 @@ describe.skipIf(process.env.API_TEST_SKIP_SLOW === "1")("single sign-on, over ti
     // Sessions with an open socket on the leader, and what happens to each elsewhere.
     for (const name of ["deleted", "deactivated", "event", "refused", "rechecked", "kept", "waiting", "recovering"]) {
       clients[name] = (await enter({ sub: `usr_${name}`, username: name })).client;
-      tokens[name] = (await sessionRow(t.sql, clients[name]!))!.auth_refresh_token;
+      tokens[name] = (await sessionRow(t.db, clients[name]!))!.auth_refresh_token;
     }
     clients.password = owner;
     for (const name of ["deleted", "deactivated", "event", "refused", "rechecked", "kept", "password"]) sockets[name] = await connect(clients[name]!);
 
     // As another copy of the server would: in the database only.
-    await t.sql`DELETE FROM sessions WHERE token_hash = ${sha256Hex(clients.deleted!.cookie!)}`;
-    await t.sql`UPDATE users SET deactivated_at = now() WHERE auth_sub = 'usr_deactivated'`;
-    await t.sql`DELETE FROM sessions WHERE token_hash = ${sha256Hex(clients.password!.cookie!)}`;
+    await t.db.delete(Delete.from("sessions").filter(col("token_hash").eq(sha256Hex(clients.deleted!.cookie!))));
+    await t.db.update(Update.table("users").filter(col("auth_sub").eq("usr_deactivated")).set("deactivated_at", now()));
+    await t.db.delete(Delete.from("sessions").filter(col("token_hash").eq(sha256Hex(clients.password!.cookie!))));
     // The provider's event reaches the other copy.
     const event = await copy.client().raw("POST", "/auth/events", { body: idp.eventToken({ "user.disabled": { sub: "usr_event" } }) });
     expect(event.status).toBe(202);
@@ -124,7 +125,9 @@ describe.skipIf(process.env.API_TEST_SKIP_SLOW === "1")("single sign-on, over ti
       await timed("discovery", "discovery", async () => (await startLogin(patient.client())).location);
       // The session for the last step, while the provider still answers.
       const session = await signIn(patient.base, slow, { sub: "usr_patient", username: "patient" });
-      await patient.sql`UPDATE sessions SET auth_recheck_at = now() - interval '1 minute' WHERE token_hash = ${sha256Hex(session.client.cookie!)}`;
+      await patient.db.update(
+        Update.table("sessions").filter(col("token_hash").eq(sha256Hex(session.client.cookie!))).set("auth_recheck_at", now().sub(minutes(1))),
+      );
       await timed("token", "token", async () => {
         const client = patient.client();
         return (await finishLogin(client, forgeLogin(client, slow, { sub: "usr_patient", username: "patient" }).callback)).location;
@@ -166,9 +169,9 @@ describe.skipIf(process.env.API_TEST_SKIP_SLOW === "1")("single sign-on, over ti
 
   test("the check re-checks a due session with the provider, though its browser asked for nothing", async () => {
     expect(refreshesOf(tokens.refused!)).toBe(1);
-    expect(await sessionRow(t.sql, clients.refused!)).toBeUndefined();
+    expect(await sessionRow(t.db, clients.refused!)).toBeUndefined();
     expect(refreshesOf(tokens.rechecked!)).toBe(1);
-    const session = (await sessionRow(t.sql, clients.rechecked!))!;
+    const session = (await sessionRow(t.db, clients.rechecked!))!;
     expect(new Date(session.auth_recheck_at).getTime()).toBeGreaterThan(Date.now() + 8 * MINUTE);
     sockets.rechecked!.send({ t: "ping" });
     expect(await sockets.rechecked!.nextOf("pong")).toEqual({ t: "pong" });
@@ -197,7 +200,7 @@ describe.skipIf(process.env.API_TEST_SKIP_SLOW === "1")("single sign-on, over ti
       failing.delete(tokens.recovering!);
       expect((await clients.recovering!.get("/me")).status).toBe(200);
       expect(refreshesOf(tokens.recovering!)).toBe(2);
-      const session = (await sessionRow(t.sql, clients.recovering!))!;
+      const session = (await sessionRow(t.db, clients.recovering!))!;
       expect(new Date(session.auth_recheck_at).getTime()).toBeGreaterThan(Date.now() + 9 * MINUTE);
       expect((await clients.recovering!.get("/me")).status).toBe(200);
       expect(refreshesOf(tokens.recovering!)).toBe(2);

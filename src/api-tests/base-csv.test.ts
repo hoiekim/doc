@@ -1,3 +1,4 @@
+import { Update, col, json, type JsonValue } from "@hoie/database-client";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { startServer, type Client, type TestServer } from "./harness";
 import { addProperty, addRow, createBase, emptyBase, expectError, getRow, ok, updateRow } from "./harness/base-fixtures";
@@ -292,7 +293,7 @@ describe("GET /bases/:id/export.csv", () => {
     await updateRow(leaver.client, base.id, mine.id, { [title]: "mine, edited" });
     expect(await dataLines(base.id)).toEqual(['"mine, edited",leaver,', "theirs,leaver,leaver"]);
     // The creator stands in when the row has no last editor.
-    await t.sql`UPDATE base_rows SET last_editor_id = NULL WHERE id = ${mine.id}`;
+    await t.db.update(Update.table("base_rows").key([mine.id]).set("last_editor_id", null));
     expect(await dataLines(base.id)).toEqual(['"mine, edited",Owner,', "theirs,leaver,leaver"]);
     ok(await owner.post("/members/delete", { userId: leaver.user.id }));
     expect(await dataLines(base.id)).toEqual(['"mine, edited",Owner,', "theirs,,"]);
@@ -355,8 +356,8 @@ describe("GET /bases/:id/export.csv", () => {
     const cells = (values: Record<string, unknown>) => Object.fromEntries(Object.entries(values).map(([name, value]) => [ids[name]!, value]));
     const odd1 = cells({ T: 12, N: "abc", S: "zzz", M: "a", P: ["unknown", ownerId], F: "not a list", G: 5, C: "yes", U: { k: 1 } });
     const odd2 = cells({ T: ["a", "b"], N: true, M: ["a", 5, "zzz"], F: [{ fileName: 5 }, null, { fileName: "ok.txt" }], C: 1, U: null });
-    await t.sql`UPDATE base_rows SET cells = cells || ${odd1}::jsonb WHERE id = ${first.id}`;
-    await t.sql`UPDATE base_rows SET cells = cells || ${odd2}::jsonb WHERE id = ${second.id}`;
+    await t.db.update(Update.table("base_rows").key([first.id]).set("cells", col("cells").jsonMerge(json(odd1 as JsonValue))));
+    await t.db.update(Update.table("base_rows").key([second.id]).set("cells", col("cells").jsonMerge(json(odd2 as JsonValue))));
     expect(await dataLines(base.id)).toEqual([
       // Text-like cells print the JSON of what is not a string; choices and people print the names they can find;
       // a checkbox is only true for `true`.

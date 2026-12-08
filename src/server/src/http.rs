@@ -76,13 +76,14 @@ impl AppError {
         AppError::Other(message.to_string())
     }
 
-    /// Whether this is a database unique violation (SQLSTATE 23505).
+    /// Whether this is a database unique violation.
     pub fn is_unique_violation(&self) -> bool {
         matches!(self, AppError::Db(e) if e.is_unique_violation())
     }
 
-    pub fn is_deadlock(&self) -> bool {
-        matches!(self, AppError::Db(e) if e.is_deadlock())
+    /// Whether this is a database error that broke the named index or check.
+    pub fn violates(&self, constraint: &str) -> bool {
+        matches!(self, AppError::Db(e) if e.violates(constraint))
     }
 }
 

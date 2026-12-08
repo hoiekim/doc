@@ -117,7 +117,7 @@ impl Config {
             port,
             secure_cookies: app_url.starts_with("https://"),
             app_url,
-            database_url: env("DATABASE_URL").unwrap_or_else(|| "postgres://localhost:5432/doc".into()),
+            database_url: env("DATABASE_URL").unwrap_or_else(|| "database://doc@localhost:5454".into()),
             database_pool_max: int_env("DATABASE_POOL_MAX", 5) as usize,
             trust_proxy: bool_env("TRUST_PROXY"),
             file_size_limit: int_env("FILE_SIZE_LIMIT", 50 * 1024 * 1024),

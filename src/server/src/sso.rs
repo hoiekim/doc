@@ -8,18 +8,18 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use chrono::{Duration, Utc};
 use futures_util::future::{BoxFuture, FutureExt, Shared};
+use hoie_database_client::{col, now, Delete, Insert, KeyRange, Query, Update};
 use serde_json::{json, Value};
 use url::Url;
 
 use crate::auth_client::{AccessClaims, AuthClient, AuthClientOptions, AuthError, AuthEvent, IdClaims};
 use crate::config::{config, SsoConfig};
-use crate::db::{begin, db};
+use crate::db::{begin, db, text, time};
 use crate::http::{http_error, AppError, Result};
 use crate::jsutil::{is_js_whitespace, js_slice, js_trim};
 use crate::logger;
 use crate::realtime::hub::{disconnect_sessions, disconnect_user};
-use crate::spaces::{init_workspace, lock_setup};
-use crate::sql;
+use crate::spaces::init_workspace;
 use crate::users::UserRow;
 use crate::validate::normalize_email;
 
@@ -190,7 +190,10 @@ fn verified_email(id_claims: &IdClaims) -> Option<String> {
 }
 
 async fn find_by_sub(sub: &str) -> Result<Option<UserRow>> {
-    Ok(db().first(sql!("SELECT * FROM users WHERE auth_sub = {}", sub)).await?.map(|row| UserRow::from_row(&row)))
+    Ok(db()
+        .first(Query::table("users").index("users_auth_sub_key", KeyRange::eq([text(sub)])))
+        .await?
+        .map(|row| UserRow::from_row(&row)))
 }
 
 /// Links the account with this email to `sub`, unless it is already linked.
@@ -198,18 +201,19 @@ async fn find_by_sub(sub: &str) -> Result<Option<UserRow>> {
 /// doc's own, and the callback refuses to sign it in.
 async fn link_by_email(email: &str, sub: &str) -> Result<Option<UserRow>> {
     let linked = db()
-        .first(sql!(
-            "UPDATE users SET auth_sub = {}, updated_at = now()
-             WHERE lower(email) = {} AND auth_sub IS NULL
-             RETURNING *",
-            sub,
-            email
-        ))
+        .update(
+            Update::table("users")
+                .index("users_email_key", KeyRange::eq([text(&email.to_lowercase())]))
+                .filter(col("auth_sub").is_null())
+                .set("auth_sub", text(sub))
+                .set("updated_at", now())
+                .returning_all(),
+        )
         .await;
     match linked {
-        Ok(row) => Ok(row.map(|row| UserRow::from_row(&row))),
+        Ok(written) => Ok(written.first().map(|row| UserRow::from_row(&row))),
         // Another sign-in of the same person linked another account first.
-        Err(error) if error.is_unique_violation() => find_by_sub(sub).await,
+        Err(error) if error.violates("users_auth_sub_key") => find_by_sub(sub).await,
         Err(error) => Err(error.into()),
     }
 }
@@ -220,37 +224,48 @@ pub type SsoError = &'static str;
 /// Creates a user on their first sign-in, setting up the workspace when they are its first.
 async fn create_user(claims: &AccessClaims, email: &str) -> Result<std::result::Result<UserRow, SsoError>> {
     let created = begin(async |tx| -> Result<std::result::Result<UserRow, SsoError>> {
-        lock_setup(tx).await?;
+        // `begin` holds the exclusive write lock, serializing first-run setup.
         // A sign-in of the same person that got here first.
-        if let Some(row) = tx.first(sql!("SELECT * FROM users WHERE auth_sub = {}", &claims.sub)).await? {
+        if let Some(row) = tx.first(Query::table("users").index("users_auth_sub_key", KeyRange::eq([text(&claims.sub)]))).await? {
             return Ok(Ok(UserRow::from_row(&row)));
         }
         // The account with this address is linked to someone else at the
         // provider, or appeared after the lookup in find_or_create_user.
-        if tx.first(sql!("SELECT 1 AS taken FROM users WHERE lower(email) = {}", email)).await?.is_some() {
+        if tx
+            .first(Query::table("users").index("users_email_key", KeyRange::eq([text(&email.to_lowercase())])).columns(["id"]))
+            .await?
+            .is_some()
+        {
             return Ok(Err("account_exists"));
         }
         // The provider decides who joins, so the workspace's allowed email
         // domains, which govern doc's own invitations, don't apply here.
-        let has_users = tx.first(sql!("SELECT EXISTS (SELECT 1 FROM users) AS has_users")).await?.is_some_and(|r| r.bool("has_users"));
+        let has_users = tx.first(Query::table("users").whole().columns(["id"]).limit(1)).await?.is_some();
         let row = tx
-            .first(sql!(
-                "INSERT INTO users (email, name, role, auth_sub)
-                 VALUES ({}, {}, {}, {})
-                 RETURNING *",
-                email,
-                display_name(claims),
-                workspace_role(&claims.role),
-                &claims.sub
-            ))
+            .insert(
+                Insert::into("users")
+                    .set("email", text(email))
+                    .set("name", text(&display_name(claims)))
+                    .set("role", workspace_role(&claims.role))
+                    .set("auth_sub", text(&claims.sub))
+                    .returning_all(),
+            )
             .await?
+            .first()
             .ok_or_else(|| AppError::other("creating the user returned no row"))?;
         let user = UserRow::from_row(&row);
         if has_users {
-            tx.execute(sql!(
-                "INSERT INTO group_members (group_id, user_id) SELECT id, {} FROM groups WHERE is_default ON CONFLICT DO NOTHING",
-                &user.id
-            ))
+            tx.insert(
+                Insert::into("group_members")
+                    .columns(["group_id", "user_id"])
+                    .from_query(
+                        Query::table("groups")
+                            .filter(col("is_default").eq(true))
+                            .select("group_id", col("id"))
+                            .select("user_id", &user.id),
+                    )
+                    .on_conflict_do_nothing(),
+            )
             .await?;
         } else {
             init_workspace(tx, "My workspace", &user.id).await?;
@@ -290,33 +305,12 @@ pub async fn find_or_create_user(claims: &AccessClaims, id_claims: &IdClaims) ->
     create_user(claims, &email).await
 }
 
-const RESOLVE_TRIES: usize = 3;
-
 /// The local user a sign-in is for, with the provider's claims applied; or
 /// why there is none.
-///
-/// Two sign-ins of one person at the same moment can each hold a row the
-/// other needs: when AUTH_LINK_USERS points at one account and the ID token's
-/// email at another, one sign-in gives the first account that email (and
-/// waits for the second account's row) while the other links the second
-/// account to the subject (and waits for the first account's). The database
-/// ends one of the two statements. Nothing of it was written, and by then the
-/// other sign-in is through, so the one that was ended starts over and finds
-/// the account.
 pub async fn resolve_user(claims: &AccessClaims, id_claims: &IdClaims) -> Result<std::result::Result<UserRow, SsoError>> {
-    let mut attempt = 1;
-    loop {
-        let resolved: Result<std::result::Result<UserRow, SsoError>> = async {
-            match find_or_create_user(claims, id_claims).await? {
-                Ok(found) => Ok(Ok(apply_claims(found, claims, Some(id_claims)).await?)),
-                Err(reason) => Ok(Err(reason)),
-            }
-        }
-        .await;
-        match resolved {
-            Err(error) if error.is_deadlock() && attempt < RESOLVE_TRIES => attempt += 1,
-            outcome => return outcome,
-        }
+    match find_or_create_user(claims, id_claims).await? {
+        Ok(found) => Ok(Ok(apply_claims(found, claims, Some(id_claims)).await?)),
+        Err(reason) => Ok(Err(reason)),
     }
 }
 
@@ -335,23 +329,24 @@ pub async fn apply_claims(user: UserRow, claims: &AccessClaims, id_claims: Optio
     if role == user.role && name == user.name && email.is_none() && from_provider == user.email_from_provider {
         return Ok(user);
     }
-    let update = |next_email: Option<String>, next_from_provider: bool| {
-        sql!(
-            "UPDATE users SET role = {}, name = {}, email = COALESCE({}, email),
-               email_from_provider = {}, updated_at = now()
-             WHERE id = {} RETURNING *",
-            role,
-            &name,
-            next_email,
-            next_from_provider,
-            &user.id
-        )
+    let build_update = |next_email: Option<&str>, next_from_provider: bool| {
+        let mut update = Update::table("users")
+            .key([&user.id])
+            .set("role", role)
+            .set("name", text(&name))
+            .set("email_from_provider", next_from_provider)
+            .set("updated_at", now())
+            .returning_all();
+        if let Some(next_email) = next_email {
+            update = update.set("email", text(next_email));
+        }
+        update
     };
-    match db().first(update(email.clone(), from_provider)).await {
-        Ok(row) => Ok(row.map(|row| UserRow::from_row(&row)).unwrap_or(user)),
+    match db().update(build_update(email.as_deref(), from_provider)).await {
+        Ok(written) => Ok(written.first().map(|row| UserRow::from_row(&row)).unwrap_or(user)),
         // Another account here has that address: this one keeps, and manages, its own.
-        Err(error) if email.is_some() && error.is_unique_violation() => {
-            let row = db().first(update(None, false)).await?;
+        Err(error) if email.is_some() && error.violates("users_email_key") => {
+            let row = db().update(build_update(None, false)).await?.first();
             Ok(row.map(|row| UserRow::from_row(&row)).unwrap_or(user))
         }
         Err(error) => Err(error.into()),
@@ -376,7 +371,7 @@ pub fn login_failure(error: &AuthError) -> SsoError {
 
 /// Deletes a session and closes the sockets opened with it on this copy.
 pub async fn end_session(session_id: &str) -> Result<()> {
-    db().execute(sql!("DELETE FROM sessions WHERE id = {}", session_id)).await?;
+    db().delete(Delete::from("sessions").key([session_id])).await?;
     disconnect_sessions(&[session_id.to_string()]);
     Ok(())
 }
@@ -455,15 +450,13 @@ async fn recheck(auth: Arc<AuthClient>, due: DueRecheck, user: UserRow) -> Resul
         return Ok(None);
     }
     let updated = apply_claims(user, &refreshed.claims, None).await?;
-    db().execute(sql!(
-        "UPDATE sessions SET auth_recheck_at = {},
-           auth_refresh_token = COALESCE({}, auth_refresh_token)
-         WHERE id = {}",
-        Utc::now() + Duration::milliseconds(RECHECK_MS),
-        refreshed.refresh_token,
-        &due.session_id
-    ))
-    .await?;
+    let mut update = Update::table("sessions")
+        .key([&due.session_id])
+        .set("auth_recheck_at", time(Utc::now() + Duration::milliseconds(RECHECK_MS)));
+    if let Some(refresh_token) = &refreshed.refresh_token {
+        update = update.set("auth_refresh_token", text(refresh_token));
+    }
+    db().update(update).await?;
     Ok(Some(updated))
 }
 
@@ -523,9 +516,14 @@ pub async fn recheck_session(due: DueRecheck, user: UserRow) -> Result<Option<Us
 
 /// Ends every session of the user linked to `sub` and closes their sockets on this copy.
 async fn end_user_sessions(sub: &str) -> Result<()> {
-    let Some(user) = db().first(sql!("SELECT id FROM users WHERE auth_sub = {}", sub)).await? else { return Ok(()) };
+    let Some(user) = db()
+        .first(Query::table("users").index("users_auth_sub_key", KeyRange::eq([text(sub)])).columns(["id"]))
+        .await?
+    else {
+        return Ok(());
+    };
     let user_id = user.str("id");
-    db().execute(sql!("DELETE FROM sessions WHERE user_id = {}", &user_id)).await?;
+    db().delete(Delete::from("sessions").index("sessions_user_idx", KeyRange::eq([&user_id]))).await?;
     disconnect_user(&user_id);
     Ok(())
 }
@@ -540,7 +538,10 @@ pub async fn apply_event(event: &AuthEvent) -> Result<()> {
     match event.type_.as_str() {
         "session.ended" => {
             let Some(sid) = event.sid.as_deref().filter(|s| !s.is_empty()) else { return Ok(()) };
-            let ended = db().query(sql!("DELETE FROM sessions WHERE auth_sid = {} RETURNING id", sid)).await?;
+            let ended = db()
+                .delete(Delete::from("sessions").index("sessions_auth_sid_idx", KeyRange::eq([text(sid)])).returning(["id"]))
+                .await?
+                .rows;
             disconnect_sessions(&ended.iter().map(|row| row.str("id")).collect::<Vec<_>>());
         }
         "access.changed" => {
@@ -550,7 +551,13 @@ pub async fn apply_event(event: &AuthEvent) -> Result<()> {
             }
             match &event.role {
                 Some(Some(role)) => {
-                    db().execute(sql!("UPDATE users SET role = {}, updated_at = now() WHERE auth_sub = {}", workspace_role(role), sub)).await?;
+                    db().update(
+                        Update::table("users")
+                            .index("users_auth_sub_key", KeyRange::eq([text(sub)]))
+                            .set("role", workspace_role(role))
+                            .set("updated_at", now()),
+                    )
+                    .await?;
                 }
                 _ => end_user_sessions(sub).await?,
             }
@@ -598,13 +605,20 @@ pub async fn authenticate_api_key(token: &str) -> Result<Option<ApiKeyAuth>> {
             return Err(crate::http::http_error(503, "auth_unavailable", "Authentication service unavailable"));
         }
     };
-    let Some(row) = db().first(sql!("SELECT * FROM users WHERE auth_sub = {} AND deactivated_at IS NULL", &answer.sub)).await? else {
+    let Some(row) = db()
+        .first(
+            Query::table("users")
+                .index("users_auth_sub_key", KeyRange::eq([text(&answer.sub)]))
+                .filter(col("deactivated_at").is_null()),
+        )
+        .await?
+    else {
         return Ok(None);
     };
     let mut user = UserRow::from_row(&row);
     let role = workspace_role(&answer.role);
     if user.role != role {
-        db().execute(sql!("UPDATE users SET role = {}, updated_at = now() WHERE id = {}", role, &user.id)).await?;
+        db().update(Update::table("users").key([&user.id]).set("role", role).set("updated_at", now())).await?;
         user.role = role.to_string();
     }
     Ok(Some(ApiKeyAuth { user, scopes: answer.scopes }))

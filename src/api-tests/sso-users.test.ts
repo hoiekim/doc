@@ -1,5 +1,6 @@
+import { Query, col, list } from "@hoie/database-client";
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
-import { startServer, type Client, type TestServer } from "./harness";
+import { select, selectOne, startServer, type Client, type TestServer } from "./harness";
 import { finishLogin, logged, signIn, startFakeProvider, startLogin, type Person, type SignInOptions } from "./harness/oidc";
 
 /*
@@ -16,8 +17,10 @@ const idp = startFakeProvider({ issuer: "https://auth.example.test" });
 
 let t: TestServer;
 
-const userBySub = async (sub: string): Promise<Record<string, any> | undefined> => (await t.sql`SELECT * FROM users WHERE auth_sub = ${sub}`)[0];
-const userByEmail = async (email: string): Promise<Record<string, any> | undefined> => (await t.sql`SELECT * FROM users WHERE email = ${email}`)[0];
+const userBySub = async (sub: string): Promise<Record<string, any> | undefined> =>
+  selectOne(Query.table("users").filter(col("auth_sub").eq(sub)));
+const userByEmail = async (email: string): Promise<Record<string, any> | undefined> =>
+  selectOne(Query.table("users").filter(col("email").eq(email)));
 const me = async (client: Client) => (await client.get("/me")).body.data.user;
 const enter = (person: Person, options: SignInOptions = {}) => signIn(t.base, idp, person, options);
 
@@ -52,8 +55,8 @@ describe("on an empty database, with single sign-on the only way in", () => {
   test("a sign-in that is refused for want of an email sets nothing up", async () => {
     expectTurnedAway(await enter({ sub: "usr_early", username: "early", email: null, role: "owner" }), "no_email");
     expect((await t.client().get("/setup")).body).toEqual({ data: { needsSetup: true } });
-    expect(await t.sql`SELECT 1 FROM users`).toHaveLength(0);
-    expect(await t.sql`SELECT 1 FROM groups`).toHaveLength(0);
+    expect(await select(Query.table("users").columns(["id"]))).toHaveLength(0);
+    expect(await select(Query.table("groups").columns(["id"]))).toHaveLength(0);
   });
 
   test("the first person to sign in sets up the workspace, with the provider's role", async () => {
@@ -110,7 +113,7 @@ describe("on an empty database, with single sign-on the only way in", () => {
     expect((await client.get("/groups")).body.data).toEqual([expect.objectContaining({ name: "Everyone", memberCount: 2 })]);
     expect((await client.get("/spaces")).body.data).toEqual([]);
     expect((await aliceClient.get("/me")).body.data.workspace.name).toBe("My workspace");
-    expect(await t.sql`SELECT 1 FROM spaces`).toHaveLength(1);
+    expect(await select(Query.table("spaces").columns(["id"]))).toHaveLength(1);
   });
 
   test.each([
@@ -210,7 +213,7 @@ describe("on an empty database, with single sign-on the only way in", () => {
       expect(await me(client)).toMatchObject({ id, name: "Caroline", role: "admin", email: "caroline@example.com", ssoManagedEmail: true });
       const back = await enter({ ...carol, role: "owner" });
       expect(await me(back.client)).toMatchObject({ id, name: "Carol", role: "owner", email: "carol@example.com" });
-      expect(await t.sql`SELECT 1 FROM users WHERE email IN ('carol@example.com', 'caroline@example.com')`).toHaveLength(1);
+      expect(await select(Query.table("users").filter(col("email").inList(list(["carol@example.com", "caroline@example.com"]))).columns(["id"]))).toHaveLength(1);
     });
 
     test("with nothing changed leaves the account's row as it is", async () => {
@@ -273,9 +276,9 @@ describe("on an empty database, with single sign-on the only way in", () => {
     release();
     const finished = await Promise.all(finishing);
     expect(finished.map((f) => f.location)).toEqual(["/", "/"]);
-    const users = await t.sql`SELECT id FROM users WHERE auth_sub = 'usr_twin'`;
+    const users = await select(Query.table("users").filter(col("auth_sub").eq("usr_twin")).columns(["id"]));
     expect(users).toHaveLength(1);
-    expect(await t.sql`SELECT 1 FROM sessions WHERE user_id = ${users[0].id}`).toHaveLength(2);
+    expect(await select(Query.table("sessions").filter(col("user_id").eq(users[0]!.id)).columns(["id"]))).toHaveLength(2);
     expect((await me(browsers[0]!)).id).toBe((await me(browsers[1]!)).id);
   });
 
@@ -294,7 +297,7 @@ describe("on an empty database, with single sign-on the only way in", () => {
     release();
     const finished = await Promise.all(finishing);
     expect(finished.map((f) => f.location).sort()).toEqual(["/", "/login?sso_error=account_exists"]);
-    expect(await t.sql`SELECT 1 FROM users WHERE email = 'shared@example.com'`).toHaveLength(1);
+    expect(await select(Query.table("users").filter(col("email").eq("shared@example.com")).columns(["id"]))).toHaveLength(1);
   });
 });
 
@@ -321,12 +324,12 @@ describe("two first sign-ins on an empty database at the same moment", () => {
     release();
     expect((await Promise.all(finishing)).map((f) => f.location)).toEqual(["/", "/"]);
 
-    expect([...(await t.sql`SELECT name FROM workspace`)]).toEqual([{ name: "My workspace" }]);
-    expect([...(await t.sql`SELECT name, is_default FROM groups`)]).toEqual([{ name: "Everyone", is_default: true }]);
-    expect([...(await t.sql`SELECT name, slug FROM spaces`)]).toEqual([{ name: "General", slug: "general" }]);
-    expect(await t.sql`SELECT 1 FROM group_members`).toHaveLength(2);
+    expect(await select(Query.table("workspace").columns(["name"]))).toEqual([{ name: "My workspace" }]);
+    expect(await select(Query.table("groups").columns(["name", "is_default"]))).toEqual([{ name: "Everyone", is_default: true }]);
+    expect(await select(Query.table("spaces").columns(["name", "slug"]))).toEqual([{ name: "General", slug: "general" }]);
+    expect(await select(Query.table("group_members").columns(["user_id"]))).toHaveLength(2);
     // Whoever came first administers General; the roles are the provider's either way.
-    expect(await t.sql`SELECT 1 FROM space_members WHERE role = 'admin'`).toHaveLength(1);
+    expect(await select(Query.table("space_members").filter(col("role").eq("admin")).columns(["id"]))).toHaveLength(1);
     expect((await me(browsers[0]!)).role).toBe("admin");
     expect((await me(browsers[1]!)).role).toBe("member");
   });
@@ -360,8 +363,6 @@ describe("accounts that existed before single sign-on", () => {
       "olga@example.com",
       "race.a@example.com",
       "race.b@example.com",
-      "victim@example.com",
-      "stuck@example.com",
     ]) {
       local[email] = (await t.addMember(owner, email)).user.id;
     }
@@ -452,7 +453,7 @@ describe("accounts that existed before single sign-on", () => {
     const row = (await userBySub("usr_gina"))!;
     expect(row).toMatchObject({ id: local["gina@example.com"], name: "Gina G", role: "admin", email_from_provider: true });
     expect(row.deactivated_at).not.toBeNull();
-    expect(await t.sql`SELECT 1 FROM sessions WHERE user_id = ${row.id}`).toHaveLength(0);
+    expect(await select(Query.table("sessions").filter(col("user_id").eq(row.id)).columns(["id"]))).toHaveLength(0);
     // Refused again now that it is linked.
     expectTurnedAway(await enter(gina), "deactivated");
     expect((await owner.post("/members/activate", { userId: row.id })).status).toBe(200);
@@ -478,59 +479,6 @@ describe("accounts that existed before single sign-on", () => {
     expect((await userBySub("usr_racer"))!.id).toBe(local["race.a@example.com"]!);
     expect((await userByEmail("race.b@example.com"))!.auth_sub).toBeNull();
     for (const browser of browsers) expect((await me(browser)).id).toBe(local["race.a@example.com"]);
-  });
-
-  describe("a sign-in the database ends to break a deadlock", () => {
-    /** Makes the first `times` updates of that account's row fail as the victim of a deadlock does. */
-    const deadlocks = async (email: string, times: number) => {
-      await t.sql.unsafe(`CREATE SEQUENCE deadlock_tries`);
-      await t.sql.unsafe(`CREATE FUNCTION deadlock_victim() RETURNS trigger LANGUAGE plpgsql AS $$
-        BEGIN
-          IF nextval('deadlock_tries') <= ${times} THEN
-            RAISE EXCEPTION 'deadlock detected' USING ERRCODE = '40P01';
-          END IF;
-          RETURN NEW;
-        END $$`);
-      await t.sql.unsafe(`CREATE TRIGGER deadlock_victim BEFORE UPDATE ON users FOR EACH ROW WHEN (OLD.email = '${email}') EXECUTE FUNCTION deadlock_victim()`);
-      return async () => {
-        const [{ tries }] = await t.sql`SELECT last_value::int AS tries FROM deadlock_tries`;
-        await t.sql.unsafe(`DROP TRIGGER deadlock_victim ON users`);
-        await t.sql.unsafe(`DROP FUNCTION deadlock_victim`);
-        await t.sql.unsafe(`DROP SEQUENCE deadlock_tries`);
-        return tries as number;
-      };
-    };
-
-    test("is done again from the start, and gets in", async () => {
-      const done = await deadlocks("victim@example.com", 1);
-      let tries = 0;
-      try {
-        const attempt = await enter({ sub: "usr_victim", username: "victim", email: "victim@example.com" });
-        expect(attempt.location).toBe("/");
-        expect((await me(attempt.client)).id).toBe(local["victim@example.com"]);
-      } finally {
-        tries = await done();
-      }
-      // The update that was ended, and the ones of the second try.
-      expect(tries).toBeGreaterThanOrEqual(2);
-      expect((await userBySub("usr_victim"))!.id).toBe(local["victim@example.com"]!);
-    });
-
-    test("is given up after three tries, and logged", async () => {
-      const mark = t.logs.length;
-      const done = await deadlocks("stuck@example.com", 1000);
-      let tries = 0;
-      try {
-        expectTurnedAway(await enter({ sub: "usr_stuck", username: "stuck", email: "stuck@example.com" }), "login_failed");
-      } finally {
-        tries = await done();
-      }
-      expect(tries).toBe(3);
-      expect(await userBySub("usr_stuck")).toBeUndefined();
-      const entry = await logged(t, { msg: "single sign-on failed" }, mark);
-      expect(entry).toMatchObject({ level: "error", msg: "single sign-on failed" });
-      expect(String(entry.error)).toContain("deadlock detected");
-    });
   });
 
   test("a refused sign-in is logged only when it is the provider's doing: no_email, account_exists and deactivated are not", async () => {

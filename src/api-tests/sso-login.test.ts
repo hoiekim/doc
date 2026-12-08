@@ -1,5 +1,6 @@
+import { Query, col, count } from "@hoie/database-client";
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
-import { startServer, type TestServer } from "./harness";
+import { select, selectOne, startServer, type TestServer } from "./harness";
 import {
   answers,
   b64url,
@@ -382,8 +383,8 @@ describe("with single sign-on on", () => {
       expect(idp.requests.map((r) => `${r.method} ${r.path}`)).toEqual(["POST /oauth/token"]);
 
       // The session: tied to the provider's session and refresh token, to be re-checked in 10 minutes.
-      const session = (await sessionRow(t.sql, browser))!;
-      const [user] = await t.sql`SELECT * FROM users WHERE auth_sub = 'usr_alice'`;
+      const session = (await sessionRow(t.db, browser))!;
+      const user = (await selectOne(Query.table("users").filter(col("auth_sub").eq("usr_alice"))))!;
       expect(session.token_hash).toBe(sha256Hex(browser.cookie!));
       expect(session.user_id).toBe(user.id);
       expect(session.auth_sid).toBe("ses_alice");
@@ -421,7 +422,7 @@ describe("with single sign-on on", () => {
       for (const options of [{ noRefreshToken: true }, { answer: (normal) => ({ ...normal, refresh_token: 42 }) }] satisfies SignInOptions[]) {
         const signedIn = await signIn(t.base, idp, alice, options);
         expect(signedIn.location).toBe("/");
-        const session = (await sessionRow(t.sql, signedIn.client))!;
+        const session = (await sessionRow(t.db, signedIn.client))!;
         expect(session.auth_refresh_token).toBeNull();
         expect(session.auth_sid).toBe("ses_alice");
         expect(session.auth_recheck_at).not.toBeNull();
@@ -790,8 +791,8 @@ describe("with single sign-on on", () => {
     beforeAll(async () => {
       // The keys are fetched once here, so that every case below is refused on its own account.
       expect((await signIn(t.base, idp, alice)).location).toBe("/");
-      [{ n: usersBefore }] = await t.sql`SELECT count(*)::int AS n FROM users`;
-      [{ n: sessionsBefore }] = await t.sql`SELECT count(*)::int AS n FROM sessions`;
+      usersBefore = (await selectOne(Query.table("users").select("n", count())))!.n;
+      sessionsBefore = (await selectOne(Query.table("sessions").select("n", count())))!.n;
     });
 
     const expectRejected = async (options: SignInOptions, reason: string) => {
@@ -815,9 +816,9 @@ describe("with single sign-on on", () => {
     });
 
     test("none of the refused sign-ins above left an account or a session", async () => {
-      expect([...(await t.sql`SELECT count(*)::int AS n FROM users`)]).toEqual([{ n: usersBefore }]);
-      expect([...(await t.sql`SELECT count(*)::int AS n FROM sessions`)]).toEqual([{ n: sessionsBefore }]);
-      expect(await t.sql`SELECT auth_sub FROM users WHERE auth_sub LIKE 'usr_new_%'`).toHaveLength(0);
+      expect(await select(Query.table("users").select("n", count()))).toEqual([{ n: usersBefore }]);
+      expect(await select(Query.table("sessions").select("n", count()))).toEqual([{ n: sessionsBefore }]);
+      expect(await select(Query.table("users").filter(col("auth_sub").like("usr_new_%")).columns(["auth_sub"]))).toHaveLength(0);
     });
 
     test.each([
@@ -980,7 +981,7 @@ describe("the provider's keys at first use", () => {
       const attempt = await signInTo(server, { sub: "usr_keyless", username: "keyless" });
       expect(attempt.location).toBe("/login?sso_error=unavailable");
       expect(attempt.setCookies).toEqual([CLEARED_LOGIN_COOKIE]);
-      expect(await server.sql`SELECT 1 FROM users WHERE auth_sub = 'usr_keyless'`).toHaveLength(0);
+      expect(await select(Query.table("users").filter(col("auth_sub").eq("usr_keyless")).columns(["id"]), server.db)).toHaveLength(0);
     });
   });
 

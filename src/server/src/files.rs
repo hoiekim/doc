@@ -3,6 +3,7 @@
 use std::sync::OnceLock;
 
 use chrono::{TimeZone, Utc};
+use hoie_database_client::{col, Delete, Insert, Value as DbValue};
 use hyper::{HeaderMap, Response};
 use regex::Regex;
 
@@ -11,7 +12,6 @@ use crate::db::db;
 use crate::http::{bad_request, empty_body, header, http_error, response, set_header, AppError, Body, FormFile, Result};
 use crate::jsutil::{encode_uri_component, js_trim, string_to_number};
 use crate::mail::utc_string;
-use crate::sql;
 use crate::storage::{self, StoredObject};
 
 fn mime_by_extension(ext: &str) -> Option<&'static str> {
@@ -134,17 +134,16 @@ pub async fn save_image(file: &FormFile, purpose: &str, uploader_id: &str, space
     let name = format!("{}.{}", uuid(), kind.ext);
     let key = format!("images/{name}");
     storage::put(&key, &file.data).await?;
-    db().execute(sql!(
-        "INSERT INTO files (purpose, space_id, uploader_id, name, mime, size, storage_key)
-         VALUES ({}, {}, {}, {}, {}, {}, {})",
-        purpose,
-        space_id,
-        uploader_id,
-        &name,
-        kind.mime,
-        file.data.len(),
-        &key
-    ))
+    db().insert(
+        Insert::into("files")
+            .set("purpose", purpose)
+            .set("space_id", DbValue::from(space_id))
+            .set("uploader_id", uploader_id)
+            .set("name", name.as_str())
+            .set("mime", kind.mime)
+            .set("size", file.data.len() as i64)
+            .set("storage_key", key.as_str()),
+    )
     .await?;
     Ok(name)
 }
@@ -152,7 +151,7 @@ pub async fn save_image(file: &FormFile, purpose: &str, uploader_id: &str, space
 pub async fn remove_image(name: Option<&str>) -> Result<()> {
     let Some(name) = name.filter(|n| !n.is_empty()) else { return Ok(()) };
     let key = format!("images/{name}");
-    db().execute(sql!("DELETE FROM files WHERE storage_key = {}", &key)).await?;
+    db().delete(Delete::from("files").filter(col("storage_key").eq(key.as_str()))).await?;
     storage::remove(&key).await?;
     Ok(())
 }

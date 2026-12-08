@@ -1,11 +1,8 @@
+import { Query, col } from "@hoie/database-client";
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
-import net from "node:net";
-import { tmpdir } from "node:os";
-import path from "node:path";
-import { checkedFetch, connect, databaseUrl, doc, sql, startServer, until, type TestServer } from "./harness";
+import { checkedFetch, connect, databaseUrl, doc, resetDatabase, selectOne, startServer, until, type TestServer } from "./harness";
 import { ISO, errorEntry } from "./harness/logs";
-import { createPage, hold, insertText, join, leads, leaseRows, sameSessionOn, sendSteps, storedPage, untilBlocked } from "./harness/realtime";
+import { createPage, hold, insertText, join, leads, leaseRows, sameSessionOn, sendSteps, storedPage } from "./harness/realtime";
 
 /**
  * The server as a process: what it logs when it starts, how it migrates the
@@ -13,7 +10,34 @@ import { createPage, hold, insertText, join, leads, leaseRows, sameSessionOn, se
  * Every test starts the servers it needs; they all share the one database.
  */
 
-const MIGRATIONS = ["001_initial", "002_bases", "003_cell_time_zone", "004_realtime_leader", "005_sso"];
+const TABLES = [
+  "users",
+  "sessions",
+  "user_tokens",
+  "groups",
+  "group_members",
+  "invitations",
+  "spaces",
+  "workspace",
+  "space_members",
+  "pages",
+  "page_versions",
+  "comments",
+  "files",
+  "shares",
+  "favorites",
+  "watchers",
+  "labels",
+  "page_labels",
+  "page_links",
+  "synced_blocks",
+  "notifications",
+  "base_properties",
+  "base_rows",
+  "base_views",
+  "realtime_leader",
+];
+
 const servers: TestServer[] = [];
 
 const start = async (options: Parameters<typeof startServer>[0] = {}) => {
@@ -21,8 +45,6 @@ const start = async (options: Parameters<typeof startServer>[0] = {}) => {
   servers.push(server);
   return server;
 };
-
-const emptyDatabase = () => sql().unsafe("DROP SCHEMA IF EXISTS public CASCADE; CREATE SCHEMA public;");
 
 const exitOf = (server: TestServer, timeoutMs = 20_000) =>
   Promise.race([server.exited, Bun.sleep(timeoutMs).then(() => "still running" as const)]);
@@ -33,18 +55,18 @@ afterEach(async () => {
 });
 
 describe("starting", () => {
-  test("on an empty database it applies every migration in order, takes the realtime lease and listens", async () => {
+  test("on an empty database it creates every table in order, takes the realtime lease and listens", async () => {
     const t = await start();
     expect(t.logEntries()).toEqual([
-      ...MIGRATIONS.map((name) => ({ t: expect.stringMatching(ISO), level: "info", msg: "migration applied", name })),
+      ...TABLES.map((table) => ({ t: expect.stringMatching(ISO), level: "info", msg: "table created", table })),
       { t: expect.stringMatching(ISO), level: "info", msg: "leading realtime" },
       { t: expect.stringMatching(ISO), level: "info", msg: "server started", port: t.port, staticDir: t.staticDir },
     ]);
     // Every line it wrote is one JSON object.
-    expect(t.logs).toHaveLength(MIGRATIONS.length + 2);
-    const applied = await t.sql`SELECT name, applied_at FROM schema_migrations ORDER BY applied_at, name`;
-    expect(applied.map((row: { name: string }) => row.name)).toEqual(MIGRATIONS);
-    expect(await leaseRows(t.sql)).toHaveLength(1);
+    expect(t.logs).toHaveLength(TABLES.length + 2);
+    const created = (await t.db.describe()).map((table) => table.name).sort();
+    expect(created).toEqual([...TABLES].sort());
+    expect(await leaseRows(t.db)).toHaveLength(1);
     expect((await t.client().get("/setup")).body).toEqual({ data: { needsSetup: true } });
   });
 
@@ -61,7 +83,7 @@ describe("starting", () => {
     const read = await sameOwner.get(`/pages/${page.id}`);
     expect(read.status).toBe(200);
     expect(read.body.data.page.content).toEqual(doc("kept"));
-    expect((await again.sql`SELECT count(*)::int AS n FROM schema_migrations`)[0].n).toBe(MIGRATIONS.length);
+    expect((await again.db.describe()).length).toBe(TABLES.length);
   });
 
   test("without a built web app next to it, it says so and serves the API only", async () => {
@@ -70,140 +92,53 @@ describe("starting", () => {
     expect((await t.client().get("/health")).status).toBe(200);
   });
 
-  test("two copies started at once on a database that is not migrated both come up, and one of them leads", async () => {
-    await emptyDatabase();
-    // The list of applied migrations is there, empty: the copies race for the migrations only (for the list itself, see the next test).
-    await sql().unsafe("CREATE TABLE schema_migrations (name text PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())");
+  test("two copies started at once on an empty database both come up, and one of them leads", async () => {
+    await resetDatabase();
     const [a, b] = await Promise.all([start({ keepDatabase: true }), start({ keepDatabase: true })]);
     for (const server of [a, b]) {
       expect((await server.client().get("/health")).status).toBe(200);
       expect(server.logEntries().filter((e) => e.level === "error")).toEqual([]);
       expect(server.logEntries().at(-1)).toMatchObject({ msg: "server started", port: server.port });
     }
-    const applied = await a.sql`SELECT name FROM schema_migrations ORDER BY name`;
-    expect(applied.map((row: { name: string }) => row.name)).toEqual(MIGRATIONS);
-    // Each migration ran once, whichever copy got to it first; both say so.
-    const logged = new Set([...a.logEntries(), ...b.logEntries()].filter((e) => e.msg === "migration applied").map((e) => e.name));
-    expect([...logged].sort()).toEqual(MIGRATIONS);
+    const created = (await a.db.describe()).map((table) => table.name).sort();
+    expect(created).toEqual([...TABLES].sort());
+    // Every table was created once across the two copies, under the migration lock.
+    const logged = [...a.logEntries(), ...b.logEntries()].filter((e) => e.msg === "table created").map((e) => e.table as string);
+    expect([...logged].sort()).toEqual([...TABLES].sort());
     const leading = [a, b].filter((server) => server.logEntries().some((e) => e.msg === "leading realtime"));
     expect(leading).toHaveLength(1);
-    expect(await leaseRows(a.sql)).toHaveLength(1);
+    expect(await leaseRows(a.db)).toHaveLength(1);
     // The workspace can be set up on either.
     const { owner } = await b.setupOwner();
     expect((await sameSessionOn(a, owner).get("/me")).status).toBe(200);
   }, 30_000);
-
-  test("two copies started at once on a completely empty database: the database is migrated once, and a copy that lost the race starts when tried again", async () => {
-    // Bug in the server (reported, not pinned as wanted): creating the list of applied migrations is not
-    // covered by the migration lock, so one of the two copies may exit with "startup failed". Both coming up
-    // is what should happen and is accepted here; what is pinned is that the losing copy fails cleanly.
-    await emptyDatabase();
-    const copies = await Promise.all([start({ keepDatabase: true, expectExit: true }), start({ keepDatabase: true, expectExit: true })]);
-    const outcome = (server: TestServer) =>
-      until(
-        async () => {
-          const exited = await exitOf(server, 0);
-          if (exited !== "still running") return { server, up: false, code: exited };
-          const res = await checkedFetch(`${server.base}/api/health`).catch(() => null);
-          await res?.body?.cancel();
-          return res?.ok ? { server, up: true, code: null } : null;
-        },
-        20_000,
-        "the copy to come up or give up",
-      );
-    const outcomes = await Promise.all(copies.map(outcome));
-    expect(outcomes.filter((o) => o.up).length).toBeGreaterThanOrEqual(1);
-    for (const lost of outcomes.filter((o) => !o.up)) {
-      expect(lost.code).toBe(1);
-      expect(lost.server.logEntries().at(-1)).toMatchObject({ level: "error", msg: "startup failed" });
-      const retried = await start({ keepDatabase: true });
-      expect((await retried.client().get("/health")).status).toBe(200);
-    }
-    const applied = await copies[0]!.sql`SELECT name FROM schema_migrations ORDER BY name`;
-    expect(applied.map((row: { name: string }) => row.name)).toEqual(MIGRATIONS);
-    expect(await leaseRows(copies[0]!.sql)).toHaveLength(1);
-  }, 60_000);
 });
 
 describe("DATABASE_URL", () => {
-  test("a postgresql:// URL and an address instead of a host name are understood", async () => {
+  test("a host name, an IP address and ?pool= are understood", async () => {
     const base = await start();
     const { owner } = await base.setupOwner();
     await base.stop();
     const url = new URL(databaseUrl);
-    for (const variant of [databaseUrl.replace(/^postgres:/, "postgresql:"), databaseUrl.replace(`@${url.hostname}`, "@127.0.0.1")]) {
+    const altHost = url.hostname === "127.0.0.1" ? "localhost" : "127.0.0.1";
+    const variants = [
+      databaseUrl.replace(`@${url.hostname}`, `@${altHost}`),
+      `${databaseUrl}${databaseUrl.includes("?") ? "&" : "?"}pool=3`,
+    ];
+    for (const variant of variants) {
       const t = await start({ keepDatabase: true, env: { DATABASE_URL: variant } });
       expect([variant, (await sameSessionOn(t, owner).get("/me")).status]).toEqual([variant, 200]);
       await t.stop();
     }
   });
 
-  /**
-   * A socket directory of the suite's own: connections to `.s.PGSQL.<port>` in
-   * it are passed on, byte for byte, to the address of the test database.
-   */
-  const socketDirectory = async (port: number) => {
-    const dir = mkdtempSync(path.join(tmpdir(), "doc-api-pg-"));
-    const target = new URL(databaseUrl);
-    const targetDir = target.searchParams.get("host");
-    let connections = 0;
-    const server = net.createServer((client) => {
-      connections++;
-      const upstream = targetDir?.startsWith("/")
-        ? net.connect(`${targetDir.replace(/\/+$/, "")}/.s.PGSQL.${target.port || "5432"}`)
-        : net.connect(Number(target.port || "5432"), target.hostname);
-      client.on("error", () => upstream.destroy());
-      upstream.on("error", () => client.destroy());
-      client.on("close", () => upstream.destroy());
-      upstream.on("close", () => client.destroy());
-      client.pipe(upstream);
-      upstream.pipe(client);
-    });
-    await new Promise<void>((resolve) => server.listen(path.join(dir, `.s.PGSQL.${port}`), resolve));
-    return {
-      dir,
-      connections: () => connections,
-      stop: () => {
-        server.close();
-        rmSync(dir, { recursive: true, force: true });
-      },
-    };
-  };
-
-  test("the form ?host=/socket/dir connects through the socket .s.PGSQL.<port> in that directory", async () => {
-    const base = await start();
-    const { owner } = await base.setupOwner();
-    await base.stop();
-    const url = new URL(databaseUrl);
-    const auth = url.username ? `${url.username}${url.password ? `:${url.password}` : ""}@` : "";
-    // Without a port in the URL the socket is the one of port 5432; the host name in the URL is not used.
-    const standard = await socketDirectory(5432);
-    // With a port, that port's socket; a slash at the end of the directory does not matter.
-    const other = await socketDirectory(6543);
-    try {
-      const forms: [string, { connections: () => number }][] = [
-        [`postgres://${auth}localhost${url.pathname}?host=${standard.dir}`, standard],
-        [`postgres://${auth}nowhere.invalid:6543${url.pathname}?host=${other.dir}/`, other],
-      ];
-      for (const [DATABASE_URL, directory] of forms) {
-        const t = await start({ keepDatabase: true, env: { DATABASE_URL } });
-        expect([DATABASE_URL, (await sameSessionOn(t, owner).get("/me")).status]).toEqual([DATABASE_URL, 200]);
-        expect(directory.connections()).toBeGreaterThan(0);
-        expect(t.logEntries().map((e) => e.msg)).toEqual(["leading realtime", "server started"]);
-        await t.stop();
-      }
-    } finally {
-      standard.stop();
-      other.stop();
-    }
-  });
-
   test("a server that cannot reach its database logs why and exits with 1", async () => {
     const url = new URL(databaseUrl);
     const unreachable: [string, string][] = [
-      ["nothing listens there", `postgres://doc:doc@127.0.0.1:1/${url.pathname.slice(1)}`],
+      ["nothing listens there", "database://doc:doc@127.0.0.1:1"],
       ["the password is wrong", databaseUrl.replace(`:${url.password}@`, ":not-the-password@")],
-      ["the database does not exist", databaseUrl.replace(url.pathname, "/doc_test_no_such_database")],
+      ["the database does not exist", databaseUrl.replace(`//${url.username}:`, "//doc_test_no_such_database:")],
+      ["a postgres URL is refused", "postgres://doc:doc@127.0.0.1:5432/doc"],
     ];
     for (const [label, DATABASE_URL] of unreachable) {
       const t = await start({ keepDatabase: true, expectExit: true, env: { DATABASE_URL } });
@@ -224,15 +159,15 @@ describe("stopping", () => {
       const idle = await connect(owner);
       await join(editor, page.id, 0);
       await sendSteps(editor, page.id, 0, [insertText(6, "!")]);
-      expect(await leaseRows(t.sql)).toHaveLength(1);
+      expect(await leaseRows(t.db)).toHaveLength(1);
 
       const code = await t.stop(signal);
       expect(code).toBe(0);
       expect(await editor.closed).toEqual({ code: 1001, reason: "server shutting down" });
       expect(await idle.closed).toEqual({ code: 1001, reason: "server shutting down" });
       // Well inside the two seconds a save normally waits: only the shutdown can have stored this.
-      expect(await storedPage(t.sql, page.id)).toMatchObject({ doc_version: 1, content: doc("hello!") });
-      expect(await leaseRows(t.sql)).toEqual([]);
+      expect(await storedPage(t.db, page.id)).toMatchObject({ doc_version: 1, content: doc("hello!") });
+      expect(await leaseRows(t.db)).toEqual([]);
       expect(t.logEntries().at(-1)).toEqual({ t: expect.stringMatching(ISO), level: "info", msg: "shutting down", signal });
       expect(t.logEntries().filter((e) => e.level !== "info")).toEqual([]);
       expect(await checkedFetch(`${t.base}/api/health`).then(() => "answered", () => "refused")).toBe("refused");
@@ -243,19 +178,24 @@ describe("stopping", () => {
     const t = await start();
     const { owner, spaceId } = await t.setupOwner();
     const page = await createPage(owner, spaceId, doc("hello"));
-    // Every save of this page takes a second.
-    await t.sql.unsafe(`CREATE FUNCTION slow_page_save() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_sleep(1); RETURN NEW; END $$`);
-    await t.sql.unsafe(`CREATE TRIGGER slow_page_save BEFORE UPDATE OF content ON pages FOR EACH ROW WHEN (NEW.id = '${page.id}') EXECUTE FUNCTION slow_page_save()`);
     const editor = await connect(owner);
     await join(editor, page.id, 0);
-    // A content replacement starts a save; while it runs the editor types, and then the signal comes.
-    const replacing = owner.post(`/pages/${page.id}/content`, { content: doc("replaced") });
-    await editor.nextOf("steps", { version: 1 });
-    await sendSteps(editor, page.id, 1, [insertText(9, "!")]);
-    expect((await storedPage(t.sql, page.id))!.doc_version).toBe(0);
-    expect(await t.stop("SIGTERM")).toBe(0);
-    expect(await storedPage(t.sql, page.id)).toMatchObject({ doc_version: 2, content: doc("replaced!") });
-    expect((await replacing).status).toBe(200);
+    // Hold the database write lock so the replacement's save blocks while the editor types and SIGTERM arrives.
+    const unlock = await hold(t.db);
+    try {
+      const replacing = owner.post(`/pages/${page.id}/content`, { content: doc("replaced") });
+      await editor.nextOf("steps", { version: 1 });
+      await sendSteps(editor, page.id, 1, [insertText(9, "!")]);
+      expect((await storedPage(t.db, page.id))!.doc_version).toBe(0);
+      const stopping = t.stop("SIGTERM");
+      await until(() => t.logEntries().some((e) => e.msg === "shutting down"));
+      await unlock();
+      expect(await stopping).toBe(0);
+      expect((await replacing).status).toBe(200);
+    } finally {
+      await unlock();
+    }
+    expect(await storedPage(t.db, page.id)).toMatchObject({ doc_version: 2, content: doc("replaced!") });
     expect(t.logEntries().filter((e) => e.level !== "info")).toEqual([]);
   });
 
@@ -263,11 +203,11 @@ describe("stopping", () => {
     const t = await start();
     const { owner, spaceId } = await t.setupOwner();
     const page = await createPage(owner, spaceId, doc("hello"));
-    // The page's row is held, so replacing its content waits in the middle of its save.
-    const unlock = await hold(t.sql, `SELECT id FROM pages WHERE id = '${page.id}' FOR UPDATE`);
+    // The database write lock is held, so replacing the page's content waits in the middle of its save.
+    const unlock = await hold(t.db);
     try {
       const replacing = owner.post(`/pages/${page.id}/content`, { content: doc("replaced") });
-      await untilBlocked(t.sql);
+      await Bun.sleep(250);
       const stopping = t.stop("SIGTERM");
       await until(() => t.logEntries().some((e) => e.msg === "shutting down"));
       // It no longer leads, and waits.
@@ -281,8 +221,8 @@ describe("stopping", () => {
     } finally {
       await unlock();
     }
-    expect(await storedPage(t.sql, page.id)).toMatchObject({ doc_version: 1, content: doc("replaced") });
-    expect(await leaseRows(t.sql)).toEqual([]);
+    expect(await storedPage(t.db, page.id)).toMatchObject({ doc_version: 1, content: doc("replaced") });
+    expect(await leaseRows(t.db)).toEqual([]);
   });
 });
 
@@ -342,8 +282,8 @@ describe("configuration", () => {
       const client = server.client({ ip: "203.0.113.7" });
       const login = await client.post("/auth/login", { email: "owner@example.com", password: "owner-password" });
       expect(login.status).toBe(200);
-      const [row] = await server.sql`SELECT ip FROM sessions ORDER BY created_at DESC LIMIT 1`;
-      return row.ip as string;
+      const row = await selectOne(Query.table("sessions").orderBy(col("created_at").desc()).columns(["ip"]), server.db);
+      return row!.ip as string;
     };
     // Not trusted: the address is the one the connection came from, this machine's.
     const local = ["127.0.0.1", "::1", "::ffff:127.0.0.1"];
@@ -416,6 +356,6 @@ describe("the request log", () => {
     expect((await off.client().get("/setup")).status).toBe(200);
     expect((await off.client().get("/no-such-endpoint")).status).toBe(404);
     expect(off.logEntries().filter((e) => "method" in e)).toEqual([]);
-    expect(off.logEntries().map((e) => e.msg)).toEqual([...MIGRATIONS.map(() => "migration applied"), "leading realtime", "server started"]);
+    expect(off.logEntries().map((e) => e.msg)).toEqual([...TABLES.map(() => "table created"), "leading realtime", "server started"]);
   });
 });

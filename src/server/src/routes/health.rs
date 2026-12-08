@@ -2,12 +2,12 @@
 
 use serde_json::json;
 
-use crate::db::db;
+use crate::db::{client, DbError};
+use crate::handler;
 use crate::http::{public_get, Ctx, Reply, Result, Route};
-use crate::{handler, sql};
 
 async fn health(_ctx: &mut Ctx) -> Result<Reply> {
-    db().execute(sql!("SELECT 1")).await?;
+    client().ping().await.map_err(DbError::from)?;
     Ok(json!({ "ok": true }).into())
 }
 

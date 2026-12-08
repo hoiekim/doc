@@ -1,24 +1,25 @@
 //! Full-text search over pages.
 
+use std::collections::HashSet;
 use std::sync::OnceLock;
 
+use hoie_database_client::{coalesce, col, greatest, Expr, KeyRange, Query};
 use regex::Regex;
 use serde_json::{Map, Value};
 use unicode_normalization::UnicodeNormalization;
 
-use crate::db::{db, Sql};
+use crate::db::{self, db, Cell, Row};
 use crate::http::Result;
 use crate::jsutil::{escape_html, js_trim, take_chars, utf16_len};
 use crate::pages::{to_tree_item, tree_columns};
 use crate::spaces::space_ref_json;
-use crate::sql;
 use crate::validate::JS_SPACE;
 
 const MAX_WORDS: usize = 8;
 const WINDOW: usize = 200;
 const MAX_QUERY: usize = 200;
 
-/// Search words: letters and digits only (so they are inert in tsquery syntax), lower-cased.
+/// Search words: letters and digits only, lower-cased and NFKC-normalised.
 pub fn search_words(query: &str) -> Vec<String> {
     static SPLIT: OnceLock<Regex> = OnceLock::new();
     let split = SPLIT.get_or_init(|| Regex::new(r"[^\p{L}\p{N}]+").expect("word pattern"));
@@ -35,14 +36,6 @@ pub fn search_words(query: &str) -> Vec<String> {
     }
     words.truncate(MAX_WORDS);
     words
-}
-
-/// Prefix query over every word: `w1:* & w2:*`, or `None` when there are no words.
-pub fn prefix_ts_query(words: &[String]) -> Option<String> {
-    if words.is_empty() {
-        return None;
-    }
-    Some(words.iter().map(|w| format!("{w}:*")).collect::<Vec<_>>().join(" & "))
 }
 
 /// Escapes the characters `LIKE` gives meaning to, so a value matches literally.
@@ -142,11 +135,19 @@ pub fn highlight(text: Option<&str>, words: &[String], raw_query: &str) -> Strin
 
 pub struct SearchOptions {
     pub query: String,
-    /// SQL condition restricting which pages (aliased `p`) may match.
-    pub scope: Sql,
+    /// Condition restricting which pages (aliased `p`) may match.
+    pub scope: Expr,
     pub title_only: bool,
     pub limit: i64,
     pub offset: i64,
+}
+
+fn row_rank(row: &Row) -> f64 {
+    match row.cell("rank") {
+        Cell::Float(f) => *f,
+        Cell::Int(i) => *i as f64,
+        _ => 0.0,
+    }
 }
 
 /// Full-text prefix search over titles and text, with a substring fallback so
@@ -158,55 +159,122 @@ pub async fn search_pages(options: SearchOptions) -> Result<Vec<Map<String, Valu
     if raw.is_empty() {
         return Ok(Vec::new());
     }
-    let tsquery = prefix_ts_query(&words);
     let lower = raw.to_lowercase();
     let like = format!("%{}%", escape_like(&lower));
     let first = words.first().cloned().unwrap_or_else(|| lower.clone());
-    let vector = Sql::raw(if options.title_only { "to_tsvector('simple', coalesce(p.title, ''))" } else { "p.search" });
-    let snippet = if options.title_only {
-        Sql::raw("p.title")
-    } else {
-        sql!("substring(p.text_content FROM greatest(1, strpos(lower(p.text_content), {}) - 100) FOR 400)", &first)
+    let snippet_expr = |needle: &str| {
+        if options.title_only {
+            col("p.title")
+        } else {
+            col("p.text_content").substr(greatest([Expr::from(1i64), col("p.text_content").lower().strpos(db::text(needle)) - 100]), 400)
+        }
     };
-    let mut rows = db()
-        .query(sql!(
-            "SELECT {}, p.updated_at, {} AS space, {} AS snippet
-             FROM pages p JOIN spaces s ON s.id = p.space_id
-             LEFT JOIN LATERAL (SELECT CASE WHEN {}::text IS NULL THEN NULL ELSE to_tsquery('simple', {}) END AS q) query ON true
-             WHERE p.deleted_at IS NULL AND {}
-               AND ((query.q IS NOT NULL AND {} @@ query.q) OR lower(coalesce(p.title, '')) LIKE {})
-             ORDER BY lower(coalesce(p.title, '')) = {} DESC,
-               coalesce(ts_rank({}, query.q), 0) DESC, p.updated_at DESC, p.id
-             LIMIT {} OFFSET {}",
-            tree_columns(),
-            space_ref_json("s"),
-            snippet,
-            tsquery.clone(),
-            tsquery,
-            &options.scope,
-            &vector,
-            &like,
-            &lower,
-            &vector,
-            options.limit,
-            options.offset
-        ))
+    let exact_title = || coalesce([col("p.title"), Expr::from("")]).lower().eq(db::text(&lower));
+    let offset = options.offset.max(0) as usize;
+    let limit = options.limit.max(0) as usize;
+    let fetch_limit = (offset + limit) as u64;
+
+    let fts_rows = if !words.is_empty() {
+        let index = if options.title_only { "pages_title_search" } else { "pages_search" };
+        let fts_query = words.join(" ");
+        db().query(
+            tree_columns(
+                Query::table("pages")
+                    .alias("p")
+                    .search(index, std::iter::empty::<Expr>(), db::text(&fts_query))
+                    .match_prefix()
+                    .join(Query::table("spaces").alias("s").key([col("p.space_id")]))
+                    .filter(col("p.deleted_at").is_null())
+                    .filter(options.scope.clone()),
+            )
+            .select("updated_at", col("p.updated_at"))
+            .select("space", space_ref_json("s"))
+            .select("snippet", snippet_expr(&first))
+            .select("exact_title", exact_title())
+            .select("rank", Expr::Rank)
+            .order_by(exact_title().desc())
+            .order_by(Expr::Rank.desc())
+            .order_by(col("p.updated_at").desc())
+            .order_by(col("p.id"))
+            .limit(fetch_limit),
+        )
+        .await?
+    } else {
+        Vec::new()
+    };
+
+    let title_rows = db()
+        .query(
+            tree_columns(
+                Query::table("pages")
+                    .alias("p")
+                    .index("pages_updated_idx", KeyRange::all())
+                    .join(Query::table("spaces").alias("s").key([col("p.space_id")]))
+                    .filter(options.scope.clone())
+                    .filter(coalesce([col("p.title"), Expr::from("")]).lower().like(db::text(&like))),
+            )
+            .select("updated_at", col("p.updated_at"))
+            .select("space", space_ref_json("s"))
+            .select("snippet", snippet_expr(&first))
+            .select("exact_title", exact_title())
+            .order_by(exact_title().desc())
+            .order_by(col("p.updated_at").desc())
+            .order_by(col("p.id"))
+            .limit(fetch_limit),
+        )
         .await?;
+
+    struct Hit {
+        row: Row,
+        exact: bool,
+        rank: f64,
+        updated_at: i64,
+        id: String,
+    }
+    let mut hits: Vec<Hit> = Vec::with_capacity(fts_rows.len() + title_rows.len());
+    let mut seen: HashSet<String> = HashSet::new();
+    for row in fts_rows {
+        let id = row.str("id");
+        if seen.insert(id.clone()) {
+            let exact = row.bool("exact_title");
+            let rank = row_rank(&row);
+            let updated_at = row.opt_micros("updated_at").unwrap_or_default();
+            hits.push(Hit { row, exact, rank, updated_at, id });
+        }
+    }
+    for row in title_rows {
+        let id = row.str("id");
+        if seen.insert(id.clone()) {
+            let exact = row.bool("exact_title");
+            let updated_at = row.opt_micros("updated_at").unwrap_or_default();
+            hits.push(Hit { row, exact, rank: 0.0, updated_at, id });
+        }
+    }
+    hits.sort_by(|a, b| {
+        b.exact
+            .cmp(&a.exact)
+            .then_with(|| b.rank.total_cmp(&a.rank))
+            .then_with(|| b.updated_at.cmp(&a.updated_at))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    let mut rows: Vec<Row> = hits.into_iter().skip(offset).take(limit).map(|h| h.row).collect();
+
     if rows.is_empty() && !options.title_only && options.offset == 0 {
         rows = db()
-            .query(sql!(
-                "SELECT {}, p.updated_at, {} AS space,
-                   substring(p.text_content FROM greatest(1, strpos(lower(p.text_content), {}) - 100) FOR 400) AS snippet
-                 FROM pages p JOIN spaces s ON s.id = p.space_id
-                 WHERE p.deleted_at IS NULL AND {} AND p.text_content ILIKE {}
-                 ORDER BY p.updated_at DESC, p.id LIMIT {}",
-                tree_columns(),
-                space_ref_json("s"),
-                &lower,
-                &options.scope,
-                &like,
-                options.limit.min(20)
-            ))
+            .query(
+                tree_columns(
+                    Query::table("pages")
+                        .alias("p")
+                        .index("pages_updated_idx", KeyRange::all())
+                        .join(Query::table("spaces").alias("s").key([col("p.space_id")]))
+                        .filter(options.scope)
+                        .filter(col("p.text_content").lower().like(db::text(&like))),
+                )
+                .select("updated_at", col("p.updated_at"))
+                .select("space", space_ref_json("s"))
+                .select("snippet", snippet_expr(&lower))
+                .limit(options.limit.min(20) as u64),
+            )
             .await?;
     }
     let marker = Highlighter::new(&words, &raw);
@@ -249,8 +317,6 @@ mod tests {
         assert_eq!(search_words("ｆｕｌｌ width"), words(&["full", "width"]));
         assert_eq!(search_words("a b c d e f g h i j").len(), 8);
         assert_eq!(search_words("  ..  "), Vec::<String>::new());
-        assert_eq!(prefix_ts_query(&words(&["a", "b"])).as_deref(), Some("a:* & b:*"));
-        assert_eq!(prefix_ts_query(&[]), None);
     }
 
     #[test]

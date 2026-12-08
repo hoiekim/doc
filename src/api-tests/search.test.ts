@@ -1,3 +1,4 @@
+import { Update } from "@hoie/database-client";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { doc, startServer, type Client, type TestServer } from "./harness";
 import {
@@ -237,7 +238,7 @@ describe("GET /search", () => {
     const own = await island();
     const make = async (title: string, body: string, updatedAt: string) => {
       const created = await createPage(owner, { spaceId: own.id, title, content: doc(body) });
-      await t.sql`UPDATE pages SET updated_at = ${updatedAt}::timestamptz WHERE id = ${created.id}`;
+      await t.db.update(Update.table("pages").key([created.id]).set("updated_at", new Date(updatedAt)));
       return created;
     };
     await make("Pelican notes", "pelican pelican pelican pelican", "2025-01-05T00:00:00Z");
@@ -263,7 +264,7 @@ describe("GET /search", () => {
     const own = await island();
     for (let i = 0; i < 52; i++) {
       const created = await createPage(owner, { spaceId: own.id, title: `Heron ${String(i).padStart(2, "0")}` });
-      await t.sql`UPDATE pages SET updated_at = '2025-02-01T00:00:00Z'::timestamptz + make_interval(mins => ${i}) WHERE id = ${created.id}`;
+      await t.db.update(Update.table("pages").key([created.id]).set("updated_at", new Date(Date.parse("2025-02-01T00:00:00Z") + i * 60_000)));
     }
     const q = async (extra: string) => (await search(anna.client, "heron", `&spaceId=${own.id}${extra}`)).map((r) => Number(r.title.slice(6)));
     const newestFirst = Array.from({ length: 52 }, (_, i) => 51 - i);
@@ -381,7 +382,7 @@ describe("GET /search/suggest", () => {
     const own = await island();
     const make = async (title: string | null, updatedAt: string, spaceId = own.id) => {
       const created = await createPage(owner, { spaceId, title });
-      await t.sql`UPDATE pages SET updated_at = ${updatedAt}::timestamptz WHERE id = ${created.id}`;
+      await t.db.update(Update.table("pages").key([created.id]).set("updated_at", new Date(updatedAt)));
       return created;
     };
     const inner = await make("An otter story", "2025-03-05T00:00:00Z");

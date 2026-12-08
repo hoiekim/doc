@@ -1,5 +1,6 @@
+import { Query, col, count } from "@hoie/database-client";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { startServer, type Client, type TestServer } from "./harness";
+import { selectOne, startServer, type Client, type TestServer } from "./harness";
 import { addProperty, addRow, createBase, expectError, expectInvalid, getRow, ok, updateRow } from "./harness/base-fixtures";
 
 /**
@@ -122,21 +123,25 @@ describe("text and longText cells", () => {
     }
   });
 
-  test("a NUL character or a lone surrogate in a text makes the request fail", async () => {
+  test("a NUL character is kept and a lone surrogate becomes U+FFFD", async () => {
     const base = await createBase(owner, spaceId);
     const text = await addProperty(owner, base.id, "T", "text");
     const url = await addProperty(owner, base.id, "U", "url");
     const send = async (cells: string) => {
       const res = await owner.raw("POST", `/bases/${base.id}/rows`, { body: `{"cells":${cells}}`, headers: { "Content-Type": "application/json" } });
-      return { status: res.status, body: await res.json() };
+      return { status: res.status, body: (await res.json()) as any };
     };
-    const failed = { status: 500, body: { error: { code: "internal_error", message: "Something went wrong" } } };
-    // Accident: the database refuses these strings in JSON, and the error is not turned into a 400.
-    expect(await send(`{"${text.id}":"a\\u0000b"}`)).toEqual(failed);
-    expect(await send(`{"${url.id}":"a\\u0000b"}`)).toEqual(failed);
-    expect(await send(`{"${text.id}":"a\\ud83db"}`)).toEqual(failed);
-    const [{ count }] = await t.sql`SELECT count(*)::int AS count FROM base_rows WHERE page_id = ${base.id}`;
-    expect(count).toBe(1);
+    const nulText = await send(`{"${text.id}":"a\\u0000b"}`);
+    expect(nulText.status).toBe(200);
+    expect(nulText.body.data.cells).toEqual({ [text.id]: "a\u0000b" });
+    const nulUrl = await send(`{"${url.id}":"a\\u0000b"}`);
+    expect(nulUrl.status).toBe(200);
+    expect(nulUrl.body.data.cells).toEqual({ [url.id]: "a\u0000b" });
+    const surrogate = await send(`{"${text.id}":"a\\ud83db"}`);
+    expect(surrogate.status).toBe(200);
+    expect(surrogate.body.data.cells).toEqual({ [text.id]: "a\ufffdb" });
+    const { count: n } = (await selectOne(Query.table("base_rows").filter(col("page_id").eq(base.id)).select("count", count())))!;
+    expect(n).toBe(4);
   });
 });
 
@@ -775,7 +780,7 @@ describe("cells of every type", () => {
     expect((await addRow(owner, base.id, nulls)).cells).toEqual({});
     const row = await addRow(owner, base.id, values);
     expect(row.cells).toEqual(values);
-    const [stored] = await t.sql`SELECT cells FROM base_rows WHERE id = ${row.id}`;
+    const stored = (await selectOne(Query.table("base_rows").key([row.id]).columns(["cells"])))!;
     expect(stored.cells).toEqual(values);
     // One at a time, then all at once.
     const first = properties[0]!;

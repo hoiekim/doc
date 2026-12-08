@@ -12,7 +12,9 @@ use crate::common::editor::model::{children, marks, node_type};
 use crate::common::editor::sanitize::sanitize_node;
 use crate::jsutil::utf16_len;
 
-const MAX_DEPTH: usize = 100;
+/// Keeps stored documents (2 JSON levels per node, plus marks/attrs at the leaf)
+/// within hoie-database's 100-level JSON nesting limit.
+const MAX_DEPTH: usize = 46;
 const MAX_NODES: usize = 200_000;
 
 /// Names every JavaScript object answers `in` for. They pass as known types,

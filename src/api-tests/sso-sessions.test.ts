@@ -1,5 +1,6 @@
+import { Query, Update, col, minutes, now } from "@hoie/database-client";
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
-import { connect, startServer, type Client, type TestServer } from "./harness";
+import { connect, select, selectOne, startServer, type Client, type TestServer } from "./harness";
 import { answers, logged, sessionRow, sha256Hex, signIn, signingKey, startFakeProvider, withBadSignature, type Person, type SignInOptions } from "./harness/oidc";
 
 /*
@@ -28,11 +29,12 @@ const person = (changes: Partial<Person> = {}): Person => {
 };
 
 const enter = (who: Person, options: SignInOptions = {}) => signIn(t.base, idp, who, options);
-const userBySub = async (sub: string): Promise<Record<string, any> | undefined> => (await t.sql`SELECT * FROM users WHERE auth_sub = ${sub}`)[0];
+const userBySub = async (sub: string): Promise<Record<string, any> | undefined> =>
+  selectOne(Query.table("users").filter(col("auth_sub").eq(sub)));
 
 /** Makes the session's re-check due `minutesAgo` minutes ago. */
 const due = (client: Client, minutesAgo: number) =>
-  t.sql`UPDATE sessions SET auth_recheck_at = now() - make_interval(mins => ${minutesAgo}) WHERE token_hash = ${sha256Hex(client.cookie!)}`;
+  t.db.update(Update.table("sessions").filter(col("token_hash").eq(sha256Hex(client.cookie!))).set("auth_recheck_at", now().sub(minutes(minutesAgo))));
 
 const refreshes = () => idp.seen("token").filter((request) => request.form.get("grant_type") === "refresh_token");
 
@@ -68,7 +70,7 @@ describe("re-checking a session with the provider", () => {
   test("once due, asks the provider with the session's refresh token, applies its answer, and waits another 10 minutes", async () => {
     const who = person({ role: "member", email: "recheck@example.com" });
     const { client } = await enter(who);
-    const session = (await sessionRow(t.sql, client))!;
+    const session = (await sessionRow(t.db, client))!;
     await due(client, 1);
     // What the provider knows has changed since sign-in.
     who.role = "admin";
@@ -90,7 +92,7 @@ describe("re-checking a session with the provider", () => {
     expect(Object.fromEntries(asked[0]!.form)).toEqual({ grant_type: "refresh_token", refresh_token: session.auth_refresh_token });
     expect(asked[0]!.basic).toEqual({ id: "doc", secret: "s3cret", raw: "doc:s3cret" });
 
-    const now = (await sessionRow(t.sql, client))!;
+    const now = (await sessionRow(t.db, client))!;
     const recheckAt = new Date(now.auth_recheck_at).getTime();
     expect(recheckAt).toBeGreaterThanOrEqual(before + 600_000);
     expect(recheckAt).toBeLessThanOrEqual(after + 600_000);
@@ -103,17 +105,17 @@ describe("re-checking a session with the provider", () => {
 
   test("stores the refresh token the provider rotated to, and uses it at the next re-check", async () => {
     const { client } = await enter(person());
-    const first = (await sessionRow(t.sql, client))!.auth_refresh_token;
+    const first = (await sessionRow(t.db, client))!.auth_refresh_token;
     idp.rotateRefreshTokens = true;
     await due(client, 1);
     expect((await client.get("/me")).status).toBe(200);
-    const second = (await sessionRow(t.sql, client))!.auth_refresh_token;
+    const second = (await sessionRow(t.db, client))!.auth_refresh_token;
     expect(second).not.toBe(first);
     expect(idp.refreshTokens.has(second)).toBe(true);
     await due(client, 1);
     expect((await client.get("/me")).status).toBe(200);
     expect(refreshes().at(-1)!.form.get("refresh_token")).toBe(second);
-    expect((await sessionRow(t.sql, client))!.auth_refresh_token).not.toBe(second);
+    expect((await sessionRow(t.db, client))!.auth_refresh_token).not.toBe(second);
   });
 
   test("makes an unknown role a member, and runs whatever the endpoint asked for", async () => {
@@ -131,7 +133,7 @@ describe("re-checking a session with the provider", () => {
   test("ends the session when the provider refuses the refresh token, and closes its sockets", async () => {
     const who = person();
     const { client } = await enter(who);
-    const session = (await sessionRow(t.sql, client))!;
+    const session = (await sessionRow(t.db, client))!;
     const socket = await connect(client);
     // Revoked at the provider.
     idp.refreshTokens.delete(session.auth_refresh_token);
@@ -140,7 +142,7 @@ describe("re-checking a session with the provider", () => {
     expect(res.status).toBe(401);
     expect(res.body).toEqual(UNAUTHORIZED as never);
     expect(res.headers.getSetCookie()).toEqual([]);
-    expect(await sessionRow(t.sql, client)).toBeUndefined();
+    expect(await sessionRow(t.db, client)).toBeUndefined();
     expect(await socket.closed).toEqual({ code: 4001, reason: "signed out" });
     // The account is not deactivated: the provider refuses the person itself.
     expect((await userBySub(who.sub))!.deactivated_at).toBeNull();
@@ -153,7 +155,7 @@ describe("re-checking a session with the provider", () => {
     await due(client, 0);
     const count = idp.count("token");
     expect((await client.get("/me")).status).toBe(401);
-    expect(await sessionRow(t.sql, client)).toBeUndefined();
+    expect(await sessionRow(t.db, client)).toBeUndefined();
     expect(idp.count("token")).toBe(count);
   });
 
@@ -166,7 +168,7 @@ describe("re-checking a session with the provider", () => {
         headers: { "Content-Type": "application/json" },
       });
     expect((await client.get("/me")).status).toBe(401);
-    expect(await sessionRow(t.sql, client)).toBeUndefined();
+    expect(await sessionRow(t.db, client)).toBeUndefined();
     expect((await userBySub(who.sub))!.role).toBe("member");
   });
 
@@ -201,7 +203,7 @@ describe("re-checking a session with the provider", () => {
       const who = person({ role: "member" });
       const { client } = await enter(who);
       await due(client, 30);
-      const dueAt = (await sessionRow(t.sql, client))!.auth_recheck_at;
+      const dueAt = (await sessionRow(t.db, client))!.auth_recheck_at;
       who.role = "admin";
       breakIt(who);
       const mark = t.logs.length;
@@ -217,7 +219,7 @@ describe("re-checking a session with the provider", () => {
       expect((await client.get("/spaces")).status).toBe(200);
       expect(refreshes()).toHaveLength(down ? count : count + 1);
       // The re-check stays due.
-      expect((await sessionRow(t.sql, client))!.auth_recheck_at).toEqual(dueAt);
+      expect((await sessionRow(t.db, client))!.auth_recheck_at).toEqual(dueAt);
     });
 
     test("a session is served up to an hour past its re-check", async () => {
@@ -237,7 +239,7 @@ describe("re-checking a session with the provider", () => {
       expect(res.body).toEqual(UNAUTHORIZED as never);
       // It asked one last time.
       expect(refreshes()).toHaveLength(count + 1);
-      expect(await sessionRow(t.sql, client)).toBeUndefined();
+      expect(await sessionRow(t.db, client)).toBeUndefined();
     });
 
     test("a session that passes the hour during the minute it is not asking ends too, without asking", async () => {
@@ -250,7 +252,7 @@ describe("re-checking a session with the provider", () => {
       await due(client, 61);
       expect((await client.get("/me")).status).toBe(401);
       expect(refreshes()).toHaveLength(count + 1);
-      expect(await sessionRow(t.sql, client)).toBeUndefined();
+      expect(await sessionRow(t.db, client)).toBeUndefined();
     });
   });
 
@@ -274,7 +276,7 @@ describe("re-checking a session with the provider", () => {
 
   test("requests that arrive together while the provider refuses are all turned away after one question", async () => {
     const { client } = await enter(person());
-    idp.refreshTokens.delete((await sessionRow(t.sql, client))!.auth_refresh_token);
+    idp.refreshTokens.delete((await sessionRow(t.db, client))!.auth_refresh_token);
     await due(client, 1);
     const count = refreshes().length;
     const release = idp.hold("token");
@@ -293,7 +295,7 @@ describe("POST /auth/events", () => {
     const user = (await userBySub(sub))!;
     // Ended, not deactivated or deleted: the provider refuses their sign-in itself.
     expect(user.deactivated_at).toBeNull();
-    expect(await t.sql`SELECT 1 FROM sessions WHERE user_id = ${user.id}`).toHaveLength(0);
+    expect(await select(Query.table("sessions").filter(col("user_id").eq(user.id)).columns(["id"]))).toHaveLength(0);
   };
 
   test("session.ended ends the sessions started from that provider session, and closes their sockets", async () => {
@@ -595,13 +597,13 @@ describe("events on a server that has not fetched the provider's keys yet", () =
 describe("POST /auth/logout", () => {
   test("of a session started through the provider ends it, revokes its refresh token, and says where to end the provider's session", async () => {
     const { client } = await enter(person());
-    const session = (await sessionRow(t.sql, client))!;
+    const session = (await sessionRow(t.db, client))!;
     const revocations = idp.count("revocation");
     const res = await client.post("/auth/logout");
     expect(res.status).toBe(200);
     expect(res.body).toEqual({ data: { logoutUrl: "https://auth.example.test/logout?client_id=doc&post_logout_redirect_uri=http%3A%2F%2Fdoc.test%2F" } });
     expect(res.headers.getSetCookie()).toEqual(["session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0"]);
-    expect(await t.sql`SELECT 1 FROM sessions WHERE id = ${session.id}`).toHaveLength(0);
+    expect(await select(Query.table("sessions").key([session.id]).columns(["id"]))).toHaveLength(0);
     // The revocation goes out in the background.
     const request = (await idp.waitFor("revocation", revocations + 1)).at(-1)!;
     expect(request.method).toBe("POST");
@@ -622,7 +624,7 @@ describe("POST /auth/logout", () => {
     });
     // The next sign-out's revocation is the next one the provider sees.
     const withToken = await enter(person());
-    const token = (await sessionRow(t.sql, withToken.client))!.auth_refresh_token;
+    const token = (await sessionRow(t.db, withToken.client))!.auth_refresh_token;
     await withToken.client.post("/auth/logout");
     const seen = await idp.waitFor("revocation", revocations + 1);
     expect(seen.slice(revocations).map((request) => request.form.get("token"))).toEqual([token]);
@@ -717,7 +719,7 @@ describe("POST /auth/logout", () => {
     test("a server that cannot reach the provider at sign-out still ends the session, and names no address", async () => {
       // Signed in through the main server; signed out on a copy that has never reached the provider.
       const { client } = await enter(person());
-      const session = (await sessionRow(t.sql, client))!;
+      const session = (await sessionRow(t.db, client))!;
       await withServer(async (server) => {
         other.down();
         const there = server.client();
@@ -729,7 +731,7 @@ describe("POST /auth/logout", () => {
         await logged(server, { level: "warn", msg: "the provider's sign-out address is unavailable", error: "auth is unreachable" }, mark);
         await logged(server, { level: "warn", msg: "revoking a refresh token failed", error: "auth is unreachable" }, mark);
       });
-      expect(await t.sql`SELECT 1 FROM sessions WHERE id = ${session.id}`).toHaveLength(0);
+      expect(await select(Query.table("sessions").key([session.id]).columns(["id"]))).toHaveLength(0);
       expect((await client.get("/me")).status).toBe(401);
     });
   });
@@ -744,7 +746,7 @@ describe("members linked to the provider", () => {
     expect((await alice.post("/members/deactivate", { userId: id })).body).toEqual({ data: {} });
     expect(await socket.closed).toEqual({ code: 4001, reason: "signed out" });
     expect((await client.get("/me")).status).toBe(401);
-    expect(await t.sql`SELECT 1 FROM sessions WHERE user_id = ${id}`).toHaveLength(0);
+    expect(await select(Query.table("sessions").filter(col("user_id").eq(id)).columns(["id"]))).toHaveLength(0);
     const refused = await enter(who);
     expect(refused.location).toBe("/login?sso_error=deactivated");
     expect(refused.client.cookie).toBeNull();

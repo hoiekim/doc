@@ -1,15 +1,16 @@
 //! `/pages/:id/watch` and `/spaces/:id/watch`.
 
+use hoie_database_client::{Delete, Insert, KeyRange, Query};
 use serde_json::json;
 
 use crate::common::ids::is_uuid;
 use crate::db::db;
+use crate::handler;
 use crate::http::{bad_request, empty, get, not_found, post, read_json, Ctx, Reply, Result, Route};
 use crate::notifications::watch_page;
 use crate::pages::{require_page, PageOptions};
 use crate::permissions::require_space_role;
 use crate::validate::input;
-use crate::{handler, sql};
 
 const PLAIN: PageOptions = PageOptions { with_content: false, allow_deleted: false };
 
@@ -27,7 +28,14 @@ fn space_id_param(ctx: &Ctx) -> Result<String> {
 
 async fn page_state(ctx: &mut Ctx) -> Result<Reply> {
     let page_id = require_page(ctx.user(), ctx.param("id"), "reader", PLAIN).await?.id();
-    let row = db().first(sql!("SELECT 1 AS one FROM watchers WHERE user_id = {} AND page_id = {}", &ctx.user().id, &page_id)).await?;
+    let row = db()
+        .first(
+            Query::table("watchers")
+                .index("watchers_page_key", KeyRange::eq([ctx.user().id.as_str(), page_id.as_str()]))
+                .select("one", 1)
+                .limit(1),
+        )
+        .await?;
     Ok(json!({ "watching": row.is_some() }).into())
 }
 
@@ -37,7 +45,7 @@ async fn page_set(ctx: &mut Ctx) -> Result<Reply> {
     if watching_flag(ctx).await? {
         watch_page(&page_id, std::slice::from_ref(&user_id)).await?;
     } else {
-        db().execute(sql!("DELETE FROM watchers WHERE user_id = {} AND page_id = {}", &user_id, &page_id)).await?;
+        db().delete(Delete::from("watchers").index("watchers_page_key", KeyRange::eq([user_id.as_str(), page_id.as_str()]))).await?;
     }
     empty()
 }
@@ -45,7 +53,14 @@ async fn page_set(ctx: &mut Ctx) -> Result<Reply> {
 async fn space_state(ctx: &mut Ctx) -> Result<Reply> {
     let space_id = space_id_param(ctx)?;
     require_space_role(ctx.user(), &space_id, "reader").await?;
-    let row = db().first(sql!("SELECT 1 AS one FROM watchers WHERE user_id = {} AND space_id = {}", &ctx.user().id, &space_id)).await?;
+    let row = db()
+        .first(
+            Query::table("watchers")
+                .index("watchers_space_key", KeyRange::eq([ctx.user().id.as_str(), space_id.as_str()]))
+                .select("one", 1)
+                .limit(1),
+        )
+        .await?;
     Ok(json!({ "watching": row.is_some() }).into())
 }
 
@@ -54,15 +69,15 @@ async fn space_set(ctx: &mut Ctx) -> Result<Reply> {
     let space_id = space_id_param(ctx)?;
     require_space_role(ctx.user(), &space_id, "reader").await?;
     if watching_flag(ctx).await? {
-        db().execute(sql!(
-            "INSERT INTO watchers (user_id, space_id) VALUES ({}, {})
-             ON CONFLICT (user_id, space_id) WHERE space_id IS NOT NULL DO NOTHING",
-            &user_id,
-            &space_id
-        ))
+        db().insert(
+            Insert::into("watchers")
+                .set("user_id", user_id.as_str())
+                .set("space_id", space_id.as_str())
+                .on_conflict_do_nothing_on("watchers_space_key"),
+        )
         .await?;
     } else {
-        db().execute(sql!("DELETE FROM watchers WHERE user_id = {} AND space_id = {}", &user_id, &space_id)).await?;
+        db().delete(Delete::from("watchers").index("watchers_space_key", KeyRange::eq([user_id.as_str(), space_id.as_str()]))).await?;
     }
     empty()
 }

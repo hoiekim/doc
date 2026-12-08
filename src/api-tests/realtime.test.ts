@@ -1,3 +1,4 @@
+import { Update, col, now, seconds } from "@hoie/database-client";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { connect, doc, startServer, type Client, type Socket, type TestServer } from "./harness";
 import { rawRequest } from "./harness/raw-http";
@@ -160,13 +161,13 @@ describe("opening the socket", () => {
 
     const expired = await t.addMember(owner, "expired@example.com");
     await (await open(expired.client)).close();
-    await t.sql`UPDATE sessions SET expires_at = now() - interval '1 second' WHERE user_id = ${expired.user.id}`;
+    await t.db.update(Update.table("sessions").filter(col("user_id").eq(expired.user.id)).set("expires_at", now().sub(seconds(1))));
     expect((await expired.client.raw("GET", "/ws", { headers: handshake() })).status).toBe(401);
     await expect(connect(expired.client)).rejects.toThrow();
 
     const deactivated = await t.addMember(owner, "deactivated@example.com");
     await (await open(deactivated.client)).close();
-    await t.sql`UPDATE users SET deactivated_at = now() WHERE id = ${deactivated.user.id}`;
+    await t.db.update(Update.table("users").key([deactivated.user.id]).set("deactivated_at", now()));
     const res = await deactivated.client.raw("GET", "/ws", { headers: handshake() });
     expect(res.status).toBe(401);
     expect(await res.json()).toEqual({ error: { code: "unauthorized", message: "Sign in required" } });
@@ -406,7 +407,7 @@ describe("join", () => {
       expect(await join(a, id, -1)).toEqual({ t: "joined", pageId: id, version: 0, doc: EMPTY_DOC, readOnly: false });
     }
     const nulled = await page();
-    await t.sql`UPDATE pages SET content = NULL WHERE id = ${nulled.id}`;
+    await t.db.update(Update.table("pages").key([nulled.id]).set("content", null));
     expect(await join(a, nulled.id, -1)).toEqual({ t: "joined", pageId: nulled.id, version: 0, doc: EMPTY_DOC, readOnly: false });
     // It can be typed into.
     await sendSteps(a, nulled.id, 0, [insertText(1, "typed")]);
@@ -418,7 +419,7 @@ describe("join", () => {
 
   test("the version a page is stored at is the version it is joined at", async () => {
     const { id } = await page();
-    await t.sql`UPDATE pages SET doc_version = 41 WHERE id = ${id}`;
+    await t.db.update(Update.table("pages").key([id]).set("doc_version", 41));
     const a = await open(owner);
     expect(await join(a, id, 41)).toEqual({ t: "joined", pageId: id, version: 41, readOnly: false });
     expect(await join(a, id, 40)).toEqual({ t: "joined", pageId: id, version: 41, doc: doc("hello"), readOnly: false });

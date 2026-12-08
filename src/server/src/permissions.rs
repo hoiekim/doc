@@ -1,9 +1,10 @@
 //! Workspace and space roles, and the checks routes reach data through.
 
+use hoie_database_client::{case, col, list_of, max, scalar, val, Expr, KeyRange, Query};
+
 use crate::auth::AuthUser;
-use crate::db::{db, Sql};
+use crate::db::db;
 use crate::http::{forbidden, forbidden_with, not_found, Result};
-use crate::sql;
 
 fn rank(role: &str) -> u8 {
     match role {
@@ -41,38 +42,44 @@ pub fn require_workspace_admin(user: &AuthUser) -> Result<()> {
     }
 }
 
-/// SQL fragment evaluating to the user's effective role rank (1–3, or null) in
-/// the space referenced by `space_column`: the highest of direct and group grants.
-pub fn role_rank(space_column: &str, user_id: &str) -> Sql {
-    sql!(
-        "(
-  SELECT max(CASE sm.role WHEN 'admin' THEN 3 WHEN 'writer' THEN 2 ELSE 1 END)
-  FROM space_members sm
-  WHERE sm.space_id = {}
-    AND (sm.user_id = {}
-      OR sm.group_id IN (SELECT gm.group_id FROM group_members gm WHERE gm.user_id = {}))
-)",
-        Sql::raw(space_column),
-        user_id,
-        user_id
+fn user_group_ids(user_id: &str) -> Expr {
+    list_of(
+        Query::table("group_members")
+            .alias("gm")
+            .index("group_members_user_idx", KeyRange::eq([user_id]))
+            .select("group_id", col("gm.group_id")),
     )
 }
 
-/// SQL fragment selecting the ids of every space the user is a member of.
-pub fn readable_space_ids(user_id: &str) -> Sql {
-    sql!(
-        "(
-  SELECT sm.space_id FROM space_members sm
-  WHERE sm.user_id = {}
-    OR sm.group_id IN (SELECT gm.group_id FROM group_members gm WHERE gm.user_id = {})
-)",
-        user_id,
-        user_id
+/// Expression evaluating to the user's effective role rank (1–3, or null) in
+/// the space referenced by `space_column`: the highest of direct and group grants.
+pub fn role_rank(space_column: &str, user_id: &str) -> Expr {
+    let rank_expr = case([(col("sm.role").eq("admin"), val(3)), (col("sm.role").eq("writer"), val(2))], 1);
+    scalar(
+        Query::table("space_members")
+            .alias("sm")
+            .index("space_members_space_idx", KeyRange::eq([col(space_column)]))
+            .filter(col("sm.user_id").eq(user_id).or(col("sm.group_id").in_list(user_group_ids(user_id))))
+            .select("rank", max(rank_expr)),
     )
+}
+
+fn readable_space_ids_query(user_id: &str) -> Query {
+    Query::table("space_members")
+        .alias("sm")
+        .filter(col("sm.user_id").eq(user_id).or(col("sm.group_id").in_list(user_group_ids(user_id))))
+        .select("space_id", col("sm.space_id"))
+}
+
+/// Expression evaluating to the ids of every space the user is a member of.
+pub fn readable_space_ids(user_id: &str) -> Expr {
+    list_of(readable_space_ids_query(user_id))
 }
 
 pub async fn space_role(user_id: &str, space_id: &str) -> Result<Option<&'static str>> {
-    let row = db().first(sql!("SELECT {} AS rank FROM spaces s WHERE s.id = {}", role_rank("s.id", user_id), space_id)).await?;
+    let row = db()
+        .first(Query::table("spaces").alias("s").key([space_id]).select("rank", role_rank("s.id", user_id)))
+        .await?;
     Ok(rank_to_role(row.and_then(|r| r.opt_i64("rank"))))
 }
 
@@ -89,7 +96,9 @@ pub async fn require_space_role(user: &AuthUser, space_id: &str, min: &str) -> R
 /// Space management (settings, members, icon, deletion) is open to space
 /// admins and to workspace admins, who manage every space.
 pub async fn require_space_manager(user: &AuthUser, space_id: &str) -> Result<Option<&'static str>> {
-    let row = db().first(sql!("SELECT id, {} AS rank FROM spaces s WHERE s.id = {}", role_rank("s.id", &user.id), space_id)).await?;
+    let row = db()
+        .first(Query::table("spaces").alias("s").key([space_id]).select("id", col("s.id")).select("rank", role_rank("s.id", &user.id)))
+        .await?;
     let Some(row) = row else { return Err(not_found("Space")) };
     let role = rank_to_role(row.opt_i64("rank"));
     if has_role(role, "admin") || is_workspace_admin(user) {
@@ -102,6 +111,6 @@ pub async fn require_space_manager(user: &AuthUser, space_id: &str) -> Result<Op
 }
 
 pub async fn list_readable_space_ids(user_id: &str) -> Result<Vec<String>> {
-    let rows = db().query(sql!("SELECT DISTINCT space_id FROM {} AS r", readable_space_ids(user_id))).await?;
+    let rows = db().query(readable_space_ids_query(user_id).distinct()).await?;
     Ok(rows.iter().map(|row| row.str("space_id")).collect())
 }

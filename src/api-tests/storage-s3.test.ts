@@ -1,6 +1,7 @@
+import { Query, Update, col, count } from "@hoie/database-client";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { existsSync, readdirSync } from "node:fs";
-import { startServer, type Client, type TestServer } from "./harness";
+import { select, selectOne, startServer, type Client, type TestServer } from "./harness";
 import { startFakeS3, type FakeS3 } from "./harness/s3";
 import { readZip } from "./harness/zip";
 import { apiError } from "./harness/errors";
@@ -86,12 +87,9 @@ const newPage = async (title: string, extra: Record<string, unknown> = {}) => {
   return res.body.data.page as { id: string; slugId: string; content: any };
 };
 
-const storageKey = async (fileId: string): Promise<string> => {
-  const [row] = await t.sql`SELECT storage_key FROM files WHERE id = ${fileId}`;
-  return row.storage_key;
-};
+const storageKey = async (fileId: string): Promise<string> => (await selectOne(Query.table("files").key([fileId]).columns(["storage_key"])))!.storage_key;
 
-const fileRows = async () => (await t.sql`SELECT count(*)::int AS n FROM files`)[0].n as number;
+const fileRows = async () => (await selectOne(Query.table("files").select("n", count())))!.n as number;
 
 const onSmall = (client: Client) => {
   const copy = small.client();
@@ -190,7 +188,7 @@ describe("uploads end up in the bucket", () => {
       expect(s3.objects.get(key)?.body.length).toBe(size);
       expect(same(s3.read(key), bytes)).toBe(true);
       expect(s3.pendingUploads()).toEqual([]);
-      const [row] = await t.sql`SELECT size::int AS size, storage_key FROM files WHERE id = ${file.id}`;
+      const row = await selectOne(Query.table("files").key([file.id]).columns(["size", "storage_key"]));
       expect(row).toEqual({ size, storage_key: key });
       const back = await get(owner, file.url);
       expect(back.status).toBe(200);
@@ -234,7 +232,7 @@ describe("downloads come from the bucket", () => {
     const res = await get(owner, file.url);
     expect(res.status).toBe(200);
     expect(same(res.bytes, bytes)).toBe(true);
-    const [row] = await t.sql`SELECT updated_at FROM files WHERE id = ${file.id}`;
+    const row = (await selectOne(Query.table("files").key([file.id]).columns(["updated_at"])))!;
     const updated = new Date(row.updated_at);
     expect(res.headers.get("content-type")).toBe("video/mp4");
     expect(res.headers.get("content-disposition")).toBe("inline; filename=\"ranges.bin\"; filename*=UTF-8''ranges.bin");
@@ -426,7 +424,7 @@ describe("deleting", () => {
     expect(s3.objects.has(`files/${a.id}/a.txt`)).toBe(false);
     expect(s3.objects.has(`files/${b.id}/b.bin`)).toBe(false);
     expect(s3.objects.has(`files/${other.id}/survivor.txt`)).toBe(true);
-    const [{ n }] = await t.sql`SELECT count(*)::int AS n FROM files WHERE id IN (${a.id}, ${b.id})`;
+    const { n } = (await selectOne(Query.table("files").filter(col("id").inList([a.id, b.id])).select("n", count())))!;
     expect(n).toBe(0);
   }, 30_000);
 
@@ -469,7 +467,7 @@ describe("duplicating a page with files", () => {
       };
       const source = await newPage("Original document", { content });
       // The files belong to the page that is duplicated.
-      await t.sql`UPDATE files SET page_id = ${source.id} WHERE id IN (${smallFile.id}, ${largeFile.id})`;
+      await t.db.update(Update.table("files").filter(col("id").inList([smallFile.id, largeFile.id])).set("page_id", source.id));
 
       const keysBefore = s3.keys();
       const res = await owner.post(`/pages/${source.id}/duplicate`, {});
@@ -489,7 +487,12 @@ describe("duplicating a page with files", () => {
       expect(same(s3.read(`files/${smallFile.id}/small one.txt`), smallBytes)).toBe(true);
       expect(s3.pendingUploads()).toEqual([]);
 
-      const rows = await t.sql`SELECT id, page_id, name, mime, size::int AS size, storage_key FROM files WHERE page_id = ${copy.id} ORDER BY name`;
+      const rows = await select(
+        Query.table("files")
+          .filter(col("page_id").eq(copy.id))
+          .orderBy(col("name"))
+          .columns(["id", "page_id", "name", "mime", "size", "storage_key"]),
+      );
       expect([...rows]).toEqual([
         { id: copiedLarge, page_id: copy.id, name: "large.bin", mime: "application/octet-stream", size: largeBytes.length, storage_key: `files/${copiedLarge}/large.bin` },
         { id: copiedSmall, page_id: copy.id, name: "small one.txt", mime: "text/plain", size: 10, storage_key: `files/${copiedSmall}/small one.txt` },
@@ -512,7 +515,7 @@ describe("duplicating a page with files", () => {
     expect((await post(owner, { pageId: page.id, replaceId: file.id }, "two", "text/plain")).status).toBe(200);
     const res = await owner.post(`/pages/${page.id}/duplicate`, {});
     expect(res.status).toBe(200);
-    const [row] = await t.sql`SELECT id, storage_key FROM files WHERE page_id = ${res.body.data.page.id}`;
+    const row = (await selectOne(Query.table("files").filter(col("page_id").eq(res.body.data.page.id)).columns(["id", "storage_key"])))!;
     expect(row.storage_key).toBe(`files/${row.id}/replaced.txt`);
     expect(new TextDecoder().decode(s3.read(row.storage_key)!)).toBe("two");
   });
@@ -590,7 +593,7 @@ describe("exporting with files", () => {
         ],
       };
       const exported = await newPage("Export me", { content });
-      await t.sql`UPDATE files SET page_id = ${exported.id} WHERE id IN (${smallFile.id}, ${largeFile.id}, ${lostFile.id})`;
+      await t.db.update(Update.table("files").filter(col("id").inList([smallFile.id, largeFile.id, lostFile.id])).set("page_id", exported.id));
       s3.objects.delete(`files/${lostFile.id}/lost.png`);
 
       const res = await owner.raw("GET", `/pages/${exported.id}/export?files=1`);
@@ -698,10 +701,10 @@ describe("when the store cannot be reached", () => {
   }, 30_000);
 
   test("a replacement fails with 500 and the file's row is unchanged", async () => {
-    const [before] = await t.sql`SELECT storage_key, size::int AS size, updated_at FROM files WHERE id = ${file.id}`;
+    const before = await selectOne(Query.table("files").key([file.id]).columns(["storage_key", "size", "updated_at"]));
     const res = await post(client, { pageId: page.id, replaceId: file.id }, "replacement", "text/plain");
     expect([res.status, res.body]).toEqual([500, INTERNAL]);
-    const [after] = await t.sql`SELECT storage_key, size::int AS size, updated_at FROM files WHERE id = ${file.id}`;
+    const after = await selectOne(Query.table("files").key([file.id]).columns(["storage_key", "size", "updated_at"]));
     expect(after).toEqual(before);
   });
 
@@ -722,7 +725,7 @@ describe("when the store cannot be reached", () => {
   test("duplicating a page with files fails with 500 and makes no page", async () => {
     const res = await client.post(`/pages/${page.id}/duplicate`, {});
     expect([res.status, res.body]).toEqual([500, INTERNAL]);
-    const [{ n }] = await t.sql`SELECT count(*)::int AS n FROM pages WHERE title = 'Copy of Offline'`;
+    const { n } = (await selectOne(Query.table("pages").filter(col("title").eq("Copy of Offline")).select("n", count())))!;
     expect(n).toBe(0);
     // A page without files does not need the store.
     const plain = await newPage("Offline without files");
@@ -742,7 +745,7 @@ describe("when the store cannot be reached", () => {
     expect((await client.post(`/pages/${page.id}/delete`)).status).toBe(200);
     const res = await client.post(`/pages/${page.id}/delete-permanently`);
     expect([res.status, res.body]).toEqual([200, { data: {} }]);
-    const [{ n }] = await t.sql`SELECT count(*)::int AS n FROM files WHERE id = ${file.id}`;
+    const { n } = (await selectOne(Query.table("files").key([file.id]).select("n", count())))!;
     expect(n).toBe(0);
     // Removing the avatar succeeds as well.
     const removed = await client.post("/me/avatar/remove");

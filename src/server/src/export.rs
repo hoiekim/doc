@@ -4,6 +4,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 
+use hoie_database_client::{col, Expr, KeyRange, Query};
 use hyper::Response;
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
@@ -15,12 +16,12 @@ use crate::common::editor::model::{children, marks, node_type};
 use crate::common::text::{page_path, page_slug_id_from_href};
 use crate::config::config;
 use crate::content::{parse_file_url_str, rewrite_links};
-use crate::db::{array, db};
+use crate::db::db;
 use crate::files::try_content_disposition;
 use crate::http::{full_body, response, AppError, Body, Result};
 use crate::jsutil::{decode_uri_component, encode_uri_component, escape_html, has_lone_surrogate, is_regex_space, js_slice, js_string, js_trim, js_truthy};
 use crate::logger;
-use crate::sql;
+use crate::permissions::readable_space_ids;
 use crate::storage::{self, safe_file_name, stream_body, ByteStream};
 use crate::zip::ZipWriter;
 
@@ -293,18 +294,16 @@ async fn external_urls(slug_ids: &[String], readable_by: &str) -> Result<Vec<(St
         return Ok(Vec::new());
     }
     let rows = db()
-        .query(sql!(
-            "SELECT p.slug_id, p.title, s.slug AS space_slug FROM pages p JOIN spaces s ON s.id = p.space_id
-             WHERE p.slug_id = ANY({}::text[]) AND p.deleted_at IS NULL
-               AND p.space_id IN (
-                 SELECT sm.space_id FROM space_members sm
-                 WHERE sm.user_id = {}
-                   OR sm.group_id IN (SELECT gm.group_id FROM group_members gm WHERE gm.user_id = {})
-               )",
-            array(slug_ids),
-            readable_by,
-            readable_by
-        ))
+        .query(
+            Query::table("pages")
+                .alias("p")
+                .index_ranges("pages_slug_id_key", slug_ids.iter().map(|s| KeyRange::eq([s.as_str()])))
+                .join(Query::table("spaces").alias("s").key([col("p.space_id")]))
+                .filter(col("p.deleted_at").is_null())
+                .filter(col("p.space_id").in_list(readable_space_ids(readable_by)))
+                .columns(["p.slug_id", "p.title"])
+                .select("space_slug", col("s.slug")),
+        )
         .await?;
     Ok(rows
         .iter()
@@ -330,7 +329,10 @@ struct ExportFile {
 
 /// Contents of the given pages by id; pages they link to outside the export get their URLs resolved.
 async fn load_contents(ctx: &mut RenderContext, ids: &[String], user_id: &str) -> Result<HashMap<String, Value>> {
-    let rows = db().query(sql!("SELECT id, content FROM pages WHERE id = ANY({}::uuid[])", array(ids))).await?;
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let rows = db().query(Query::table("pages").keys(ids.iter().map(|id| [id.as_str()])).columns(["id", "content"])).await?;
     let by_id: HashMap<String, Value> = rows.iter().map(|r| (r.str("id"), r.json("content"))).collect();
     let docs = rows.iter().filter_map(|r| by_id.get(&r.str("id")));
     let missing: Vec<String> = referenced_slug_ids(docs).into_iter().filter(|s| !ctx.exported.contains_key(s) && !ctx.external.contains_key(s)).collect();
@@ -378,26 +380,30 @@ pub async fn export_pages(request: ExportRequest) -> Result<Response<Body>> {
     let ext = format.extension();
     let rows = match (&request.page_id, request.children) {
         (Some(page_id), true) => {
-            db().query(sql!(
-                "WITH RECURSIVE subtree AS (
-                   SELECT id, 0 AS depth FROM pages WHERE id = {}
-                   UNION ALL
-                   SELECT p.id, s.depth + 1 FROM pages p JOIN subtree s ON p.parent_id = s.id
-                   WHERE p.deleted_at IS NULL AND s.depth < 1000
-                 )
-                 SELECT p.id, p.slug_id, p.parent_id, p.title, p.is_base FROM subtree s JOIN pages p ON p.id = s.id
-                 ORDER BY s.depth, p.position, p.id",
-                page_id
-            ))
+            db().query(
+                Query::table("pages")
+                    .descendants([[page_id.as_str()]], "parent_id", "pages_parent_idx")
+                    .prune(col("deleted_at").is_null())
+                    .max_depth(1000)
+                    .columns(["id", "slug_id", "parent_id", "title", "is_base"])
+                    .order_by(Expr::Depth)
+                    .order_by(col("position"))
+                    .order_by(col("id")),
+            )
             .await?
         }
-        (Some(page_id), false) => db().query(sql!("SELECT id, slug_id, parent_id, title, is_base FROM pages WHERE id = {}", page_id)).await?,
+        (Some(page_id), false) => {
+            db().query(Query::table("pages").key([page_id.as_str()]).columns(["id", "slug_id", "parent_id", "title", "is_base"])).await?
+        }
         (None, _) => {
-            db().query(sql!(
-                "SELECT id, slug_id, parent_id, title, is_base FROM pages
-                 WHERE space_id = {} AND deleted_at IS NULL ORDER BY position, id",
-                &request.space_id
-            ))
+            db().query(
+                Query::table("pages")
+                    .index("pages_tree_idx", KeyRange::eq([request.space_id.as_str()]))
+                    .filter(col("deleted_at").is_null())
+                    .columns(["id", "slug_id", "parent_id", "title", "is_base"])
+                    .order_by(col("position"))
+                    .order_by(col("id")),
+            )
             .await?
         }
     };
@@ -420,8 +426,13 @@ pub async fn export_pages(request: ExportRequest) -> Result<Response<Body>> {
     let pages = layout(rows, &root_ids);
     let page_ids: Vec<String> = pages.iter().map(|p| p.id.clone()).collect();
 
-    let file_rows = if request.include_files {
-        db().query(sql!("SELECT id, name, size, storage_key FROM files WHERE page_id = ANY({}::uuid[])", array(&page_ids))).await?
+    let file_rows = if request.include_files && !page_ids.is_empty() {
+        db().query(
+            Query::table("files")
+                .index_ranges("files_page_idx", page_ids.iter().map(|id| KeyRange::eq([id.as_str()])))
+                .columns(["id", "name", "size", "storage_key"]),
+        )
+        .await?
     } else {
         Vec::new()
     };

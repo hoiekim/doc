@@ -1,16 +1,16 @@
 //! Notifications (mentions, comments, page updates) and watching pages.
 
+use hoie_database_client::{col, exists, list_of, now, scalar, Expr, Insert, KeyRange, Query, Update, Value as DbValue};
 use serde_json::{json, Value};
 
 use crate::common::text::page_path;
 use crate::config::config;
-use crate::db::{array, db};
+use crate::db::db;
 use crate::emails::{render_mail, Action};
 use crate::http::Result;
 use crate::logger;
 use crate::mail::send_mail;
 use crate::realtime::hub::emit_to_user;
-use crate::sql;
 
 /// The preference that switches a kind's emails off.
 fn preference(kind: &str) -> &'static str {
@@ -56,45 +56,81 @@ pub async fn notify(input: NotifyInput<'_>) -> Result<Vec<String>> {
     if ids.is_empty() {
         return Ok(Vec::new());
     }
-    let rows = db()
-        .query(sql!(
-            "WITH target AS (SELECT space_id FROM pages WHERE id = {} AND deleted_at IS NULL),
-             inserted AS (
-               INSERT INTO notifications (user_id, kind, actor_id, page_id, comment_id, data)
-               SELECT u.id, {}::text, {}::uuid, {}::uuid, {}::uuid, '{{}}'::jsonb
-               FROM users u, target t
-               WHERE u.id = ANY({}::uuid[]) AND u.deactivated_at IS NULL
-                 AND EXISTS (
-                   SELECT 1 FROM space_members sm
-                   WHERE sm.space_id = t.space_id
-                     AND (sm.user_id = u.id OR sm.group_id IN (SELECT gm.group_id FROM group_members gm WHERE gm.user_id = u.id))
-                 )
-               RETURNING id, user_id
-             )
-             SELECT i.id, i.user_id, u.email, u.preferences FROM inserted i JOIN users u ON u.id = i.user_id",
-            input.page_id,
-            input.kind,
-            input.actor_id,
-            input.page_id,
-            input.comment_id,
-            array(&ids)
-        ))
+    let Some(page) = db()
+        .first(Query::table("pages").key([input.page_id]).filter(col("deleted_at").is_null()).columns(["space_id"]))
+        .await?
+    else {
+        return Ok(Vec::new());
+    };
+    let space_id = page.str("space_id");
+    let eligible = db()
+        .query(
+            Query::table("users")
+                .alias("u")
+                .keys(ids.iter().map(|id| [id.as_str()]))
+                .filter(
+                    col("u.deactivated_at").is_null().and(exists(
+                        Query::table("space_members")
+                            .alias("sm")
+                            .index("space_members_space_idx", KeyRange::eq([space_id.as_str()]))
+                            .filter(
+                                col("sm.user_id").eq(col("u.id")).or(col("sm.group_id").in_list(list_of(
+                                    Query::table("group_members")
+                                        .alias("gm")
+                                        .index("group_members_user_idx", KeyRange::eq([col("u.id")]))
+                                        .columns(["group_id"]),
+                                ))),
+                            ),
+                    )),
+                )
+                .columns(["id", "email", "preferences"]),
+        )
         .await?;
-    for row in &rows {
+    if eligible.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut insert = Insert::into("notifications").columns(["user_id", "kind", "actor_id", "page_id", "comment_id"]);
+    for user in &eligible {
+        insert = insert.values([
+            Expr::from(user.str("id")),
+            Expr::from(input.kind),
+            Expr::from(DbValue::from(input.actor_id)),
+            Expr::from(input.page_id),
+            Expr::from(DbValue::from(input.comment_id)),
+        ]);
+    }
+    let inserted = db().insert(insert.returning(["id", "user_id"])).await?.rows;
+    for row in &inserted {
         emit_to_user(&row.str("user_id"), &json!({ "kind": "notification" }));
     }
 
-    let recipients: Vec<_> = rows.iter().filter(|row| row.json("preferences").get(preference(input.kind)) != Some(&Value::Bool(false))).collect();
+    let recipients: Vec<(String, String)> = inserted
+        .iter()
+        .filter_map(|row| {
+            let user_id = row.str("user_id");
+            let user = eligible.iter().find(|u| u.str("id") == user_id)?;
+            if user.json("preferences").get(preference(input.kind)) != Some(&Value::Bool(false)) {
+                Some((row.str("id"), user.str("email")))
+            } else {
+                None
+            }
+        })
+        .collect();
     if !recipients.is_empty() {
         let mailed = async {
-            let context = db()
-                .first(sql!(
-                    "SELECT p.title, p.slug_id, s.slug AS space_slug, (SELECT name FROM users WHERE id = {}) AS actor_name
-                     FROM pages p JOIN spaces s ON s.id = p.space_id WHERE p.id = {}",
-                    input.actor_id,
-                    input.page_id
-                ))
-                .await?;
+            let mut context_query = Query::table("pages")
+                .alias("p")
+                .key([input.page_id])
+                .join(Query::table("spaces").alias("s").key([col("p.space_id")]))
+                .select("title", col("p.title"))
+                .select("slug_id", col("p.slug_id"))
+                .select("space_slug", col("s.slug"));
+            if let Some(actor_id) = input.actor_id {
+                context_query = context_query.select("actor_name", scalar(Query::table("users").key([actor_id]).columns(["name"])));
+            } else {
+                context_query = context_query.select("actor_name", DbValue::Null);
+            }
+            let context = db().first(context_query).await?;
             let Some(context) = context else { return Ok(()) };
             let page_title = context.opt_str("title");
             let title = page_title.clone().filter(|t| !t.is_empty()).unwrap_or_else(|| "Untitled".into());
@@ -105,18 +141,21 @@ pub async fn notify(input: NotifyInput<'_>) -> Result<Vec<String>> {
             if let Some(excerpt) = input.excerpt.filter(|e| !e.is_empty()) {
                 paragraphs.push(excerpt.to_string());
             }
-            for recipient in &recipients {
-                send_mail(render_mail(&recipient.str("email"), &line, &paragraphs, Some(Action { label: "Open page", url: &url })));
+            for (_, email) in &recipients {
+                send_mail(render_mail(email, &line, &paragraphs, Some(Action { label: "Open page", url: &url })));
             }
-            let mailed_ids: Vec<String> = recipients.iter().map(|r| r.str("id")).collect();
-            db().execute(sql!("UPDATE notifications SET emailed_at = now() WHERE id = ANY({}::uuid[])", array(&mailed_ids))).await?;
+            db().update(
+                Update::rows(Query::table("notifications").keys(recipients.iter().map(|(id, _)| [id.as_str()])))
+                    .set("emailed_at", now()),
+            )
+            .await?;
             Ok::<(), crate::http::AppError>(())
         };
         if let Err(error) = mailed.await {
             logger::error("notification email failed", &error);
         }
     }
-    Ok(rows.iter().map(|row| row.str("user_id")).collect())
+    Ok(inserted.iter().map(|row| row.str("user_id")).collect())
 }
 
 /// Adds page watchers, ignoring ones that already exist.
@@ -130,13 +169,17 @@ pub async fn watch_page(page_id: &str, user_ids: &[String]) -> Result<()> {
     if ids.is_empty() {
         return Ok(());
     }
-    db().execute(sql!(
-        "INSERT INTO watchers (user_id, page_id)
-         SELECT id, {} FROM users WHERE id = ANY({}::uuid[])
-         ON CONFLICT (user_id, page_id) WHERE page_id IS NOT NULL DO NOTHING",
-        page_id,
-        array(&ids)
-    ))
+    db().insert(
+        Insert::into("watchers")
+            .columns(["user_id", "page_id"])
+            .from_query(
+                Query::table("users")
+                    .keys(ids.iter().map(|id| [id.as_str()]))
+                    .select("user_id", col("id"))
+                    .select("page_id", page_id),
+            )
+            .on_conflict_do_nothing_on("watchers_page_key"),
+    )
     .await?;
     Ok(())
 }

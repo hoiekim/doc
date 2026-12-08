@@ -1,8 +1,8 @@
 # The server
 
 `src/server` is the whole backend: the HTTP API (`docs/api.md`), the WebSocket collaboration, the database (it
-embeds the migration files of `migrations/` and applies them on start), files on disk or in S3, and the built web
-app, which it serves from `build/client`.
+declares its schema in `src/schema.rs` and applies it idempotently on start), files on disk or in S3, and the
+built web app, which it serves from `build/client`.
 
 ```sh
 cargo build --release -p doc-server        # or: bun run build-server
@@ -34,7 +34,7 @@ Two sets of tests hold it to that behaviour:
   drops or starts sending fails a test; `src/api-tests/README.md` explains the checks:
 
   ```sh
-  TEST_DATABASE_URL=postgres://localhost:5432/doc_test bun run test:api   # builds the server first
+  TEST_DATABASE_URL=database://doc:doc@127.0.0.1:5454 bun run test:api   # builds the server first
   ```
 
   `API_TEST_SKIP_SLOW=1` leaves out the files that wait a minute for a timer; `API_TEST_ECHO_LOGS=1` prints
@@ -56,7 +56,7 @@ change to the API is pinned in `src/api-tests`.
 | Rust | What |
 |---|---|
 | `src/main.rs`, `src/app.rs`, `src/http.rs` | the process, every request's start, and HTTP (hyper 1 with a router of its own) |
-| `src/db.rs` | the pool and migrations; `sql!` builds a query from fragments and text parameters, as tagged templates do |
+| `src/db.rs`, `src/schema.rs` | the hoie-database client pool, row decoding, transactions, and declarative schema |
 | `src/routes/*.rs`, `src/*.rs` | the routes, one module per area of `docs/api.md`, and what they share |
 | `src/realtime/*.rs` | sockets, page sessions, the leader lease |
 | `src/common/**` | ports of the web app's `src/client/common/**` (the parts the server uses) |
@@ -67,15 +67,10 @@ change to the API is pinned in `src/api-tests`.
 
 Deliberate, small, and none reachable by the web client in normal use:
 
-- **It cannot reach Postgres over TLS.** With `sslmode=require` in `DATABASE_URL` it refuses to start (the
-  handshake fails) rather than connect unencrypted, and `verify-ca` or `verify-full` are refused as an invalid
-  connection string. Without `sslmode`, or with `prefer` or `disable`, it connects without TLS, over TCP or a
-  Unix socket.
-- An edit that would nest the document more than 100 levels deep is refused, which is the limit for a document
-  that arrives whole.
+- An edit that would nest the document more than 46 levels deep is refused, which is the limit for a document
+  that arrives whole (keeping stored documents within hoie-database's 100-level JSON nesting limit).
 - An edit that would cut a surrogate pair in half is refused as invalid.
-- JSON nested more than 512 levels deep is refused as malformed (a document may be 100 nodes deep, about 200
-  levels).
+- JSON nested more than 512 levels deep is refused as malformed.
 - A number too large for a double (`1e400`) is read as the text `"Infinity"`, which converts like the number
   it is in JavaScript; inside a document it is stored as that text.
 - The private-use code points U+10D800 to U+10DFFF stand for half surrogate pairs and are treated as such.

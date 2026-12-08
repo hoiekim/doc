@@ -1,6 +1,7 @@
+import { Query } from "@hoie/database-client";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import type { Base, Property } from "client/common/bases";
-import { connect, startServer, type Client, type Socket, type TestServer } from "./harness";
+import { connect, selectOne, startServer, type Client, type Socket, type TestServer } from "./harness";
 import {
   addProperty,
   addRow,
@@ -70,7 +71,7 @@ describe("POST /bases/:id/properties", () => {
     expect(second.position).toBe("a4");
     const after = await getBase(owner, base.id);
     expect(after.properties).toEqual([...base.properties, res.body.data, second]);
-    const [row] = await t.sql`SELECT name, type, options, is_primary, position FROM base_properties WHERE page_id = ${base.id} AND id = ${second.id}`;
+    const row = await selectOne(Query.table("base_properties").key([base.id, second.id]).columns(["name", "type", "options", "is_primary", "position"]));
     expect(row).toEqual({ name: "Second", type: "text", options: {}, is_primary: false, position: "a4" });
     // The new property goes after the largest position, wherever that property is listed.
     ok(await update(base.id, base.properties[0]!.id, { position: "c" }));
@@ -342,10 +343,10 @@ describe("POST /bases/:id/properties/:propertyId/update", () => {
     expect(moved).toEqual({ ...amount, name: "Share", position: "a0V" });
     expect((await getBase(owner, base.id)).properties.map((p) => p.name)).toEqual(["Title", "Share", "Text 1", "Text 2"]);
     // An empty update changes nothing but is still an update.
-    const [before] = await t.sql`SELECT updated_at FROM base_properties WHERE page_id = ${base.id} AND id = ${amount.id}`;
+    const before = (await selectOne(Query.table("base_properties").key([base.id, amount.id]).columns(["updated_at"])))!;
     expect(ok(await update(base.id, amount.id, {}))).toEqual(moved);
     expect(ok(await owner.request("POST", `/bases/${base.id}/properties/${amount.id}/update`))).toEqual(moved);
-    const [after] = await t.sql`SELECT updated_at FROM base_properties WHERE page_id = ${base.id} AND id = ${amount.id}`;
+    const after = (await selectOne(Query.table("base_properties").key([base.id, amount.id]).columns(["updated_at"])))!;
     expect(after.updated_at.getTime()).toBeGreaterThan(before.updated_at.getTime());
     // The primary property can be renamed and moved too.
     expect(ok(await update(base.id, base.properties[0]!.id, { name: "Name", position: "z" }))).toEqual({ ...base.properties[0]!, name: "Name", position: "z" });
@@ -837,15 +838,14 @@ describe("changing the type of a property converts its cells", () => {
     expect(await cellsOf(base.id, back.id)).toEqual(["y".repeat(2001), null]);
   });
 
-  test("a long text whose 2000th unit is the first half of an emoji cannot be converted to text", async () => {
+  test("a long text whose 2000th unit is the first half of an emoji converts with U+FFFD", async () => {
     const base = await newBase();
     const long = await addProperty(owner, base.id, "Long", "longText");
     const value = `${"x".repeat(1999)}😀`;
     await addRow(owner, base.id, { [long.id]: value });
-    // Accident: the cut leaves half a character, which the database refuses, so the whole update fails.
-    expectError(await update(base.id, long.id, { type: "text" }), 500, "internal_error", "Something went wrong");
-    expect((await getBase(owner, base.id)).properties[3]).toEqual(long);
-    expect(await cellsOf(base.id, long.id)).toEqual([null, value]);
+    // The cut at 2000 UTF-16 units leaves a lone surrogate, which becomes U+FFFD when bound as JSON.
+    ok(await update(base.id, long.id, { type: "text" }));
+    expect(await cellsOf(base.id, long.id)).toEqual([null, `${"x".repeat(1999)}\uFFFD`]);
   });
 
   test("formulas over a converted property are recomputed", async () => {
@@ -871,7 +871,7 @@ describe("POST /bases/:id/properties/:propertyId/delete", () => {
     expect((await getBase(owner, base.id)).properties).toEqual([base.properties[0]!, base.properties[2]!]);
     // The rows lose the cell without counting as edited.
     expect(await getRow(owner, base.id, row.id)).toEqual({ ...row, cells: { [title!.id]: "kept" } });
-    const [stored] = await t.sql`SELECT cells FROM base_rows WHERE id = ${row.id}`;
+    const stored = (await selectOne(Query.table("base_rows").key([row.id]).columns(["cells"])))!;
     expect(stored.cells).toEqual({ [title!.id]: "kept" });
     expectError(await remove(base.id, text1!.id), 404, "not_found", "Property not found");
     // A value sent for it afterwards is ignored like any unknown key.
@@ -923,7 +923,7 @@ describe("POST /bases/:id/properties/:propertyId/delete", () => {
     };
     const view = await addView(owner, base.id, { name: "Full", type: "kanban", config });
     const untouched = await addView(owner, base.id, { name: "Untouched", config: { groupByPropertyId: s, datePropertyId: s, sorts: [{ propertyId: s, direction: "asc" }] } });
-    const stamp = async (id: string) => (await t.sql`SELECT updated_at FROM base_views WHERE id = ${id}`)[0].updated_at.getTime();
+    const stamp = async (id: string) => (await selectOne(Query.table("base_views").key([id]).columns(["updated_at"])))!.updated_at.getTime();
     const before = [await stamp(view.id), await stamp(untouched.id)];
     ok(await remove(base.id, g));
     const views = (await getBase(owner, base.id)).views;

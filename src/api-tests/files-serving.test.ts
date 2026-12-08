@@ -1,7 +1,8 @@
+import { Query, Update, col } from "@hoie/database-client";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { rmSync } from "node:fs";
 import path from "node:path";
-import { startServer, type Client, type TestServer } from "./harness";
+import { selectOne, startServer, type Client, type TestServer } from "./harness";
 import { apiError } from "./harness/errors";
 
 /**
@@ -75,7 +76,7 @@ describe("GET /files/:id/:name: the answer", () => {
     const res = await fetchFile(owner, file);
     expect(res.status).toBe(200);
     expect(res.text).toBe("0123456789");
-    const [row] = await t.sql`SELECT updated_at FROM files WHERE id = ${file.id}`;
+    const row = (await selectOne(Query.table("files").key([file.id]).columns(["updated_at"])))!;
     const updated = new Date(row.updated_at);
     expect(Object.fromEntries([...res.headers].filter(([name]) => name !== "date"))).toEqual({
       "content-type": "text/plain",
@@ -146,7 +147,7 @@ describe("GET /files/:id/:name: the answer", () => {
   test("an avatar or icon is not served here", async () => {
     const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0]);
     expect((await owner.upload("/me/avatar", { file: new File([png], "me.png", { type: "image/png" }) })).status).toBe(200);
-    const [row] = await t.sql`SELECT id, name FROM files WHERE purpose = 'avatar' ORDER BY created_at DESC LIMIT 1`;
+    const row = (await selectOne(Query.table("files").filter(col("purpose").eq("avatar")).orderBy(col("created_at").desc()).columns(["id", "name"])))!;
     const res = await owner.get(`/files/${row.id}/${row.name}`);
     expect([res.status, res.body]).toEqual([404, FILE_NOT_FOUND]);
   });
@@ -176,7 +177,7 @@ describe("GET /files/:id/:name: the answer", () => {
     expect(after.headers.get("content-length")).toBe("6");
     expect(after.headers.get("etag")).not.toBe(before.headers.get("etag"));
     expect(after.headers.get("etag")).toMatch(new RegExp(`^"${replaced.id}-\\d{13}-6"$`));
-    const [row] = await t.sql`SELECT updated_at FROM files WHERE id = ${replaced.id}`;
+    const row = (await selectOne(Query.table("files").key([replaced.id]).columns(["updated_at"])))!;
     expect(after.headers.get("last-modified")).toBe(new Date(row.updated_at).toUTCString());
     // The old ETag no longer matches.
     const conditional = await fetchFile(owner, replaced, { headers: { "If-None-Match": before.headers.get("etag")! } });
@@ -294,7 +295,7 @@ describe("GET /files/:id/:name: the download name", () => {
   test("a backslash or a control character in a stored name becomes `_` as well", async () => {
     // Uploads never store such names; the rows are arranged directly.
     const file = await put("arranged.txt", "x", "text/plain");
-    await t.sql`UPDATE files SET name = ${"back\\slash\tand\u007fdel.txt"} WHERE id = ${file.id}`;
+    await t.db.update(Update.table("files").key([file.id]).set("name", "back\\slash\tand\u007fdel.txt"));
     const res = await fetchFile(owner, file);
     expect(res.status).toBe(200);
     expect(res.headers.get("content-disposition")).toBe("attachment; filename=\"back_slash_and_del.txt\"; filename*=UTF-8''back%5Cslash%09and%7Fdel.txt");
@@ -562,7 +563,7 @@ describe("GET /files/:id/:name: with a session", () => {
   test("a file row that lost its space is not served", async () => {
     // Deleting a space removes its files, so such a row is arranged directly.
     const orphan = await put("orphan.txt", "x", "text/plain");
-    await t.sql`UPDATE files SET space_id = NULL WHERE id = ${orphan.id}`;
+    await t.db.update(Update.table("files").key([orphan.id]).set("space_id", null));
     const res = await owner.get(orphan.url.slice("/api".length));
     expect([res.status, res.body]).toEqual([404, FILE_NOT_FOUND]);
   });
@@ -706,7 +707,7 @@ describe("GET /files/:id/:name?share=<key>: through a shared page", () => {
     const orphan = await put("orphan.txt", "x", "text/plain", page.id);
     const key = await share(page.id);
     expect((await withKey(anonymous, orphan, key)).status).toBe(200);
-    await t.sql`UPDATE files SET page_id = NULL WHERE id = ${orphan.id}`;
+    await t.db.update(Update.table("files").key([orphan.id]).set("page_id", null));
     const res = await anonymous.get(`${orphan.url.slice("/api".length)}?share=${key}`);
     expect([res.status, res.body]).toEqual([404, FILE_NOT_FOUND]);
     // Members still reach it through the space.

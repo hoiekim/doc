@@ -1,410 +1,171 @@
-//! The connection pool, queries and migrations.
+//! The connection to the database, the rows it answers with, and transactions.
 //!
-//! Queries are written as templates, and Postgres works out the type of
-//! every parameter: [`sql!`] builds a query from a template whose `{}` are
-//! values or nested fragments, and every value travels as text of unknown
-//! type, which Postgres coerces to what the query needs.
+//! The database is hoie-database, reached through its typed client: a query
+//! and a write are values built with `hoie_database_client` (`Query`,
+//! `Insert`, `Update`, `Delete`), not SQL text. This module holds the one
+//! pooled client, runs those values on it or in a transaction ([`Conn`]),
+//! and hands back rows as [`Row`]s, whose cells read the way the API
+//! answers carry them.
 
-use std::error::Error as StdError;
 use std::fmt;
-use std::str::FromStr;
 use std::sync::OnceLock;
 
-use bytes::BytesMut;
 use chrono::{DateTime, SecondsFormat, TimeZone, Utc};
-use deadpool_postgres::{Manager, ManagerConfig, Pool, RecyclingMethod};
-use postgres_protocol::types as pg;
-use serde_json::{Map, Value};
-use tokio_postgres::error::SqlState;
-use tokio_postgres::types::{Format, FromSql, IsNull, Kind, ToSql, Type};
-use tokio_postgres::NoTls;
+use hoie_database_client::{Client, Config, Db, Delete, ErrorCode, Insert, Query, Transaction, Update, Value};
+use serde_json::Map;
 
-use crate::jsutil::{js_json, normalize_numbers, number_json};
-use crate::logger;
+use crate::jsutil::{normalize_numbers, number_json};
+
+pub use crate::schema::migrate;
 
 // ---------------------------------------------------------------------------
 // Errors
 
 #[derive(Debug)]
 pub enum DbError {
-    Postgres(tokio_postgres::Error),
-    Pool(String),
+    Db(hoie_database_client::DbError),
     /// A column the code asked for is missing or of an unexpected type.
     Decode(String),
 }
 
 impl DbError {
-    /// The SQLSTATE of a database error, e.g. `23505` for a unique violation.
-    pub fn code(&self) -> Option<&str> {
+    /// What kind of failure the database reported.
+    pub fn code(&self) -> Option<ErrorCode> {
         match self {
-            DbError::Postgres(e) => e.code().map(SqlState::code),
-            _ => None,
+            DbError::Db(e) => Some(e.code),
+            DbError::Decode(_) => None,
         }
     }
 
+    /// A unique index (or the primary key) already holds the key.
     pub fn is_unique_violation(&self) -> bool {
-        self.code() == Some("23505")
+        self.code() == Some(ErrorCode::UniqueViolation)
     }
 
-    /// The database ended this statement to break a deadlock.
-    pub fn is_deadlock(&self) -> bool {
-        self.code() == Some("40P01")
+    /// The parent a row points at is missing, or a parent still has children that forbid its removal.
+    pub fn is_foreign_key_violation(&self) -> bool {
+        self.code() == Some(ErrorCode::ForeignKeyViolation)
+    }
+
+    /// The statement broke this index or check.
+    pub fn violates(&self, constraint: &str) -> bool {
+        matches!(self, DbError::Db(e) if e.violates(constraint))
     }
 }
 
 impl fmt::Display for DbError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            DbError::Postgres(e) => match e.as_db_error() {
-                Some(db) => write!(f, "{}", db.message()),
-                None => write!(f, "{e}"),
-            },
-            DbError::Pool(message) | DbError::Decode(message) => write!(f, "{message}"),
+            DbError::Db(e) => write!(f, "{}", e.message),
+            DbError::Decode(message) => write!(f, "{message}"),
         }
     }
 }
 
-impl StdError for DbError {}
+impl std::error::Error for DbError {}
 
-impl From<tokio_postgres::Error> for DbError {
-    fn from(error: tokio_postgres::Error) -> Self {
-        DbError::Postgres(error)
+impl From<hoie_database_client::DbError> for DbError {
+    fn from(error: hoie_database_client::DbError) -> Self {
+        DbError::Db(error)
     }
 }
 
 // ---------------------------------------------------------------------------
-// Query fragments
+// Values bound into statements
 
-/// A piece of SQL with the values bound into it.
-#[derive(Debug, Clone, Default)]
-pub struct Sql {
-    text: String,
-    params: Vec<Option<String>>,
+/// Text as the server binds it: half a surrogate pair becomes U+FFFD.
+pub fn text(s: &str) -> Value {
+    Value::Text(crate::jsutil::to_text(s).into_owned())
 }
 
-pub enum Arg {
-    Param(Option<String>),
-    Fragment(Sql),
+/// Text that may be absent.
+pub fn opt_text(s: Option<&str>) -> Value {
+    s.map_or(Value::Null, text)
 }
 
-/// What may fill a `{}` of [`sql!`]: a value (bound as a parameter) or a fragment (spliced in).
-pub trait IntoArg {
-    fn into_arg(self) -> Arg;
+/// JSON, its strings (and keys) bound as [`text`] binds text.
+pub fn json(value: &serde_json::Value) -> Value {
+    Value::Json(clean_json(value))
 }
 
-impl IntoArg for Sql {
-    fn into_arg(self) -> Arg {
-        Arg::Fragment(self)
-    }
-}
-
-impl IntoArg for &Sql {
-    fn into_arg(self) -> Arg {
-        Arg::Fragment(self.clone())
+fn clean_json(value: &serde_json::Value) -> serde_json::Value {
+    use serde_json::Value as J;
+    match value {
+        J::String(s) => J::String(crate::jsutil::to_text(s).into_owned()),
+        J::Array(items) => J::Array(items.iter().map(clean_json).collect()),
+        J::Object(map) => J::Object(map.iter().map(|(k, v)| (crate::jsutil::to_text(k).into_owned(), clean_json(v))).collect()),
+        other => other.clone(),
     }
 }
 
-/// Text is bound as UTF-8, where half a surrogate pair becomes U+FFFD.
-impl IntoArg for &str {
-    fn into_arg(self) -> Arg {
-        Arg::Param(Some(crate::jsutil::to_text(self).into_owned()))
-    }
+/// A moment, to the microsecond.
+pub fn time(at: DateTime<Utc>) -> Value {
+    Value::Timestamp(at.timestamp_micros())
 }
 
-impl IntoArg for String {
-    fn into_arg(self) -> Arg {
-        self.as_str().into_arg()
-    }
+/// A moment in microseconds since the Unix epoch.
+pub fn micros(at: i64) -> Value {
+    Value::Timestamp(at)
 }
 
-impl IntoArg for &String {
-    fn into_arg(self) -> Arg {
-        self.as_str().into_arg()
-    }
+/// A list of ids (or any text) for a uuid list or text list column, or `in_list`.
+pub fn texts<S: AsRef<str>>(values: &[S]) -> Value {
+    Value::List(values.iter().map(|v| text(v.as_ref())).collect())
 }
 
-impl IntoArg for bool {
-    fn into_arg(self) -> Arg {
-        Arg::Param(Some(if self { "true" } else { "false" }.to_string()))
-    }
-}
-
-macro_rules! display_arg {
-    ($($ty:ty),*) => {$(
-        impl IntoArg for $ty {
-            fn into_arg(self) -> Arg {
-                Arg::Param(Some(self.to_string()))
-            }
-        }
-    )*};
-}
-display_arg!(i16, i32, i64, u16, u32, u64, usize);
-
-impl IntoArg for f64 {
-    fn into_arg(self) -> Arg {
-        Arg::Param(Some(crate::jsutil::number_to_string(self)))
-    }
-}
-
-impl IntoArg for DateTime<Utc> {
-    fn into_arg(self) -> Arg {
-        Arg::Param(Some(self.to_rfc3339_opts(SecondsFormat::Micros, true)))
-    }
-}
-
-/// JSON values are bound as their text; the query casts them (`{}::jsonb`).
-impl IntoArg for &Value {
-    fn into_arg(self) -> Arg {
-        Arg::Param(Some(js_json(self)))
-    }
-}
-
-impl IntoArg for Value {
-    fn into_arg(self) -> Arg {
-        Arg::Param(Some(js_json(&self)))
-    }
-}
-
-impl<T: IntoArg> IntoArg for Option<T> {
-    fn into_arg(self) -> Arg {
-        match self {
-            Some(value) => value.into_arg(),
-            None => Arg::Param(None),
-        }
-    }
-}
-
-/// An array parameter (`sql.array(values, type)`), bound as an array literal.
-pub struct PgArray(String);
-
-impl IntoArg for PgArray {
-    fn into_arg(self) -> Arg {
-        Arg::Param(Some(self.0))
-    }
-}
-
-/// An array of strings (text, uuid, …) as a Postgres array literal.
-pub fn array<S: AsRef<str>>(values: &[S]) -> PgArray {
-    let mut out = String::from("{");
-    for (i, value) in values.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
-        out.push('"');
-        for ch in crate::jsutil::to_text(value.as_ref()).chars() {
-            if ch == '"' || ch == '\\' {
-                out.push('\\');
-            }
-            out.push(ch);
-        }
-        out.push('"');
-    }
-    out.push('}');
-    PgArray(out)
-}
-
-impl Sql {
-    /// SQL text taken as is (`sql.unsafe`). Never pass anything a client sent.
-    pub fn raw(text: impl Into<String>) -> Sql {
-        Sql { text: text.into(), params: Vec::new() }
-    }
-
-    /// Builds a fragment from a template: each `{}` takes the next argument;
-    /// `{{` and `}}` are literal braces.
-    pub fn format(template: &str, args: Vec<Arg>) -> Sql {
-        let mut sql = Sql { text: String::with_capacity(template.len() + 16), params: Vec::new() };
-        let mut args = args.into_iter();
-        let mut chars = template.chars().peekable();
-        while let Some(ch) = chars.next() {
-            match ch {
-                '{' if chars.peek() == Some(&'{') => {
-                    chars.next();
-                    sql.text.push('{');
-                }
-                '}' if chars.peek() == Some(&'}') => {
-                    chars.next();
-                    sql.text.push('}');
-                }
-                '{' if chars.peek() == Some(&'}') => {
-                    chars.next();
-                    match args.next().expect("sql!: more placeholders than arguments") {
-                        Arg::Param(value) => {
-                            sql.params.push(value);
-                            sql.text.push_str(&format!("${}", sql.params.len()));
-                        }
-                        Arg::Fragment(fragment) => sql.splice(fragment),
-                    }
-                }
-                other => sql.text.push(other),
-            }
-        }
-        assert!(args.next().is_none(), "sql!: more arguments than placeholders");
-        sql
-    }
-
-    /// Appends a fragment, renumbering its parameters after this one's.
-    fn splice(&mut self, fragment: Sql) {
-        let offset = self.params.len();
-        if offset == 0 || fragment.params.is_empty() {
-            self.text.push_str(&fragment.text);
-        } else {
-            let bytes = fragment.text.as_bytes();
-            let mut i = 0;
-            let mut copied = 0;
-            let mut in_string = false;
-            while i < bytes.len() {
-                let b = bytes[i];
-                if b == b'\'' {
-                    in_string = !in_string;
-                } else if b == b'$' && !in_string {
-                    let start = i + 1;
-                    let mut end = start;
-                    while end < bytes.len() && bytes[end].is_ascii_digit() {
-                        end += 1;
-                    }
-                    if end > start {
-                        let n: usize = fragment.text[start..end].parse().expect("parameter number");
-                        self.text.push_str(&fragment.text[copied..i]);
-                        self.text.push_str(&format!("${}", n + offset));
-                        copied = end;
-                        i = end;
-                        continue;
-                    }
-                }
-                i += 1;
-            }
-            self.text.push_str(&fragment.text[copied..]);
-        }
-        self.params.extend(fragment.params);
-    }
-
-    pub fn text(&self) -> &str {
-        &self.text
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.text.trim().is_empty()
-    }
-}
-
-/// Builds a [`Sql`] fragment: `sql!("SELECT 1 FROM users WHERE id = {} AND {}", id, condition)`.
-#[macro_export]
-macro_rules! sql {
-    ($template:expr) => {
-        $crate::db::Sql::format($template, Vec::new())
-    };
-    ($template:expr, $($arg:expr),+ $(,)?) => {
-        $crate::db::Sql::format($template, vec![$($crate::db::IntoArg::into_arg($arg)),+])
-    };
-}
-
-/// A parameter sent as text, whatever type Postgres decides it has.
-#[derive(Debug)]
-struct TextParam<'a>(Option<&'a str>);
-
-impl ToSql for TextParam<'_> {
-    fn to_sql(&self, _ty: &Type, out: &mut BytesMut) -> Result<IsNull, Box<dyn StdError + Sync + Send>> {
-        match self.0 {
-            Some(text) => {
-                out.extend_from_slice(text.as_bytes());
-                Ok(IsNull::No)
-            }
-            None => Ok(IsNull::Yes),
-        }
-    }
-
-    fn accepts(_ty: &Type) -> bool {
-        true
-    }
-
-    fn encode_format(&self, _ty: &Type) -> Format {
-        Format::Text
-    }
-
-    tokio_postgres::types::to_sql_checked!();
+/// A list of ids for a uuid list column. Each id is parsed; one that is not a
+/// uuid is kept as text, which the database refuses as it would refuse it alone.
+pub fn uuids<S: AsRef<str>>(values: &[S]) -> Value {
+    Value::List(
+        values
+            .iter()
+            .map(|v| match hoie_database_client::Uuid::parse(v.as_ref()) {
+                Some(id) => Value::Uuid(id.0),
+                None => text(v.as_ref()),
+            })
+            .collect(),
+    )
 }
 
 // ---------------------------------------------------------------------------
 // Rows
 
-/// A column value, decoded by its Postgres type.
+/// A column value, as the server reads it.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Cell {
     Null,
     Bool(bool),
     Int(i64),
     Float(f64),
+    /// Text, and uuids as their hyphenated text.
     Text(String),
-    Json(Value),
+    Json(serde_json::Value),
     /// Microseconds since the Unix epoch.
     Time(i64),
     Array(Vec<Cell>),
 }
 
-const PG_EPOCH_MICROS: i64 = 946_684_800_000_000;
+const DAY_MICROS: i64 = 86_400_000_000;
 
-fn decode(ty: &Type, raw: &[u8]) -> Result<Cell, Box<dyn StdError + Sync + Send>> {
-    if let Kind::Array(element) = ty.kind() {
-        let array = pg::array_from_sql(raw)?;
-        let mut cells = Vec::new();
-        let mut values = array.values();
-        while let Some(value) = fallible_next(&mut values)? {
-            cells.push(match value {
-                Some(bytes) => decode(element, bytes)?,
-                None => Cell::Null,
-            });
-        }
-        return Ok(Cell::Array(cells));
-    }
-    Ok(match *ty {
-        // A function without a result, such as `pg_advisory_xact_lock`.
-        Type::VOID => Cell::Null,
-        Type::BOOL => Cell::Bool(pg::bool_from_sql(raw)?),
-        Type::INT2 => Cell::Int(pg::int2_from_sql(raw)?.into()),
-        Type::INT4 => Cell::Int(pg::int4_from_sql(raw)?.into()),
-        Type::INT8 => Cell::Int(pg::int8_from_sql(raw)?),
-        Type::OID => Cell::Int(pg::oid_from_sql(raw)?.into()),
-        Type::FLOAT4 => Cell::Float(pg::float4_from_sql(raw)?.into()),
-        Type::FLOAT8 => Cell::Float(pg::float8_from_sql(raw)?),
-        Type::TEXT | Type::VARCHAR | Type::BPCHAR | Type::NAME | Type::UNKNOWN => Cell::Text(pg::text_from_sql(raw)?.to_string()),
-        Type::UUID => Cell::Text(uuid::Uuid::from_bytes(pg::uuid_from_sql(raw)?).hyphenated().to_string()),
-        Type::JSON => Cell::Json(parse_json(raw)?),
-        Type::JSONB => {
-            if raw.first() != Some(&1) {
-                return Err("unsupported jsonb version".into());
+impl From<Value> for Cell {
+    fn from(value: Value) -> Self {
+        match value {
+            Value::Null => Cell::Null,
+            Value::Bool(b) => Cell::Bool(b),
+            Value::Int(i) => Cell::Int(i),
+            Value::Float(f) => Cell::Float(f),
+            Value::Decimal(d) => d.to_string().parse().map(Cell::Float).unwrap_or_else(|_| Cell::Text(d.to_string())),
+            Value::Text(s) => Cell::Text(s),
+            Value::Bytes(bytes) => Cell::Text(String::from_utf8_lossy(&bytes).into_owned()),
+            Value::Uuid(bytes) => Cell::Text(uuid::Uuid::from_bytes(bytes).hyphenated().to_string()),
+            Value::Timestamp(t) => Cell::Time(t),
+            Value::Date(days) => Cell::Time(i64::from(days) * DAY_MICROS),
+            Value::Json(mut json) => {
+                normalize_numbers(&mut json);
+                Cell::Json(json)
             }
-            Cell::Json(parse_json(&raw[1..])?)
+            Value::List(items) => Cell::Array(items.into_iter().map(Cell::from).collect()),
         }
-        Type::TIMESTAMPTZ | Type::TIMESTAMP => Cell::Time(pg::timestamp_from_sql(raw)? + PG_EPOCH_MICROS),
-        _ => return Err(format!("unsupported column type {ty}").into()),
-    })
-}
-
-fn fallible_next<'a>(values: &mut pg::ArrayValues<'a>) -> Result<Option<Option<&'a [u8]>>, Box<dyn StdError + Sync + Send>> {
-    use fallible_iterator::FallibleIterator;
-    values.next()
-}
-
-fn parse_json(raw: &[u8]) -> Result<Value, Box<dyn StdError + Sync + Send>> {
-    let mut deserializer = serde_json::Deserializer::from_slice(raw);
-    // What is stored was accepted through `http::read_json`, which bounds the depth.
-    deserializer.disable_recursion_limit();
-    let mut value: Value = serde::Deserialize::deserialize(&mut deserializer)?;
-    normalize_numbers(&mut value);
-    Ok(value)
-}
-
-impl<'a> FromSql<'a> for Cell {
-    fn from_sql(ty: &Type, raw: &'a [u8]) -> Result<Self, Box<dyn StdError + Sync + Send>> {
-        decode(ty, raw)
-    }
-
-    fn from_sql_null(_ty: &Type) -> Result<Self, Box<dyn StdError + Sync + Send>> {
-        Ok(Cell::Null)
-    }
-
-    fn accepts(_ty: &Type) -> bool {
-        true
     }
 }
 
@@ -421,16 +182,17 @@ pub fn micros_to_iso(micros: i64) -> String {
 impl Cell {
     /// The value as JSON, as the API's answers carry it: timestamps as ISO
     /// strings, 64-bit integers as numbers.
-    pub fn into_json(self) -> Value {
+    pub fn into_json(self) -> serde_json::Value {
+        use serde_json::Value as J;
         match self {
-            Cell::Null => Value::Null,
-            Cell::Bool(b) => Value::Bool(b),
-            Cell::Int(i) => Value::from(i),
+            Cell::Null => J::Null,
+            Cell::Bool(b) => J::Bool(b),
+            Cell::Int(i) => J::from(i),
             Cell::Float(f) => number_json(f),
-            Cell::Text(s) => Value::String(s),
+            Cell::Text(s) => J::String(s),
             Cell::Json(v) => v,
-            Cell::Time(t) => Value::String(micros_to_iso(t)),
-            Cell::Array(items) => Value::Array(items.into_iter().map(Cell::into_json).collect()),
+            Cell::Time(t) => J::String(micros_to_iso(t)),
+            Cell::Array(items) => J::Array(items.into_iter().map(Cell::into_json).collect()),
         }
     }
 }
@@ -441,16 +203,18 @@ pub struct Row {
     columns: Vec<(String, Cell)>,
 }
 
-impl Row {
-    fn from_pg(row: &tokio_postgres::Row) -> Result<Row, DbError> {
-        let mut columns = Vec::with_capacity(row.len());
-        for (index, column) in row.columns().iter().enumerate() {
-            let cell: Cell = row.try_get(index).map_err(|e| DbError::Decode(format!("column {}: {e}", column.name())))?;
-            columns.push((column.name().to_string(), cell));
-        }
-        Ok(Row { columns })
+impl From<hoie_database_client::Row> for Row {
+    fn from(row: hoie_database_client::Row) -> Self {
+        let names = row.columns().to_vec();
+        Row { columns: names.into_iter().zip(row.into_values().into_iter().map(Cell::from)).collect() }
     }
+}
 
+fn rows(rows: hoie_database_client::Rows) -> Vec<Row> {
+    rows.into_vec().into_iter().map(Row::from).collect()
+}
+
+impl Row {
     /// The value of a column; panics when the query has no such column (a bug in the query).
     pub fn cell(&self, name: &str) -> &Cell {
         self.columns
@@ -506,16 +270,16 @@ impl Row {
         self.opt_i64(name).unwrap_or(0)
     }
 
-    /// A json or jsonb column; NULL reads as JSON null.
-    pub fn json(&self, name: &str) -> Value {
+    /// A json column; NULL reads as JSON null.
+    pub fn json(&self, name: &str) -> serde_json::Value {
         match self.cell(name) {
-            Cell::Null => Value::Null,
+            Cell::Null => serde_json::Value::Null,
             Cell::Json(v) => v.clone(),
             other => other.clone().into_json(),
         }
     }
 
-    pub fn opt_json(&self, name: &str) -> Option<Value> {
+    pub fn opt_json(&self, name: &str) -> Option<serde_json::Value> {
         match self.cell(name) {
             Cell::Null => None,
             _ => Some(self.json(name)),
@@ -546,7 +310,7 @@ impl Row {
         self.opt_iso(name).unwrap_or_default()
     }
 
-    /// A text[] or uuid[] column; NULL reads as empty, NULL elements are skipped.
+    /// A list of text or uuids; NULL reads as empty, NULL items are skipped.
     pub fn strings(&self, name: &str) -> Vec<String> {
         match self.cell(name) {
             Cell::Null => Vec::new(),
@@ -557,137 +321,139 @@ impl Row {
                     _ => None,
                 })
                 .collect(),
-            other => panic!("column {name} is not an array: {other:?}"),
+            other => panic!("column {name} is not a list: {other:?}"),
         }
     }
 
     /// The column as JSON (see [`Cell::into_json`]).
-    pub fn value(&self, name: &str) -> Value {
+    pub fn value(&self, name: &str) -> serde_json::Value {
         self.cell(name).clone().into_json()
     }
 
     /// The whole row as a JSON object, columns in query order.
-    pub fn to_json(&self) -> Map<String, Value> {
+    pub fn to_json(&self) -> Map<String, serde_json::Value> {
         self.columns.iter().map(|(name, cell)| (name.clone(), cell.clone().into_json())).collect()
     }
+}
+
+/// What a write did: how many rows it inserted, updated or deleted, and what
+/// its `returning` asked for.
+#[derive(Debug, Clone, Default)]
+pub struct Written {
+    pub affected: u64,
+    pub rows: Vec<Row>,
+}
+
+impl Written {
+    /// The first returned row, if any.
+    pub fn first(self) -> Option<Row> {
+        self.rows.into_iter().next()
+    }
+}
+
+fn written(result: hoie_database_client::Rows) -> Written {
+    Written { affected: result.affected(), rows: rows(result) }
 }
 
 // ---------------------------------------------------------------------------
 // Connections
 
-static POOL: OnceLock<Pool> = OnceLock::new();
+static CLIENT: OnceLock<Client> = OnceLock::new();
 
-/// Connects the pool. libpq's `?host=/socket/dir` form is understood, and a
-/// URL without a user connects as the operating-system user, as libpq does.
-/// `?host=/socket/dir`: the directory of a Unix socket. The host name of the
-/// URL is then not used, and the socket is the one of the URL's port (5432
-/// without one).
-fn socket_config(url: &str) -> Option<tokio_postgres::Config> {
-    let parsed = url::Url::parse(url).ok()?;
-    let directory = parsed.query_pairs().find(|(key, value)| key == "host" && value.starts_with('/')).map(|(_, value)| value.into_owned())?;
-    let decode = |text: &str| crate::jsutil::decode_uri_component(text).unwrap_or_else(|| text.to_string());
-    let mut config = tokio_postgres::Config::new();
-    let directory = directory.trim_end_matches('/');
-    config.host_path(if directory.is_empty() { "/" } else { directory });
-    config.port(parsed.port().unwrap_or(5432));
-    if !parsed.username().is_empty() {
-        config.user(decode(parsed.username()));
-    }
-    if let Some(password) = parsed.password() {
-        config.password(decode(password));
-    }
-    let database = decode(parsed.path().trim_start_matches('/'));
-    if !database.is_empty() {
-        config.dbname(&database);
-    }
-    Some(config)
+fn has_param(url: &str, name: &str) -> bool {
+    let Some((_, query)) = url.split_once('?') else { return false };
+    query.split('&').any(|pair| pair.split_once('=').map_or(pair, |(key, _)| key) == name)
 }
 
+/// The client's settings from `DATABASE_URL` (`database://doc:<password>@host:5454`):
+/// a pool of `max` connections unless the URL sets `?pool=`.
+pub fn config(url: &str, max: usize) -> Result<Config, DbError> {
+    let mut config = Config::from_url(url)?;
+    if !has_param(url, "pool") {
+        config.pool_size = max.max(1);
+    }
+    Ok(config)
+}
+
+/// Sets up the pool. Nothing is connected yet: the first statement connects.
 pub fn connect(url: &str, max: usize) -> Result<(), DbError> {
-    let mut config = match socket_config(url) {
-        Some(config) => config,
-        None => tokio_postgres::Config::from_str(url).map_err(DbError::Postgres)?,
-    };
-    if config.get_user().is_none() {
-        config.user(std::env::var("USER").unwrap_or_else(|_| "postgres".into()));
-    }
-    if config.get_dbname().is_none() {
-        let user = config.get_user().unwrap_or("postgres").to_string();
-        config.dbname(&user);
-    }
-    let manager = Manager::from_config(config, NoTls, ManagerConfig { recycling_method: RecyclingMethod::Fast });
-    let pool = Pool::builder(manager).max_size(max.max(1)).build().map_err(|e| DbError::Pool(e.to_string()))?;
-    POOL.set(pool).map_err(|_| DbError::Pool("the database is already connected".into()))
+    let client = Client::lazy(config(url, max)?);
+    CLIENT.set(client).map_err(|_| DbError::Decode("the database is already connected".into()))
 }
 
-fn pool() -> &'static Pool {
-    POOL.get().expect("the database is not connected")
+/// The pooled client.
+pub fn client() -> &'static Client {
+    CLIENT.get().expect("the database is not connected")
 }
 
 pub async fn disconnect() {
-    if let Some(pool) = POOL.get() {
-        pool.close();
+    if let Some(client) = CLIENT.get() {
+        client.close();
     }
 }
 
-/// Where a query runs: on any pooled connection, or inside a transaction.
+/// Where a statement runs: on any pooled connection, or inside a transaction.
 #[derive(Clone, Copy)]
 pub enum Conn<'a> {
     Pool,
-    Tx(&'a tokio_postgres::Transaction<'a>),
+    Tx(&'a Transaction),
 }
 
-/// Queries outside a transaction.
+/// Statements outside a transaction.
 pub fn db() -> Conn<'static> {
     Conn::Pool
 }
 
 impl Conn<'_> {
-    pub async fn query(self, query: Sql) -> Result<Vec<Row>, DbError> {
-        let params: Vec<TextParam> = query.params.iter().map(|p| TextParam(p.as_deref())).collect();
-        let typed: Vec<(&(dyn ToSql + Sync), Type)> = params.iter().map(|p| (p as &(dyn ToSql + Sync), Type::UNKNOWN)).collect();
-        let rows = match self {
-            Conn::Pool => {
-                let client = pool().get().await.map_err(|e| DbError::Pool(e.to_string()))?;
-                client.query_typed(&query.text, &typed).await?
-            }
-            Conn::Tx(tx) => tx.query_typed(&query.text, &typed).await?,
+    pub async fn query(self, query: Query) -> Result<Vec<Row>, DbError> {
+        let result = match self {
+            Conn::Pool => client().query(query).await?,
+            Conn::Tx(tx) => tx.query(query).await?,
         };
-        rows.iter().map(Row::from_pg).collect()
+        Ok(rows(result))
     }
 
-    /// The first row, if any (`const [row] = await sql\`…\``).
-    pub async fn first(self, query: Sql) -> Result<Option<Row>, DbError> {
+    /// The first row, if any.
+    pub async fn first(self, query: Query) -> Result<Option<Row>, DbError> {
         Ok(self.query(query).await?.into_iter().next())
     }
 
-    /// Runs a statement for its effect.
-    pub async fn execute(self, query: Sql) -> Result<(), DbError> {
-        self.query(query).await.map(|_| ())
+    pub async fn insert(self, insert: Insert) -> Result<Written, DbError> {
+        let result = match self {
+            Conn::Pool => client().insert(insert).await?,
+            Conn::Tx(tx) => tx.insert(insert).await?,
+        };
+        Ok(written(result))
     }
 
-    /// Several statements at once, without parameters (migrations).
-    pub async fn batch(self, text: &str) -> Result<(), DbError> {
-        match self {
-            Conn::Pool => {
-                let client = pool().get().await.map_err(|e| DbError::Pool(e.to_string()))?;
-                client.batch_execute(text).await?;
-            }
-            Conn::Tx(tx) => tx.batch_execute(text).await?,
-        }
-        Ok(())
+    pub async fn update(self, update: Update) -> Result<Written, DbError> {
+        let result = match self {
+            Conn::Pool => client().update(update).await?,
+            Conn::Tx(tx) => tx.update(update).await?,
+        };
+        Ok(written(result))
+    }
+
+    pub async fn delete(self, delete: Delete) -> Result<Written, DbError> {
+        let result = match self {
+            Conn::Pool => client().delete(delete).await?,
+            Conn::Tx(tx) => tx.delete(delete).await?,
+        };
+        Ok(written(result))
     }
 }
 
-/// Runs `body` in a transaction (`sql.begin`): committed when it returns `Ok`,
-/// rolled back when it returns `Err`.
+/// Runs `body` in a transaction: committed when it returns `Ok`, rolled back
+/// when it returns `Err`. The transaction has the database to itself while
+/// it runs (other writers wait for it; readers don't), and `body` runs once.
+/// Inside it, write only through the `Conn` it is given: a write through
+/// [`db`] would wait for this transaction to end.
 pub async fn begin<T, E, F>(body: F) -> Result<T, E>
 where
     E: From<DbError>,
     F: for<'c> AsyncFnOnce(Conn<'c>) -> Result<T, E>,
 {
-    let mut client = pool().get().await.map_err(|e| DbError::Pool(e.to_string()))?;
-    let tx = client.transaction().await.map_err(DbError::from)?;
+    let tx = client().begin().await.map_err(DbError::from)?;
     match body(Conn::Tx(&tx)).await {
         Ok(value) => {
             tx.commit().await.map_err(DbError::from)?;
@@ -701,83 +467,29 @@ where
     }
 }
 
-// ---------------------------------------------------------------------------
-// Migrations: the files in `migrations/`, applied in this order.
-
-pub const MIGRATIONS: &[(&str, &str)] = &[
-    ("001_initial", include_str!("../migrations/001_initial.sql")),
-    ("002_bases", include_str!("../migrations/002_bases.sql")),
-    ("003_cell_time_zone", include_str!("../migrations/003_cell_time_zone.sql")),
-    ("004_realtime_leader", include_str!("../migrations/004_realtime_leader.sql")),
-    ("005_sso", include_str!("../migrations/005_sso.sql")),
-];
-
-pub async fn migrate() -> Result<(), DbError> {
-    db().execute(sql!(
-        "CREATE TABLE IF NOT EXISTS schema_migrations (name text PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())"
-    ))
-    .await?;
-    let applied: Vec<String> = db().query(sql!("SELECT name FROM schema_migrations")).await?.iter().map(|row| row.str("name")).collect();
-    for (name, text) in MIGRATIONS {
-        if applied.iter().any(|done| done == name) {
-            continue;
-        }
-        let ran = begin(async |tx| -> Result<bool, DbError> {
-            tx.execute(sql!("SELECT pg_advisory_xact_lock(726354)")).await?;
-            // Another copy of the server may have applied it while this one waited for the lock.
-            if tx.first(sql!("SELECT 1 AS done FROM schema_migrations WHERE name = {}", *name)).await?.is_some() {
-                return Ok(false);
-            }
-            tx.batch(text).await?;
-            tx.execute(sql!("INSERT INTO schema_migrations (name) VALUES ({})", *name)).await?;
-            Ok(true)
-        })
-        .await?;
-        // This line is logged whether or not this copy ran the migration (the
-        // API suite's `server-process.test.ts` reads it from both copies).
-        let _ = ran;
-        logger::info_with("migration applied", serde_json::json!({ "name": name }));
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn builds_queries_from_templates() {
-        let condition = sql!("p.id = {} AND p.deleted_at IS NULL", "abc");
-        let query = sql!("SELECT {} FROM pages p WHERE p.space_id = {} AND {} LIMIT {}", Sql::raw("p.id"), "space", condition, 5);
-        assert_eq!(query.text, "SELECT p.id FROM pages p WHERE p.space_id = $1 AND p.id = $2 AND p.deleted_at IS NULL LIMIT $3");
-        assert_eq!(query.params, vec![Some("space".to_string()), Some("abc".to_string()), Some("5".to_string())]);
-    }
-
-    #[test]
-    fn renumbers_nested_parameters() {
-        let inner = sql!("(a = {} OR b = {} OR c = '$1')", 1, 2);
-        let outer = sql!("x = {} AND {} AND y = {} AND {}", "x", &inner, None::<String>, inner);
-        assert_eq!(outer.text, "x = $1 AND (a = $2 OR b = $3 OR c = '$1') AND y = $4 AND (a = $5 OR b = $6 OR c = '$1')");
-        assert_eq!(outer.params.len(), 6);
-        assert_eq!(outer.params[3], None);
-    }
-
-    #[test]
-    fn keeps_literal_braces() {
-        let query = sql!("SELECT COALESCE(settings, '{{}}'::jsonb) -> {}", "key");
-        assert_eq!(query.text, "SELECT COALESCE(settings, '{}'::jsonb) -> $1");
-    }
-
-    #[test]
-    fn writes_array_literals() {
-        assert_eq!(array(&["a", "b\"c", "d\\e", ""]).0, r#"{"a","b\"c","d\\e",""}"#);
-        assert_eq!(array::<&str>(&[]).0, "{}");
-    }
 
     #[test]
     fn formats_timestamps_like_javascript() {
         assert_eq!(micros_to_iso(1_767_268_800_123_999), "2026-01-01T12:00:00.123Z");
         assert_eq!(micros_to_iso(0), "1970-01-01T00:00:00.000Z");
         assert_eq!(micros_to_iso(-1), "1969-12-31T23:59:59.999Z");
+    }
+
+    #[test]
+    fn reads_cells_as_the_api_carries_them() {
+        let id = hoie_database_client::Uuid::parse("0b6f1c0e-8a3e-4c4e-9a43-2a1f7d1e5b00").unwrap();
+        assert_eq!(Cell::from(Value::Uuid(id.0)), Cell::Text("0b6f1c0e-8a3e-4c4e-9a43-2a1f7d1e5b00".into()));
+        assert_eq!(Cell::from(Value::Timestamp(5)), Cell::Time(5));
+        assert_eq!(Cell::from(Value::List(vec![Value::Text("a".into()), Value::Null])), Cell::Array(vec![Cell::Text("a".into()), Cell::Null]));
+    }
+
+    #[test]
+    fn pool_size_comes_from_the_url_or_the_setting() {
+        assert_eq!(config("database://doc:pw@127.0.0.1:5454", 7).unwrap().pool_size, 7);
+        assert_eq!(config("database://doc:pw@127.0.0.1:5454?pool=3", 7).unwrap().pool_size, 3);
+        assert!(config("postgres://doc:pw@localhost:5432/doc", 5).is_err());
     }
 }

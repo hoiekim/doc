@@ -1,13 +1,13 @@
 //! `/notifications/*`.
 
+use hoie_database_client::{col, count, exists, list_of, now, KeyRange, Query, Update};
 use serde_json::{json, Value};
 
-use crate::db::{array, db, Sql};
+use crate::db::db;
+use crate::handler;
 use crate::http::{bad_request, empty, get, post, read_json, Ctx, Reply, Result, Route};
-use crate::permissions::readable_space_ids;
-use crate::users::user_ref_json;
+use crate::users::user_ref;
 use crate::validate::{input, Input};
-use crate::{handler, sql};
 
 async fn list(ctx: &mut Ctx) -> Result<Reply> {
     let query = Input::query(ctx);
@@ -15,36 +15,85 @@ async fn list(ctx: &mut Ctx) -> Result<Reply> {
     let offset = query.integer("offset", 0, 100_000)?.unwrap_or(0);
     let unread_only = query.boolean("unread")?.unwrap_or(false);
     let user_id = ctx.user().id.clone();
+    let can_read_page = exists(
+        Query::table("space_members")
+            .alias("sm")
+            .index("space_members_space_idx", KeyRange::eq([col("p.space_id")]))
+            .filter(
+                col("sm.user_id").eq(user_id.as_str()).or(col("sm.group_id").in_list(list_of(
+                    Query::table("group_members")
+                        .alias("gm")
+                        .index("group_members_user_idx", KeyRange::eq([user_id.as_str()]))
+                        .columns(["group_id"]),
+                ))),
+            ),
+    );
+    let mut q = Query::table("notifications")
+        .alias("n")
+        .index("notifications_user_idx", KeyRange::eq([user_id.as_str()]))
+        .left_join(Query::table("users").alias("a").key([col("n.actor_id")]))
+        .left_join(
+            Query::table("pages")
+                .alias("p")
+                .key([col("n.page_id")])
+                .filter(col("p.deleted_at").is_null().and(can_read_page)),
+        )
+        .left_join(Query::table("spaces").alias("s").key([col("p.space_id")]))
+        .left_join(Query::table("comments").alias("c").key([col("n.comment_id")]));
+    if unread_only {
+        q = q.filter(col("n.read_at").is_null());
+    }
     let rows = db()
-        .query(sql!(
-            "SELECT n.id, n.kind, n.data, n.created_at, n.read_at, {} AS actor,
-               CASE WHEN p.id IS NULL THEN NULL ELSE json_build_object(
-                 'id', p.id, 'slugId', p.slug_id, 'title', p.title, 'icon', p.icon, 'spaceId', p.space_id, 'spaceSlug', s.slug) END AS page,
-               CASE WHEN c.id IS NULL OR p.id IS NULL THEN NULL ELSE json_build_object('id', c.id, 'parentId', c.parent_id) END AS comment
-             FROM notifications n
-             LEFT JOIN users a ON a.id = n.actor_id
-             LEFT JOIN pages p ON p.id = n.page_id AND p.deleted_at IS NULL AND p.space_id IN {}
-             LEFT JOIN spaces s ON s.id = p.space_id
-             LEFT JOIN comments c ON c.id = n.comment_id
-             WHERE n.user_id = {} AND (NOT {} OR n.read_at IS NULL)
-             ORDER BY n.created_at DESC, n.id LIMIT {} OFFSET {}",
-            Sql::raw(user_ref_json("a")),
-            readable_space_ids(&user_id),
-            &user_id,
-            unread_only,
-            limit,
-            offset
-        ))
+        .query(
+            q.offset(offset as u64)
+                .limit(limit as u64)
+                .select("id", col("n.id"))
+                .select("kind", col("n.kind"))
+                .select("data", col("n.data"))
+                .select("created_at", col("n.created_at"))
+                .select("read_at", col("n.read_at"))
+                .select("actor_user_id", col("a.id"))
+                .select("actor_name", col("a.name"))
+                .select("actor_avatar", col("a.avatar"))
+                .select("page_id", col("p.id"))
+                .select("page_slug_id", col("p.slug_id"))
+                .select("page_title", col("p.title"))
+                .select("page_icon", col("p.icon"))
+                .select("page_space_id", col("p.space_id"))
+                .select("space_slug", col("s.slug"))
+                .select("comment_id", col("c.id"))
+                .select("comment_parent_id", col("c.parent_id")),
+        )
         .await?;
     let list: Vec<Value> = rows
         .iter()
         .map(|r| {
+            let actor = match r.opt_str("actor_user_id") {
+                Some(id) => user_ref(&id, &r.str("actor_name"), r.opt_str("actor_avatar").as_deref()),
+                None => Value::Null,
+            };
+            let page_id = r.opt_str("page_id");
+            let page = match &page_id {
+                Some(id) => json!({
+                    "id": id,
+                    "slugId": r.str("page_slug_id"),
+                    "title": r.value("page_title"),
+                    "icon": r.value("page_icon"),
+                    "spaceId": r.str("page_space_id"),
+                    "spaceSlug": r.value("space_slug"),
+                }),
+                None => Value::Null,
+            };
+            let comment = match (r.opt_str("comment_id"), &page_id) {
+                (Some(id), Some(_)) => json!({ "id": id, "parentId": r.value("comment_parent_id") }),
+                _ => Value::Null,
+            };
             json!({
                 "id": r.str("id"),
                 "kind": r.str("kind"),
-                "actor": r.json("actor"),
-                "page": r.json("page"),
-                "comment": r.json("comment"),
+                "actor": actor,
+                "page": page,
+                "comment": comment,
                 "data": r.opt_json("data").filter(|data| !data.is_null()).unwrap_or_else(|| json!({})),
                 "createdAt": r.iso("created_at"),
                 "readAt": r.opt_iso("read_at"),
@@ -55,26 +104,41 @@ async fn list(ctx: &mut Ctx) -> Result<Reply> {
 }
 
 async fn unread_count(ctx: &mut Ctx) -> Result<Reply> {
-    let row = db().first(sql!("SELECT count(*)::int AS count FROM notifications WHERE user_id = {} AND read_at IS NULL", &ctx.user().id)).await?;
+    let row = db()
+        .first(
+            Query::table("notifications")
+                .index("notifications_user_idx", KeyRange::eq([ctx.user().id.as_str()]))
+                .filter(col("read_at").is_null())
+                .select("count", count()),
+        )
+        .await?;
     Ok(json!({ "count": row.map_or(0, |r| r.i64("count")) }).into())
 }
 
 async fn read(ctx: &mut Ctx) -> Result<Reply> {
     let ids = input(read_json(ctx).await?).uuids("ids", 500)?.ok_or_else(|| bad_request("ids is required"))?;
     if !ids.is_empty() {
-        db().execute(sql!(
-            "UPDATE notifications SET read_at = now()
-             WHERE user_id = {} AND id = ANY({}::uuid[]) AND read_at IS NULL",
-            &ctx.user().id,
-            array(&ids)
-        ))
+        db().update(
+            Update::rows(
+                Query::table("notifications")
+                    .keys(ids.iter().map(|id| [id.as_str()]))
+                    .filter(col("user_id").eq(ctx.user().id.as_str()).and(col("read_at").is_null())),
+            )
+            .set("read_at", now()),
+        )
         .await?;
     }
     empty()
 }
 
 async fn read_all(ctx: &mut Ctx) -> Result<Reply> {
-    db().execute(sql!("UPDATE notifications SET read_at = now() WHERE user_id = {} AND read_at IS NULL", &ctx.user().id)).await?;
+    db().update(
+        Update::table("notifications")
+            .index("notifications_user_idx", KeyRange::eq([ctx.user().id.as_str()]))
+            .filter(col("read_at").is_null())
+            .set("read_at", now()),
+    )
+    .await?;
     empty()
 }
 

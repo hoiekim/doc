@@ -1,23 +1,24 @@
 //! `/auth/*` and `/setup`: first-run setup, password sign-in and sign-out,
 //! password changes and resets, and sessions.
 
+use hoie_database_client::{col, minutes, now, Delete, Insert, KeyRange, Query, Update};
 use serde_json::{json, Value};
 
 use crate::auth::{cleared_session_cookie, hash_token, revoke_user_sessions, sign_in, sign_out};
 use crate::common::ids::token;
 use crate::config::config;
-use crate::db::{begin, db};
+use crate::db::{begin, db, text};
 use crate::emails::{render_mail, Action};
+use crate::handler;
 use crate::http::{bad_request, empty, forbidden_with, get, http_error, post, public_get, public_post, read_json, AppError, Ctx, Reply, Result, Route};
 use crate::jsutil::encode_uri_component;
 use crate::mail::send_mail;
 use crate::ratelimit::{rate_limit, DEFAULT_LIMIT};
 use crate::realtime::hub::disconnect_user;
-use crate::spaces::{get_workspace, init_workspace, lock_setup};
+use crate::spaces::{get_workspace, init_workspace};
 use crate::sso::{provider_logout, require_local_login};
 use crate::users::{find_user_by_id, hash_password, to_user, verify_password, UserRow};
 use crate::validate::{input, max, normalize_email, StringRule, EMAIL_RULE, NAME_RULE, PASSWORD_RULE};
-use crate::{handler, sql};
 
 const RESET_PURPOSE: &str = "password-reset";
 const RESET_MINUTES: i64 = 30;
@@ -36,8 +37,8 @@ fn user_reply(user: &UserRow) -> Result<Reply> {
 }
 
 async fn setup_status(_ctx: &mut Ctx) -> Result<Reply> {
-    let row = db().first(sql!("SELECT EXISTS (SELECT 1 FROM users) AS has_users")).await?;
-    Ok(json!({ "needsSetup": !row.is_some_and(|r| r.bool("has_users")) }).into())
+    let has_users = db().first(Query::table("users").whole().columns(["id"]).limit(1)).await?.is_some();
+    Ok(json!({ "needsSetup": !has_users }).into())
 }
 
 async fn setup(ctx: &mut Ctx) -> Result<Reply> {
@@ -49,20 +50,21 @@ async fn setup(ctx: &mut Ctx) -> Result<Reply> {
     let email = normalize_email(&body.string("email", EMAIL_RULE)?)?;
     let password_hash = hash_password(&body.string("password", PASSWORD_RULE)?).await?;
     let user = begin(async |tx| -> Result<UserRow> {
-        lock_setup(tx).await?;
-        let existing = tx.first(sql!("SELECT EXISTS (SELECT 1 FROM users) AS has_users")).await?;
-        if existing.is_some_and(|r| r.bool("has_users")) {
+        // `begin` holds the exclusive write lock, serializing first-run setup.
+        if tx.first(Query::table("users").whole().columns(["id"]).limit(1)).await?.is_some() {
             return Err(forbidden_with("Setup has already been completed"));
         }
         let owner = tx
-            .first(sql!(
-                "INSERT INTO users (email, name, password_hash, role) VALUES ({}, {}, {}, 'owner')
-                 RETURNING *",
-                &email,
-                &name,
-                &password_hash
-            ))
+            .insert(
+                Insert::into("users")
+                    .set("email", text(&email))
+                    .set("name", text(&name))
+                    .set("password_hash", &password_hash)
+                    .set("role", "owner")
+                    .returning_all(),
+            )
             .await?
+            .first()
             .ok_or_else(|| AppError::other("creating the owner returned no row"))?;
         let owner = UserRow::from_row(&owner);
         init_workspace(tx, &workspace_name, &owner.id).await?;
@@ -82,9 +84,11 @@ async fn login(ctx: &mut Ctx) -> Result<Reply> {
     // While single sign-on is on, an account linked to the provider signs in
     // only through it, even with AUTH_LOCAL_LOGIN, so a person the provider
     // disabled can't come back with a password: it is looked up as an unknown one.
-    let row = db()
-        .first(sql!("SELECT * FROM users WHERE lower(email) = {} AND ({} OR auth_sub IS NULL)", &email, config().sso.is_none()))
-        .await?;
+    let mut query = Query::table("users").index("users_email_key", KeyRange::eq([text(&email)]));
+    if config().sso.is_some() {
+        query = query.filter(col("auth_sub").is_null());
+    }
+    let row = db().first(query).await?;
     let user = row.map(|row| UserRow::from_row(&row));
     let valid = verify_password(&password, user.as_ref().and_then(|u| u.password_hash.as_deref())).await;
     let Some(user) = user.filter(|u| valid && u.deactivated_at.is_none()) else { return Err(invalid_credentials()) };
@@ -107,26 +111,25 @@ async fn forgot_password(ctx: &mut Ctx) -> Result<Reply> {
     let body = input(read_json(ctx).await?);
     let email = body.string("email", EMAIL_RULE)?.to_lowercase();
     // Nothing for an account linked to the provider while single sign-on is on, as at /auth/login.
-    let user = db()
-        .first(sql!(
-            "SELECT id, email, name FROM users
-             WHERE lower(email) = {} AND deactivated_at IS NULL AND ({} OR auth_sub IS NULL)",
-            &email,
-            config().sso.is_none()
-        ))
-        .await?;
+    let mut query = Query::table("users")
+        .index("users_email_key", KeyRange::eq([text(&email)]))
+        .filter(col("deactivated_at").is_null())
+        .columns(["id", "email", "name"]);
+    if config().sso.is_some() {
+        query = query.filter(col("auth_sub").is_null());
+    }
+    let user = db().first(query).await?;
     if let Some(user) = user {
         let value = token();
         let user_id = user.str("id");
-        db().execute(sql!("DELETE FROM user_tokens WHERE user_id = {} AND purpose = {}", &user_id, RESET_PURPOSE)).await?;
-        db().execute(sql!(
-            "INSERT INTO user_tokens (user_id, purpose, token_hash, expires_at)
-             VALUES ({}, {}, {}, now() + make_interval(mins => {}))",
-            &user_id,
-            RESET_PURPOSE,
-            hash_token(&value),
-            RESET_MINUTES
-        ))
+        db().delete(Delete::from("user_tokens").index("user_tokens_user_idx", KeyRange::eq([user_id.as_str(), RESET_PURPOSE]))).await?;
+        db().insert(
+            Insert::into("user_tokens")
+                .set("user_id", &user_id)
+                .set("purpose", RESET_PURPOSE)
+                .set("token_hash", hash_token(&value))
+                .set("expires_at", now() + minutes(RESET_MINUTES)),
+        )
         .await?;
         let workspace = get_workspace().await?;
         let workspace_name = workspace["name"].as_str().filter(|n| !n.is_empty()).unwrap_or("workspace");
@@ -150,21 +153,27 @@ async fn reset_password(ctx: &mut Ctx) -> Result<Reply> {
     let value = body.string("token", max(200))?;
     let password_hash = hash_password(&body.string("password", PASSWORD_RULE)?).await?;
     // While single sign-on is on, a link sent before the account was linked to the provider no longer works, as at /auth/login.
+    let mut user_join = Query::table("users").alias("u").key([col("t.user_id")]).filter(col("u.deactivated_at").is_null());
+    if config().sso.is_some() {
+        user_join = user_join.filter(col("u.auth_sub").is_null());
+    }
     let row = db()
-        .first(sql!(
-            "DELETE FROM user_tokens t USING users u
-             WHERE t.token_hash = {} AND t.purpose = {} AND t.expires_at > now()
-               AND u.id = t.user_id AND u.deactivated_at IS NULL AND ({} OR u.auth_sub IS NULL)
-             RETURNING t.user_id",
-            hash_token(&value),
-            RESET_PURPOSE,
-            config().sso.is_none()
-        ))
-        .await?;
+        .delete(
+            Delete::rows(
+                Query::table("user_tokens")
+                    .alias("t")
+                    .index("user_tokens_token_hash_key", KeyRange::eq([hash_token(&value)]))
+                    .join(user_join)
+                    .filter(col("t.purpose").eq(RESET_PURPOSE).and(col("t.expires_at").gt(now()))),
+            )
+            .returning(["user_id"]),
+        )
+        .await?
+        .first();
     let Some(row) = row else { return Err(bad_request("This reset link is invalid or has expired")) };
     let user_id = row.str("user_id");
-    db().execute(sql!("UPDATE users SET password_hash = {}, updated_at = now() WHERE id = {}", &password_hash, &user_id)).await?;
-    db().execute(sql!("DELETE FROM user_tokens WHERE user_id = {} AND purpose = {}", &user_id, RESET_PURPOSE)).await?;
+    db().update(Update::table("users").key([&user_id]).set("password_hash", &password_hash).set("updated_at", now())).await?;
+    db().delete(Delete::from("user_tokens").index("user_tokens_user_idx", KeyRange::eq([user_id.as_str(), RESET_PURPOSE]))).await?;
     revoke_user_sessions(&user_id, None).await?;
     disconnect_user(&user_id);
     sign_in(ctx, &user_id, None).await?;
@@ -179,11 +188,11 @@ async fn change_password(ctx: &mut Ctx) -> Result<Reply> {
     let current = body.string("currentPassword", TYPED_PASSWORD)?;
     let next = body.string("newPassword", PASSWORD_RULE)?;
     let user = ctx.user().clone();
-    let row = db().first(sql!("SELECT password_hash FROM users WHERE id = {}", &user.id)).await?;
+    let row = db().first(Query::table("users").key([&user.id]).columns(["password_hash"])).await?;
     if !verify_password(&current, row.and_then(|r| r.opt_str("password_hash")).as_deref()).await {
         return Err(http_error(400, "invalid_password", "Current password is incorrect"));
     }
-    db().execute(sql!("UPDATE users SET password_hash = {}, updated_at = now() WHERE id = {}", hash_password(&next).await?, &user.id)).await?;
+    db().update(Update::table("users").key([&user.id]).set("password_hash", hash_password(&next).await?).set("updated_at", now())).await?;
     revoke_user_sessions(&user.id, Some(&session_id)).await?;
     send_mail(render_mail(
         &user.email,
@@ -200,11 +209,13 @@ async fn change_password(ctx: &mut Ctx) -> Result<Reply> {
 async fn sessions(ctx: &mut Ctx) -> Result<Reply> {
     let current = ctx.require_session()?.id.clone();
     let rows = db()
-        .query(sql!(
-            "SELECT id, user_agent, ip, created_at, last_seen_at FROM sessions
-             WHERE user_id = {} AND expires_at > now() ORDER BY last_seen_at DESC",
-            &ctx.user().id
-        ))
+        .query(
+            Query::table("sessions")
+                .index("sessions_user_idx", KeyRange::eq([&ctx.user().id]))
+                .filter(col("expires_at").gt(now()))
+                .columns(["id", "user_agent", "ip", "created_at", "last_seen_at"])
+                .order_by(col("last_seen_at").desc()),
+        )
         .await?;
     Ok(Value::Array(
         rows.iter()
@@ -226,7 +237,7 @@ async fn sessions(ctx: &mut Ctx) -> Result<Reply> {
 async fn revoke_session(ctx: &mut Ctx) -> Result<Reply> {
     let current = ctx.require_session()?.id.clone();
     let id = input(read_json(ctx).await?).uuid("id")?;
-    db().execute(sql!("DELETE FROM sessions WHERE id = {} AND user_id = {}", &id, &ctx.user().id)).await?;
+    db().delete(Delete::from("sessions").key([&id]).filter(col("user_id").eq(&ctx.user().id))).await?;
     if id == current {
         ctx.cookies.push(cleared_session_cookie());
     }

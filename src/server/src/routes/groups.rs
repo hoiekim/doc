@@ -1,23 +1,28 @@
 //! `/groups/*`.
 
+use hoie_database_client::{col, count, now, scalar, val, Delete, Insert, KeyRange, Query, Update};
 use serde_json::{json, Value};
 
 use crate::common::ids::is_uuid;
-use crate::db::{array, db, Row, Sql};
+use crate::db::{self, db, Row};
+use crate::handler;
 use crate::http::{bad_request, conflict, empty, forbidden_with, get, http_error, not_found, post, read_json, Ctx, Reply, Result, Route};
 use crate::permissions::require_workspace_admin;
 use crate::realtime::hub::membership_changed;
 use crate::users::{to_user, UserRow};
 use crate::validate::{input, max, Input};
-use crate::{handler, sql};
 
-fn group_query() -> Sql {
-    sql!(
-        "
-  SELECT g.id, g.name, g.description, g.is_default,
-    (SELECT count(*)::int FROM group_members gm WHERE gm.group_id = g.id) AS member_count
-  FROM groups g"
-    )
+fn group_query() -> Query {
+    let member_count = scalar(
+        Query::table("group_members")
+            .alias("gm")
+            .range(KeyRange::eq([col("g.id")]))
+            .select("n", count()),
+    );
+    Query::table("groups")
+        .alias("g")
+        .columns(["g.id", "g.name", "g.description", "g.is_default"])
+        .select("member_count", member_count)
 }
 
 /// A group as the API returns it.
@@ -31,7 +36,7 @@ pub fn to_group(row: &Row) -> Value {
     })
 }
 
-/// [`to_group`] for a group a query built with `json_build_object` (snake-case keys).
+/// [`to_group`] for a group a query built with `JsonObject` (snake-case keys).
 pub fn to_group_json(group: &Value) -> Value {
     json!({
         "id": group["id"],
@@ -46,15 +51,20 @@ async fn find_group(id: &str) -> Result<Row> {
     if !is_uuid(id) {
         return Err(not_found("Group"));
     }
-    db().first(sql!("{} WHERE g.id = {}", group_query(), id)).await?.ok_or_else(|| not_found("Group"))
+    db().first(group_query().key([id])).await?.ok_or_else(|| not_found("Group"))
 }
 
 async fn group_member_ids(group_id: &str) -> Result<Vec<String>> {
-    Ok(db().query(sql!("SELECT user_id FROM group_members WHERE group_id = {}", group_id)).await?.iter().map(|r| r.str("user_id")).collect())
+    Ok(db()
+        .query(Query::table("group_members").range(KeyRange::eq([group_id])).select("user_id", col("user_id")))
+        .await?
+        .iter()
+        .map(|r| r.str("user_id"))
+        .collect())
 }
 
 async fn list(_ctx: &mut Ctx) -> Result<Reply> {
-    let rows = db().query(sql!("{} ORDER BY g.is_default DESC, lower(g.name)", group_query())).await?;
+    let rows = db().query(group_query().order_by(col("g.is_default").desc()).order_by(col("g.name").lower())).await?;
     Ok(Value::Array(rows.iter().map(to_group).collect()).into())
 }
 
@@ -64,11 +74,17 @@ async fn create(ctx: &mut Ctx) -> Result<Reply> {
     let name = body.string("name", max(100))?;
     let description = body.nullable_string("description", max(500))?.into_option();
     let inserted = db()
-        .first(sql!("INSERT INTO groups (name, description, created_by) VALUES ({}, {}, {}) RETURNING id", &name, description, &ctx.user().id))
+        .insert(
+            Insert::into("groups")
+                .set("name", db::text(&name))
+                .set("description", db::opt_text(description.as_deref()))
+                .set("created_by", ctx.user().id.as_str())
+                .returning(["id"]),
+        )
         .await;
     match inserted {
-        Ok(row) => {
-            let id = row.map(|r| r.str("id")).unwrap_or_default();
+        Ok(written) => {
+            let id = written.first().map(|r| r.str("id")).unwrap_or_default();
             Ok(json!({ "group": to_group(&find_group(&id).await?) }).into())
         }
         Err(error) if error.is_unique_violation() => Err(conflict("name_taken", "A group with this name already exists")),
@@ -86,21 +102,16 @@ async fn update(ctx: &mut Ctx) -> Result<Reply> {
         return Err(forbidden_with("The default group cannot be renamed"));
     }
     let group_id = group.str("id");
-    let updated = db()
-        .execute(sql!(
-            "UPDATE groups SET
-               name = COALESCE({}, name),
-               description = CASE WHEN {} THEN {} ELSE description END,
-               updated_at = now()
-             WHERE id = {}",
-            name,
-            description.is_given(),
-            description.into_option(),
-            &group_id
-        ))
-        .await;
+    let mut stmt = Update::table("groups").key([group_id.as_str()]).set("updated_at", now());
+    if let Some(ref name) = name {
+        stmt = stmt.set("name", db::text(name));
+    }
+    if description.is_given() {
+        stmt = stmt.set("description", db::opt_text(description.into_option().as_deref()));
+    }
+    let updated = db().update(stmt).await;
     match updated {
-        Ok(()) => Ok(json!({ "group": to_group(&find_group(&group_id).await?) }).into()),
+        Ok(_) => Ok(json!({ "group": to_group(&find_group(&group_id).await?) }).into()),
         Err(error) if error.is_unique_violation() => Err(conflict("name_taken", "A group with this name already exists")),
         Err(error) => Err(error.into()),
     }
@@ -114,7 +125,7 @@ async fn delete(ctx: &mut Ctx) -> Result<Reply> {
     }
     let group_id = group.str("id");
     let members = group_member_ids(&group_id).await?;
-    db().execute(sql!("DELETE FROM groups WHERE id = {}", &group_id)).await?;
+    db().delete(Delete::from("groups").key([group_id.as_str()])).await?;
     membership_changed(members);
     empty()
 }
@@ -125,13 +136,31 @@ async fn members(ctx: &mut Ctx) -> Result<Reply> {
     let limit = query.integer("limit", 1, 500)?.unwrap_or(50);
     let offset = query.integer("offset", 0, 1_000_000)?.unwrap_or(0);
     let rows = db()
-        .query(sql!(
-            "SELECT u.* FROM group_members gm JOIN users u ON u.id = gm.user_id
-             WHERE gm.group_id = {} ORDER BY lower(u.name), u.id LIMIT {} OFFSET {}",
-            group.str("id"),
-            limit,
-            offset
-        ))
+        .query(
+            Query::table("group_members")
+                .alias("gm")
+                .range(KeyRange::eq([group.str("id")]))
+                .join(Query::table("users").alias("u").key([col("gm.user_id")]))
+                .columns([
+                    "u.id",
+                    "u.email",
+                    "u.name",
+                    "u.avatar",
+                    "u.role",
+                    "u.locale",
+                    "u.timezone",
+                    "u.preferences",
+                    "u.created_at",
+                    "u.last_login_at",
+                    "u.deactivated_at",
+                    "u.auth_sub",
+                    "u.email_from_provider",
+                ])
+                .order_by(col("u.name").lower())
+                .order_by(col("u.id"))
+                .offset(offset as u64)
+                .limit(limit as u64),
+        )
         .await?;
     let viewer = &ctx.user().id;
     let items: Vec<Value> = rows.iter().map(|row| Value::Object(to_user(&UserRow::from_row(row), Some(viewer)))).collect();
@@ -143,14 +172,12 @@ async fn add_members(ctx: &mut Ctx) -> Result<Reply> {
     let group = find_group(ctx.param("id")).await?;
     let user_ids = input(read_json(ctx).await?).uuids("userIds", 100)?.filter(|ids| !ids.is_empty());
     let Some(user_ids) = user_ids else { return Err(bad_request("userIds is required")) };
-    db().execute(sql!(
-        "INSERT INTO group_members (group_id, user_id)
-         SELECT {}, id FROM users WHERE id = ANY({}::uuid[])
-         ON CONFLICT DO NOTHING",
-        group.str("id"),
-        array(&user_ids)
-    ))
-    .await?;
+    let group_id = group.str("id");
+    let source = Query::table("users")
+        .keys(user_ids.iter().map(|id| [id.as_str()]))
+        .select("group_id", val(group_id.as_str()))
+        .select("user_id", col("id"));
+    db().insert(Insert::into("group_members").columns(["group_id", "user_id"]).from_query(source).on_conflict_do_nothing()).await?;
     membership_changed(user_ids);
     empty()
 }
@@ -162,7 +189,7 @@ async fn remove_member(ctx: &mut Ctx) -> Result<Reply> {
     if group.bool("is_default") {
         return Err(http_error(403, "forbidden", "Members cannot be removed from the default group"));
     }
-    db().execute(sql!("DELETE FROM group_members WHERE group_id = {} AND user_id = {}", group.str("id"), &user_id)).await?;
+    db().delete(Delete::from("group_members").key([group.str("id"), user_id.clone()])).await?;
     membership_changed(vec![user_id]);
     empty()
 }
