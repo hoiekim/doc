@@ -99,21 +99,21 @@ describe("document validation at POST /pages", () => {
     expectInvalid(await create({ type: "paragraph", content: [{ type: "nope" }] }), "content has an unknown node type");
   });
 
-  test("nodes may be nested up to the database JSON depth limit, and never deeper than 100 levels under the root", async () => {
+  test("nodes may be nested 46 levels under the root, no deeper", async () => {
     const nested = (levels: number, innermost: unknown) => {
       let node = innermost;
       for (let i = 0; i < levels; i++) node = { type: "blockquote", content: [node] };
       return docOf(node);
     };
-    // hoie-database limits stored JSON columns to 100 nesting levels (~49 document node levels).
-    const deepestStored = nested(48, { type: "paragraph" });
-    const ok = await create(deepestStored);
+    // 45 blockquotes and a paragraph: the paragraph is at depth 46 (within hoie-database's 100-level JSON cap).
+    const deepest = nested(45, { type: "paragraph" });
+    const ok = await create(deepest);
     expect(ok.status).toBe(200);
-    expect(ok.body.data.page.content).toEqual(deepestStored);
-    expectInvalid(await create(nested(100, { type: "paragraph" })), "content is nested too deeply");
-    expectInvalid(await create(nested(99, paragraph(text("one level more")))), "content is nested too deeply");
+    expect(ok.body.data.page.content).toEqual(deepest);
+    expectInvalid(await create(nested(46, { type: "paragraph" })), "content is nested too deeply");
+    expectInvalid(await create(nested(45, paragraph(text("one level more")))), "content is nested too deeply");
     // Depth is checked before the node itself.
-    expectInvalid(await create(nested(100, "not a node")), "content is nested too deeply");
+    expectInvalid(await create(nested(46, "not a node")), "content is nested too deeply");
   });
 
   test("a document may hold 200 000 nodes, no more", async () => {

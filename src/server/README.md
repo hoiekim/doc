@@ -67,11 +67,10 @@ change to the API is pinned in `src/api-tests`.
 
 Deliberate, small, and none reachable by the web client in normal use:
 
-- An edit that would nest the document more than 100 levels deep is refused, which is the limit for a document
-  that arrives whole.
+- An edit that would nest the document more than 46 levels deep is refused, which is the limit for a document
+  that arrives whole (keeping stored documents within hoie-database's 100-level JSON nesting limit).
 - An edit that would cut a surrogate pair in half is refused as invalid.
-- JSON nested more than 512 levels deep is refused as malformed; stored JSON columns are further bounded by
-  hoie-database's 100-level JSON nesting limit (about 49 document node levels).
+- JSON nested more than 512 levels deep is refused as malformed.
 - A number too large for a double (`1e400`) is read as the text `"Infinity"`, which converts like the number
   it is in JavaScript; inside a document it is stored as that text.
 - The private-use code points U+10D800 to U+10DFFF stand for half surrogate pairs and are treated as such.

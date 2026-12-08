@@ -978,6 +978,8 @@ describe("a page nobody has open any more", () => {
   });
 
   test("an editor whose socket closes while it joins is not left on the page", async () => {
+    // Best-effort race: hoie-database is MVCC so reads cannot be blocked by a lock; this can pass
+    // vacuously if the join finishes before `ghost.close()` reaches the server.
     const target = await page();
     const ghost = await open(owner);
     const b = await open(owner);
