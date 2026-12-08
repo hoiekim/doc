@@ -160,10 +160,10 @@ describeDb("migrateFromPostgres against hoie-database", () => {
       const u1 = "10000000-0000-4000-8000-000000000001";
       const u2 = "10000000-0000-4000-8000-000000000002";
       const spaceId = "20000000-0000-4000-8000-000000000001";
-      const pParent = "30000000-0000-4000-8000-000000000001";
-      const pChild = "30000000-0000-4000-8000-000000000002";
-      const cParent = "40000000-0000-4000-8000-000000000001";
-      const cChild = "40000000-0000-4000-8000-000000000002";
+      const pChild = "30000000-0000-4000-8000-000000000001";
+      const pParent = "30000000-0000-4000-8000-000000000002";
+      const cChild = "40000000-0000-4000-8000-000000000001";
+      const cParent = "40000000-0000-4000-8000-000000000002";
 
       // Intentionally put children BEFORE parents in users, pages, and comments
       // to exercise the two-pass self-reference handling.
@@ -315,7 +315,7 @@ describeDb("migrateFromPostgres against hoie-database", () => {
             const table = countMatch[1]!;
             return [{ n: String((pgData[table] ?? []).length) }];
           }
-          const pageMatch = / FROM (\w+)(?: WHERE (\w+) > '([^']+)'::uuid)? ORDER BY (\w+) ASC LIMIT (\d+)$/.exec(sql);
+          const pageMatch = / FROM (\w+)(?: WHERE \w+\.(\w+) > '([^']+)'::uuid)? ORDER BY \w+\.(\w+) ASC LIMIT (\d+)$/.exec(sql);
           if (pageMatch) {
             const [, table, whereCol, cursor, orderCol, limitStr] = pageMatch;
             let rows = [...(pgData[table!] ?? [])].sort((a, b) => String(a[orderCol!]).localeCompare(String(b[orderCol!])));
@@ -349,5 +349,114 @@ describeDb("migrateFromPostgres against hoie-database", () => {
     } finally {
       await tx.rollback();
     }
+  });
+});
+
+describe("keyset pagination and sub-batching", () => {
+  test("advances cursors across multiple pages, handles exact pageSize boundary, sub-batches inserts, logs progress, and updates cross-page self-refs", async () => {
+    const ts = "2026-10-15T12:34:56.000000Z";
+    const spaceId = "20000000-0000-4000-8000-000000000001";
+    const pageUuid = (n: number) => `30000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
+    const verUuid = (n: number) => `50000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
+
+    // 250 pages (> pageSize 200) where page 1's parent is page 250 (on page 2) -> cross-page self-ref.
+    const pages = Array.from({ length: 250 }, (_, i) => ({
+      id: pageUuid(i + 1),
+      slug_id: `slug-${i + 1}`,
+      space_id: spaceId,
+      parent_id: i === 0 ? pageUuid(250) : null,
+      position: "a0",
+      title: `Page ${i + 1}`,
+      icon: null,
+      cover: null,
+      content: null,
+      text_content: null,
+      doc_version: 0,
+      creator_id: null,
+      last_editor_id: null,
+      contributor_ids: [],
+      created_at: ts,
+      updated_at: ts,
+      deleted_at: null,
+      deleted_by: null,
+      is_base: false,
+    }));
+
+    // 600 page_versions (exact multiple of pageSize 100 -> exercises rows.length === 0 termination and >=500 progress log).
+    const pageVersions = Array.from({ length: 600 }, (_, i) => ({
+      id: verUuid(i + 1),
+      page_id: pageUuid(1),
+      title: `V${i + 1}`,
+      icon: null,
+      content: null,
+      editor_id: null,
+      contributor_ids: [],
+      created_at: ts,
+    }));
+
+    const pgData: Record<string, Record<string, unknown>[]> = {
+      pages,
+      page_versions: pageVersions,
+    };
+
+    const pageQueries: string[] = [];
+    const fakePg: PgQuerySource = {
+      async unsafe(sql: string) {
+        const countMatch = /^SELECT count\(\*\)::bigint AS n FROM (\w+)$/.exec(sql);
+        if (countMatch) return [{ n: String((pgData[countMatch[1]!] ?? []).length) }];
+        const pageMatch = / FROM (\w+)(?: WHERE (\w+)\.(\w+) > '([^']+)'::uuid)? ORDER BY (\w+)\.(\w+) ASC LIMIT (\d+)$/.exec(sql);
+        if (pageMatch) {
+          const [, table, whereTbl, whereCol, cursor, orderTbl, orderCol, limitStr] = pageMatch;
+          expect(orderTbl).toBe(table!);
+          if (whereTbl) expect(whereTbl).toBe(table!);
+          pageQueries.push(sql);
+          let rows = [...(pgData[table!] ?? [])].sort((a, b) => String(a[orderCol!]).localeCompare(String(b[orderCol!])));
+          if (whereCol && cursor) rows = rows.filter((r) => String(r[whereCol]) > cursor);
+          return rows.slice(0, Number(limitStr));
+        }
+        const fromMatch = / FROM (\w+)$/.exec(sql);
+        if (fromMatch) return pgData[fromMatch[1]!] ?? [];
+        throw new Error(`unexpected SQL: ${sql}`);
+      },
+    };
+
+    const insertBatches: Record<string, number[]> = {};
+    const updates: { table: string }[] = [];
+    const insertedCounts: Record<string, number> = {};
+    const fakeTarget = {
+      async insert(stmt: { spec: { table: string; source: { kind: string; rows?: unknown[][] } } }) {
+        const table = stmt.spec.table;
+        const n = stmt.spec.source.rows?.length ?? 0;
+        (insertBatches[table] ??= []).push(n);
+        insertedCounts[table] = (insertedCounts[table] ?? 0) + n;
+        return { affected: n };
+      },
+      async update(stmt: { spec: { rows: { table: string } } }) {
+        updates.push({ table: stmt.spec.rows.table });
+        return { affected: 1 };
+      },
+      async queryOne(query: { spec: { table: string } }) {
+        const n = insertedCounts[query.spec.table] ?? 0;
+        return { int: () => n };
+      },
+    };
+
+    const logs: string[] = [];
+    const result = await migrateFromPostgres(fakePg, fakeTarget as never, {
+      out: (l) => logs.push(l),
+      err: (l) => logs.push(`ERR:${l}`),
+    });
+
+    expect(result.ok).toBe(true);
+    // pages: 250 rows -> 2 keyset pages (200 + 50), 10 sub-batches of 25
+    expect(pageQueries.filter((q) => q.includes("FROM pages "))).toHaveLength(2);
+    expect(insertBatches.pages).toEqual(Array(10).fill(25));
+    // Cross-page self-ref update ran once for page 1 -> page 250
+    expect(updates).toEqual([{ table: "pages" }]);
+    // page_versions: 600 rows (exact multiple of 100) -> 7 keyset queries (6 full + 1 empty terminator), 60 sub-batches of 10
+    expect(pageQueries.filter((q) => q.includes("FROM page_versions "))).toHaveLength(7);
+    expect(insertBatches.page_versions).toEqual(Array(60).fill(10));
+    // Progress log emitted at >= 500 rows
+    expect(logs).toContain("  page_versions: read=500 inserted=500...");
   });
 });

@@ -784,10 +784,11 @@ async function copyTable(
     let cursor: string | null = null;
     let nextReport = 500;
     for (;;) {
+      const qualifiedId = `${spec.name}.${idCol}`;
       const sql =
         cursor === null
-          ? `${spec.selectSql} ORDER BY ${idCol} ASC LIMIT ${pageSize}`
-          : `${spec.selectSql} WHERE ${idCol} > '${cursor}'::uuid ORDER BY ${idCol} ASC LIMIT ${pageSize}`;
+          ? `${spec.selectSql} ORDER BY ${qualifiedId} ASC LIMIT ${pageSize}`
+          : `${spec.selectSql} WHERE ${qualifiedId} > '${cursor}'::uuid ORDER BY ${qualifiedId} ASC LIMIT ${pageSize}`;
       const rows = (await pg.unsafe(sql)) as PgRow[];
       if (rows.length === 0) break;
       read += rows.length;
