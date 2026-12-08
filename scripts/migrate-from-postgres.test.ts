@@ -315,6 +315,15 @@ describeDb("migrateFromPostgres against hoie-database", () => {
             const table = countMatch[1]!;
             return [{ n: String((pgData[table] ?? []).length) }];
           }
+          const pageMatch = / FROM (\w+)(?: WHERE (\w+) > '([^']+)'::uuid)? ORDER BY (\w+) ASC LIMIT (\d+)$/.exec(sql);
+          if (pageMatch) {
+            const [, table, whereCol, cursor, orderCol, limitStr] = pageMatch;
+            let rows = [...(pgData[table!] ?? [])].sort((a, b) => String(a[orderCol!]).localeCompare(String(b[orderCol!])));
+            if (whereCol && cursor) {
+              rows = rows.filter((r) => String(r[whereCol]) > cursor);
+            }
+            return rows.slice(0, Number(limitStr));
+          }
           const fromMatch = / FROM (\w+)$/.exec(sql);
           if (fromMatch) {
             return pgData[fromMatch[1]!] ?? [];
