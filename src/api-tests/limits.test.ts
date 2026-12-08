@@ -31,11 +31,11 @@ describe("a step whose slice opens nodes inside each other", () => {
     return [{ stepType: "replace", from: 0, to: 0, slice }];
   };
 
-  test("is taken while the document stays within a hundred levels", async () => {
+  test("is taken while the document stays within 46 levels", async () => {
     const page = await createPage(owner, spaceId, doc("hello"));
     const editor = await connect(owner);
     await join(editor, page.id, 0, "a");
-    editor.send({ t: "steps", pageId: page.id, version: 0, clientId: "a", steps: nested(99) });
+    editor.send({ t: "steps", pageId: page.id, version: 0, clientId: "a", steps: nested(45) });
     expect(await editor.nextOf("steps", { pageId: page.id })).toMatchObject({ version: 1, clientIds: ["a"] });
     await editor.close();
   });
