@@ -1,6 +1,7 @@
+import { Query, col } from "@hoie/database-client";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import type { Base } from "client/common/bases";
-import { connect, startServer, type Client, type Socket, type TestServer } from "./harness";
+import { connect, select, selectOne, startServer, type Client, type Socket, type TestServer } from "./harness";
 import { addView, createBase, expectError, expectInvalid, getBase, nextBaseEvent, ok, UUID } from "./harness/base-fixtures";
 
 let t: TestServer;
@@ -70,8 +71,8 @@ describe("POST /bases/:id/views", () => {
     expect(((await bare.json()) as any).data).toEqual({ id: expect.stringMatching(UUID), name: "View", type: "table", config: {}, position: "a2" });
     const views = (await getBase(owner, base.id)).views;
     expect(views).toEqual([base.views[0]!, res.body.data, expect.objectContaining({ position: "a2" })]);
-    const rows = await t.sql`SELECT creator_id FROM base_views WHERE page_id = ${base.id} ORDER BY position`;
-    expect(rows.map((r: { creator_id: string }) => r.creator_id)).toEqual([ownerId, writerId, ownerId]);
+    const rows = await select(Query.table("base_views").filter(col("page_id").eq(base.id)).orderBy(col("position")).columns(["creator_id"]));
+    expect(rows.map((r) => r.creator_id)).toEqual([ownerId, writerId, ownerId]);
     // The new view goes after the largest position.
     ok(await update(base.id, base.views[0]!.id, { position: "z" }));
     expect(ok(await create(base.id, {})).position).toBe("zV");
@@ -194,10 +195,10 @@ describe("POST /bases/:id/views/:viewId/update", () => {
     expect(ok(await update(base.id, view.id.toUpperCase(), { position: " Zz " }))).toEqual({ ...view, name: "Renamed", type: "calendar", position: "Zz" });
     expect((await getBase(owner, base.id)).views.map((v) => v.name)).toEqual(["Renamed", "Table"]);
     // A blank name keeps the current one; an empty update changes nothing but the time of the update.
-    const [before] = await t.sql`SELECT updated_at, creator_id FROM base_views WHERE id = ${view.id}`;
+    const before = (await selectOne(Query.table("base_views").key([view.id]).columns(["updated_at", "creator_id"])))!;
     expect(ok(await update(base.id, view.id, { name: "  " })).name).toBe("Renamed");
     expect(ok(await update(base.id, view.id, {}))).toEqual({ ...view, name: "Renamed", type: "calendar", position: "Zz" });
-    const [after] = await t.sql`SELECT updated_at, creator_id FROM base_views WHERE id = ${view.id}`;
+    const after = (await selectOne(Query.table("base_views").key([view.id]).columns(["updated_at", "creator_id"])))!;
     expect(after.updated_at.getTime()).toBeGreaterThan(before.updated_at.getTime());
     expect(after.creator_id).toBe(ownerId);
   });

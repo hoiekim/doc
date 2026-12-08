@@ -1,5 +1,11 @@
 //! Pages: loading, access checks, the tree, saving content, trash and restore.
 
+use std::collections::HashSet;
+
+use hoie_database_client::{
+    call, col, days, excluded, exists, hours, minutes, now, scalar, seconds, when, Bound, Delete, Expr, Func, Insert, KeyRange, Query, Update,
+    Value as DbValue, PRIMARY,
+};
 use serde_json::{json, Map, Value};
 
 use crate::auth::AuthUser;
@@ -7,32 +13,54 @@ use crate::common::ids::{is_slug_id, is_uuid};
 use crate::common::positions::key_between;
 use crate::common::text::{doc_links, doc_mentioned_user_ids, doc_text};
 use crate::content::synced_blocks_of;
-use crate::db::{array, begin, db, Conn, Row, Sql};
+use crate::db::{self, begin, db, Conn, Row};
 use crate::http::{conflict, forbidden, not_found, Result};
-use crate::jsutil::{js_number_opt, number_to_string};
+use crate::jsutil::js_number_opt;
 use crate::logger;
 use crate::notifications::{notify, watch_page, NotifyInput};
 use crate::permissions::{has_role, rank_to_role, role_rank};
-use crate::sql;
 use crate::storage;
 use crate::users::user_refs;
 
-/// Columns needed for a `TreeItem`, for a pages row aliased `p`.
-pub fn tree_columns() -> Sql {
-    Sql::raw(
-        "p.id, p.slug_id, p.title, p.icon, p.parent_id, p.space_id, p.position, p.is_base,
-     EXISTS (SELECT 1 FROM pages c WHERE c.parent_id = p.id AND c.deleted_at IS NULL) AS has_children",
+fn has_children_expr(page_id: &str) -> Expr {
+    exists(
+        Query::table("pages")
+            .alias("c")
+            .index("pages_parent_idx", KeyRange::eq([col(page_id)]))
+            .filter(col("c.deleted_at").is_null()),
     )
 }
 
-/// Every page column except `content`, `text_content` and `search`, for a pages row aliased `p`.
-pub fn page_columns() -> Sql {
-    Sql::raw(
-        "p.id, p.slug_id, p.space_id, p.parent_id, p.position, p.title, p.icon, p.cover, p.doc_version,
-     p.creator_id, p.last_editor_id, p.contributor_ids::text[] AS contributor_ids, p.created_at, p.updated_at,
-     p.deleted_at, p.deleted_by, p.is_base,
-     EXISTS (SELECT 1 FROM pages c WHERE c.parent_id = p.id AND c.deleted_at IS NULL) AS has_children",
-    )
+/// Selects the columns needed for a `TreeItem`, for a pages row aliased `p`.
+pub fn tree_columns(query: Query) -> Query {
+    query
+        .columns(["p.id", "p.slug_id", "p.title", "p.icon", "p.parent_id", "p.space_id", "p.position", "p.is_base"])
+        .select("has_children", has_children_expr("p.id"))
+}
+
+/// Selects every page column except `content` and `text_content`, for a pages row aliased `p`.
+pub fn page_columns(query: Query) -> Query {
+    query
+        .columns([
+            "p.id",
+            "p.slug_id",
+            "p.space_id",
+            "p.parent_id",
+            "p.position",
+            "p.title",
+            "p.icon",
+            "p.cover",
+            "p.doc_version",
+            "p.creator_id",
+            "p.last_editor_id",
+            "p.contributor_ids",
+            "p.created_at",
+            "p.updated_at",
+            "p.deleted_at",
+            "p.deleted_by",
+            "p.is_base",
+        ])
+        .select("has_children", has_children_expr("p.id"))
 }
 
 /// An item of the page tree, from a page row.
@@ -96,12 +124,12 @@ impl PageAccess {
     }
 }
 
-/// The condition that finds a page by id or slugId, for a pages row aliased `p`.
-pub fn page_ref_condition(reference: &str) -> Option<Sql> {
+/// A query finding a page by id or slugId, aliased `p`.
+pub fn page_ref_query(reference: &str) -> Option<Query> {
     if is_uuid(reference) {
-        Some(sql!("p.id = {}", reference.to_lowercase()))
+        Some(Query::table("pages").alias("p").key([reference.to_lowercase()]))
     } else if is_slug_id(reference) {
-        Some(sql!("p.slug_id = {}", reference))
+        Some(Query::table("pages").alias("p").index("pages_slug_id_key", KeyRange::eq([reference])))
     } else {
         None
     }
@@ -109,16 +137,12 @@ pub fn page_ref_condition(reference: &str) -> Option<Sql> {
 
 /// Loads a page by id or slugId with the user's role in its space; `None` when it does not exist.
 pub async fn find_page(user_id: &str, reference: &str, with_content: bool) -> Result<Option<PageAccess>> {
-    let Some(condition) = page_ref_condition(reference) else { return Ok(None) };
-    let row = db()
-        .first(sql!(
-            "SELECT {}, {}, {} AS rank FROM pages p WHERE {}",
-            page_columns(),
-            Sql::raw(if with_content { "p.content" } else { "NULL::jsonb AS content" }),
-            role_rank("p.space_id", user_id),
-            condition
-        ))
-        .await?;
+    let Some(base) = page_ref_query(reference) else { return Ok(None) };
+    let mut query = page_columns(base).select("rank", role_rank("p.space_id", user_id));
+    if with_content {
+        query = query.select("content", col("p.content"));
+    }
+    let row = db().first(query).await?;
     Ok(row.map(|page| {
         let role = rank_to_role(page.opt_i64("rank"));
         PageAccess { page, role }
@@ -162,28 +186,25 @@ pub async fn load_page_for_collab(page_id: &str) -> Result<Option<CollabPage>> {
     if !is_uuid(page_id) {
         return Ok(None);
     }
-    let row = db().first(sql!("SELECT content, doc_version, space_id, deleted_at FROM pages WHERE id = {}", page_id)).await?;
+    let row = db().first(Query::table("pages").key([page_id]).columns(["content", "doc_version"])).await?;
     Ok(row.map(|row| CollabPage { content: row.json("content"), doc_version: row.i64("doc_version") as f64 }))
 }
 
 /// The stored document version, or `None` when the page is gone.
 pub async fn stored_doc_version(page_id: &str) -> Result<Option<f64>> {
-    let row = db().first(sql!("SELECT doc_version FROM pages WHERE id = {}", page_id)).await?;
+    let row = db().first(Query::table("pages").key([page_id]).columns(["doc_version"])).await?;
     Ok(row.map(|row| row.i64("doc_version") as f64))
 }
 
 /// Ancestors of a page from the root down, ending with the page itself.
 pub async fn breadcrumbs(page_id: &str) -> Result<Vec<Value>> {
     let rows = db()
-        .query(sql!(
-            "WITH RECURSIVE chain AS (
-               SELECT id, parent_id, 0 AS depth FROM pages WHERE id = {}
-               UNION ALL
-               SELECT p.id, p.parent_id, chain.depth + 1 FROM pages p JOIN chain ON p.id = chain.parent_id WHERE chain.depth < 1000
-             )
-             SELECT {} FROM chain JOIN pages p ON p.id = chain.id ORDER BY chain.depth DESC",
-            page_id,
-            tree_columns()
+        .query(tree_columns(
+            Query::table("pages")
+                .alias("p")
+                .ancestors([[page_id]], "parent_id")
+                .max_depth(1000)
+                .order_by(Expr::Depth.desc()),
         ))
         .await?;
     Ok(rows.iter().map(|row| Value::Object(to_tree_item(row))).collect())
@@ -200,32 +221,69 @@ pub enum Place<'a> {
 }
 
 /// Position for a page placed among the non-deleted children of `parent_id`.
-pub async fn sibling_position(db: Conn<'_>, space_id: &str, parent_id: Option<&str>, place: Place<'_>, exclude_id: Option<&str>) -> Result<String> {
-    let siblings = || {
-        sql!(
-            "p.space_id = {} AND p.parent_id IS NOT DISTINCT FROM {}::uuid
-             AND p.deleted_at IS NULL AND p.id IS DISTINCT FROM {}::uuid",
-            space_id,
-            parent_id,
-            exclude_id
-        )
+pub async fn sibling_position(conn: Conn<'_>, space_id: &str, parent_id: Option<&str>, place: Place<'_>, exclude_id: Option<&str>) -> Result<String> {
+    let parent_expr = || match parent_id {
+        Some(id) => Expr::from(id),
+        None => Expr::from(DbValue::Null),
+    };
+    let active_sibling = |mut q: Query| {
+        q = q.filter(col("deleted_at").is_null());
+        if let Some(exclude) = exclude_id {
+            q = q.filter(col("id").ne(exclude));
+        }
+        q
     };
     let mut low: Option<String> = None;
     let mut high: Option<String> = None;
     match place {
         Place::Last => {
-            let row = db.first(sql!("SELECT max(p.position) AS position FROM pages p WHERE {}", siblings())).await?;
+            let row = conn
+                .first(
+                    active_sibling(
+                        Query::table("pages")
+                            .index("pages_tree_idx", KeyRange::is([Expr::from(space_id), parent_expr()]))
+                            .reverse(),
+                    )
+                    .columns(["position"])
+                    .limit(1),
+                )
+                .await?;
             low = row.and_then(|r| r.opt_str("position"));
         }
         Place::First => {
-            let row = db.first(sql!("SELECT min(p.position) AS position FROM pages p WHERE {}", siblings())).await?;
+            let row = conn
+                .first(
+                    active_sibling(Query::table("pages").index("pages_tree_idx", KeyRange::is([Expr::from(space_id), parent_expr()])))
+                        .columns(["position"])
+                        .limit(1),
+                )
+                .await?;
             high = row.and_then(|r| r.opt_str("position"));
         }
         Place::After(after_id) => {
-            let after = db.first(sql!("SELECT p.position FROM pages p WHERE p.id = {} AND {}", after_id, siblings())).await?;
+            let after = conn
+                .first(
+                    active_sibling(
+                        Query::table("pages")
+                            .key([after_id])
+                            .filter(col("space_id").eq(space_id))
+                            .filter(col("parent_id").is_not_distinct_from(parent_expr())),
+                    )
+                    .columns(["position"]),
+                )
+                .await?;
             let Some(after) = after else { return Err(not_found("Sibling page")) };
             let position = after.str("position");
-            let next = db.first(sql!("SELECT min(p.position) AS position FROM pages p WHERE {} AND p.position > {}", siblings(), &position)).await?;
+            let next = conn
+                .first(
+                    active_sibling(Query::table("pages").index(
+                        "pages_tree_idx",
+                        KeyRange::within([Expr::from(space_id), parent_expr()], Bound::excluded([position.as_str()]), Bound::Unbounded).nulls(),
+                    ))
+                    .columns(["position"])
+                    .limit(1),
+                )
+                .await?;
             high = next.and_then(|r| r.opt_str("position"));
             low = Some(position);
         }
@@ -234,38 +292,67 @@ pub async fn sibling_position(db: Conn<'_>, space_id: &str, parent_id: Option<&s
 }
 
 /// Replaces the page's outgoing links and synced blocks with those found in `content`.
-pub async fn index_page_content(db: Conn<'_>, page_id: &str, content: &Value) -> Result<()> {
+pub async fn index_page_content(conn: Conn<'_>, page_id: &str, content: &Value) -> Result<()> {
     let links = doc_links(Some(content));
-    db.execute(sql!("DELETE FROM page_links WHERE source_id = {}", page_id)).await?;
+    conn.delete(Delete::from("page_links").range(KeyRange::eq([page_id]))).await?;
     if !links.page_ids.is_empty() || !links.slug_ids.is_empty() {
-        let page_ids: Vec<&String> = links.page_ids.iter().filter(|id| is_uuid(id)).collect();
-        db.execute(sql!(
-            "INSERT INTO page_links (source_id, target_id)
-             SELECT {}::uuid, id FROM pages
-             WHERE (id = ANY({}::uuid[]) OR slug_id = ANY({}::text[]))
-               AND id <> {}
-             ON CONFLICT DO NOTHING",
-            page_id,
-            array(&page_ids),
-            array(&links.slug_ids),
-            page_id
-        ))
-        .await?;
+        let mut targets: Vec<String> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        let page_ids: Vec<&str> = links.page_ids.iter().map(String::as_str).filter(|id| is_uuid(id)).collect();
+        if !page_ids.is_empty() {
+            let rows = conn.query(Query::table("pages").keys(page_ids.iter().map(|id| [*id])).columns(["id"])).await?;
+            for row in rows {
+                let id = row.str("id");
+                if !id.eq_ignore_ascii_case(page_id) && seen.insert(id.clone()) {
+                    targets.push(id);
+                }
+            }
+        }
+        if !links.slug_ids.is_empty() {
+            let rows = conn
+                .query(
+                    Query::table("pages")
+                        .index_ranges("pages_slug_id_key", links.slug_ids.iter().map(|s| KeyRange::eq([s.as_str()])))
+                        .columns(["id"]),
+                )
+                .await?;
+            for row in rows {
+                let id = row.str("id");
+                if !id.eq_ignore_ascii_case(page_id) && seen.insert(id.clone()) {
+                    targets.push(id);
+                }
+            }
+        }
+        if !targets.is_empty() {
+            let mut insert = Insert::into("page_links").columns(["source_id", "target_id"]).on_conflict_do_nothing();
+            for target_id in &targets {
+                insert = insert.values([page_id, target_id.as_str()]);
+            }
+            conn.insert(insert).await?;
+        }
     }
     let blocks = synced_blocks_of(content);
     let block_ids: Vec<&String> = blocks.iter().map(|(id, _)| id).collect();
-    db.execute(sql!("DELETE FROM synced_blocks WHERE page_id = {} AND NOT (block_id = ANY({}::text[]))", page_id, array(&block_ids))).await?;
+    let mut del = Delete::from("synced_blocks").range(KeyRange::eq([page_id]));
+    if !block_ids.is_empty() {
+        del = del.filter(col("block_id").not_in_list(db::texts(&block_ids)));
+    }
+    conn.delete(del).await?;
     if !blocks.is_empty() {
-        let rows: Vec<Value> = blocks.iter().map(|(id, content)| json!({ "block_id": id, "content": content })).collect();
-        db.execute(sql!(
-            "INSERT INTO synced_blocks (page_id, block_id, content)
-             SELECT {}::uuid, r.block_id, r.content FROM jsonb_to_recordset({}::jsonb) AS r(block_id text, content jsonb)
-             ON CONFLICT (page_id, block_id) DO UPDATE SET content = excluded.content, updated_at = now()
-             WHERE synced_blocks.content IS DISTINCT FROM excluded.content",
-            page_id,
-            Value::Array(rows)
-        ))
-        .await?;
+        let mut insert = Insert::into("synced_blocks")
+            .columns(["page_id", "block_id", "content"])
+            .on_conflict_update(PRIMARY)
+            .update("content", excluded("content"))
+            .update("updated_at", now())
+            .update_where(col("content").is_distinct_from(excluded("content")));
+        for (block_id, block_content) in &blocks {
+            insert = insert.values([
+                Expr::from(page_id),
+                Expr::from(db::text(block_id)),
+                Expr::from(db::json(&Value::Array(block_content.clone()))),
+            ]);
+        }
+        conn.insert(insert).await?;
     }
     Ok(())
 }
@@ -279,7 +366,7 @@ pub struct SaveContentInput {
     pub base_version: Option<f64>,
 }
 
-const UPDATE_NOTIFY_COOLDOWN: &str = "7 hours";
+const UPDATE_NOTIFY_COOLDOWN_HOURS: i64 = 7;
 
 enum Saved {
     Gone,
@@ -301,43 +388,48 @@ pub async fn save_page_content(page_id: &str, input: &SaveContentInput) -> Resul
     }
     let editor_id = input.editor_id.as_deref().filter(|id| is_uuid(id));
     let saved = begin(async |tx| -> Result<Saved> {
-        let previous = tx.first(sql!("SELECT content, space_id, deleted_at, doc_version FROM pages WHERE id = {} FOR UPDATE", page_id)).await?;
+        let previous = tx.first(Query::table("pages").key([page_id]).columns(["content", "space_id", "deleted_at", "doc_version"])).await?;
         let Some(previous) = previous else { return Ok(Saved::Gone) };
         if input.base_version.is_some_and(|base| previous.i64("doc_version") as f64 != base) {
             return Ok(Saved::Conflict);
         }
-        tx.execute(sql!(
-            "UPDATE pages SET
-               content = {}::jsonb,
-               text_content = {},
-               doc_version = {},
-               last_editor_id = COALESCE({}::uuid, last_editor_id),
-               contributor_ids = ARRAY(SELECT DISTINCT unnest(contributor_ids || {}::uuid[])),
-               updated_at = now()
-             WHERE id = {}",
-            &input.content,
-            doc_text(Some(&input.content)),
-            number_to_string(input.doc_version),
-            editor_id,
-            array(&editors),
-            page_id
-        ))
-        .await?;
+        let mut upd = Update::table("pages")
+            .key([page_id])
+            .set("content", db::json(&input.content))
+            .set("text_content", db::text(&doc_text(Some(&input.content))))
+            .set("doc_version", input.doc_version as i64)
+            .set("contributor_ids", call(Func::ListDistinct, [col("contributor_ids").list_concat(db::uuids(&editors))]))
+            .set("updated_at", now());
+        if let Some(editor_id) = editor_id {
+            upd = upd.set("last_editor_id", editor_id);
+        }
+        tx.update(upd).await?;
         index_page_content(tx, page_id, &input.content).await?;
-        tx.execute(sql!(
-            "INSERT INTO page_versions (page_id, title, icon, content, editor_id, contributor_ids)
-             SELECT p.id, p.title, p.icon, p.content, p.last_editor_id, p.contributor_ids FROM pages p
-             WHERE p.id = {}
-               AND NOT EXISTS (
-                 SELECT 1 FROM page_versions v WHERE v.page_id = p.id
-                   AND v.created_at > now() - CASE WHEN p.created_at > now() - interval '5 minutes'
-                     THEN interval '60 seconds' ELSE interval '5 minutes' END
-               )
-               AND p.content IS DISTINCT FROM (
-                 SELECT v.content FROM page_versions v WHERE v.page_id = p.id ORDER BY v.created_at DESC LIMIT 1
-               )",
-            page_id
-        ))
+        let recent_version = exists(
+            Query::table("page_versions")
+                .alias("v")
+                .index("page_versions_page_idx", KeyRange::eq([col("p.id")]))
+                .filter(col("v.created_at").gt(now() - when(col("p.created_at").gt(now() - minutes(5)), seconds(60), minutes(5)))),
+        );
+        let latest_content = scalar(
+            Query::table("page_versions")
+                .alias("v")
+                .index("page_versions_page_idx", KeyRange::eq([col("p.id")]))
+                .columns(["v.content"])
+                .limit(1),
+        );
+        tx.insert(
+            Insert::into("page_versions")
+                .columns(["page_id", "title", "icon", "content", "editor_id", "contributor_ids"])
+                .from_query(
+                    Query::table("pages")
+                        .alias("p")
+                        .key([page_id])
+                        .filter(recent_version.not())
+                        .filter(col("p.content").is_distinct_from(latest_content))
+                        .columns(["p.id", "p.title", "p.icon", "p.content", "p.last_editor_id", "p.contributor_ids"]),
+                ),
+        )
         .await?;
         Ok(Saved::Done { previous_content: previous.json("content"), space_id: previous.str("space_id"), deleted: !previous.is_null("deleted_at") })
     })
@@ -362,26 +454,38 @@ pub async fn save_page_content(page_id: &str, input: &SaveContentInput) -> Resul
             excerpt: None,
         })
         .await?;
-        let watchers = db()
-            .query(sql!(
-                "SELECT DISTINCT w.user_id FROM watchers w
-                 WHERE (w.page_id = {} OR w.space_id = {})
-                   AND NOT (w.user_id = ANY({}::uuid[]))
-                   AND NOT EXISTS (
-                     SELECT 1 FROM notifications n
-                     WHERE n.user_id = w.user_id AND n.page_id = {} AND n.kind = 'page.updated'
-                       AND n.created_at > now() - {}::interval
-                   )",
-                page_id,
-                &space_id,
-                array(&editors),
-                page_id,
-                UPDATE_NOTIFY_COOLDOWN
-            ))
-            .await?;
+        let watcher_query = |index: &str, key: &str| {
+            let not_cooled_down = exists(
+                Query::table("notifications")
+                    .alias("n")
+                    .index("notifications_user_idx", KeyRange::eq([col("w.user_id")]))
+                    .filter(col("n.page_id").eq(page_id))
+                    .filter(col("n.kind").eq("page.updated"))
+                    .filter(col("n.created_at").gt(now() - hours(UPDATE_NOTIFY_COOLDOWN_HOURS))),
+            )
+            .not();
+            let mut q = Query::table("watchers")
+                .alias("w")
+                .index(index, KeyRange::eq([key]))
+                .filter(not_cooled_down)
+                .columns(["w.user_id"]);
+            if !editors.is_empty() {
+                q = q.filter(col("w.user_id").not_in_list(db::uuids(&editors)));
+            }
+            q
+        };
+        let page_watchers = db().query(watcher_query("watchers_page_idx", page_id)).await?;
+        let space_watchers = db().query(watcher_query("watchers_space_idx", &space_id)).await?;
+        let mut recipient_ids: Vec<String> = Vec::new();
+        for w in page_watchers.iter().chain(space_watchers.iter()) {
+            let id = w.str("user_id");
+            if !notified.contains(&id) && !recipient_ids.contains(&id) {
+                recipient_ids.push(id);
+            }
+        }
         notify(NotifyInput {
             kind: "page.updated",
-            recipient_ids: watchers.iter().map(|w| w.str("user_id")).filter(|id| !notified.contains(id)).collect(),
+            recipient_ids,
             actor_id: actor_id.as_deref(),
             page_id,
             comment_id: None,
@@ -396,55 +500,82 @@ pub async fn save_page_content(page_id: &str, input: &SaveContentInput) -> Resul
     Ok(true)
 }
 
-/// Permanently deletes pages matching `root_condition` and all their descendants, with their files.
-async fn delete_subtrees(root_condition: Sql) -> Result<i64> {
-    let rows = db()
-        .query(sql!(
-            "WITH RECURSIVE subtree AS (
-               SELECT id FROM pages WHERE {}
-               UNION
-               SELECT p.id FROM pages p JOIN subtree s ON p.parent_id = s.id
-             ),
-             removed_files AS (DELETE FROM files WHERE page_id IN (SELECT id FROM subtree) RETURNING storage_key),
-             removed_pages AS (DELETE FROM pages WHERE id IN (SELECT id FROM subtree) RETURNING id)
-             SELECT storage_key, NULL::uuid AS page_id FROM removed_files
-             UNION ALL
-             SELECT NULL, id FROM removed_pages",
-            root_condition
-        ))
-        .await?;
-    let keys: Vec<String> = rows.iter().filter_map(|row| row.opt_str("storage_key")).filter(|key| !key.is_empty()).collect();
+/// Permanently deletes the pages found by `roots` and all their descendants, with their files.
+async fn delete_subtrees(roots: Query) -> Result<i64> {
+    let (keys, count) = begin(async |tx| -> Result<(Vec<String>, i64)> {
+        let root_rows = tx.query(roots.columns(["id"])).await?;
+        let root_ids: Vec<String> = root_rows.iter().map(|r| r.str("id")).collect();
+        if root_ids.is_empty() {
+            return Ok((Vec::new(), 0));
+        }
+        let subtree_rows = tx
+            .query(
+                Query::table("pages")
+                    .descendants(root_ids.iter().map(|id| [id.as_str()]), "parent_id", "pages_parent_idx")
+                    .columns(["id"]),
+            )
+            .await?;
+        let subtree_ids: Vec<String> = subtree_rows.iter().map(|r| r.str("id")).collect();
+        if subtree_ids.is_empty() {
+            return Ok((Vec::new(), 0));
+        }
+        let removed_files = tx
+            .delete(
+                Delete::rows(Query::table("files").index_ranges("files_page_idx", subtree_ids.iter().map(|id| KeyRange::eq([id.as_str()]))))
+                    .returning(["storage_key"]),
+            )
+            .await?;
+        let keys: Vec<String> = removed_files.rows.iter().filter_map(|row| row.opt_str("storage_key")).filter(|key| !key.is_empty()).collect();
+        tx.delete(Delete::rows(Query::table("pages").keys(subtree_ids.iter().map(|id| [id.as_str()])))).await?;
+        Ok((keys, subtree_ids.len() as i64))
+    })
+    .await?;
     storage::remove_many(&keys).await?;
-    Ok(rows.iter().filter(|row| !row.is_null("page_id")).count() as i64)
+    Ok(count)
 }
 
 pub async fn delete_page_permanently(page_id: &str) -> Result<i64> {
-    delete_subtrees(sql!("id = {}", page_id)).await
+    delete_subtrees(Query::table("pages").key([page_id])).await
 }
 
 /// Permanently removes pages that have been in the trash longer than the workspace retention.
 pub async fn purge_trash() -> Result<i64> {
-    let workspace = db().first(sql!("SELECT settings FROM workspace WHERE id = 1")).await?;
-    let days = js_number_opt(workspace.map(|w| w.json("settings")).as_ref().and_then(|s| s.get("trashRetentionDays")));
-    let retention = if days.is_finite() && days == days.trunc() && days >= 1.0 { days as i64 } else { 30 };
-    delete_subtrees(sql!("deleted_at IS NOT NULL AND deleted_at < now() - make_interval(days => {}::int)", retention)).await
+    let workspace = db().first(Query::table("workspace").key([1i64]).columns(["settings"])).await?;
+    let days_val = js_number_opt(workspace.map(|w| w.json("settings")).as_ref().and_then(|s| s.get("trashRetentionDays")));
+    let retention = if days_val.is_finite() && days_val == days_val.trunc() && days_val >= 1.0 { days_val as i64 } else { 30 };
+    delete_subtrees(Query::table("pages").filter(col("deleted_at").is_not_null()).filter(col("deleted_at").lt(now() - days(retention)))).await
 }
 
 /// Moves a page and its non-deleted descendants to the trash and removes their shares.
 pub async fn trash_page(page_id: &str, user_id: &str) -> Result<()> {
-    db().execute(sql!(
-        "WITH RECURSIVE subtree AS (
-           SELECT id FROM pages WHERE id = {} AND deleted_at IS NULL
-           UNION
-           SELECT p.id FROM pages p JOIN subtree s ON p.parent_id = s.id WHERE p.deleted_at IS NULL
-         ),
-         removed_shares AS (DELETE FROM shares WHERE page_id IN (SELECT id FROM subtree))
-         UPDATE pages SET deleted_at = now(), deleted_by = {} WHERE id IN (SELECT id FROM subtree)",
-        page_id,
-        user_id
-    ))
-    .await?;
-    Ok(())
+    begin(async |tx| -> Result<()> {
+        let root = tx.first(Query::table("pages").key([page_id]).filter(col("deleted_at").is_null()).columns(["id"])).await?;
+        if root.is_none() {
+            return Ok(());
+        }
+        let subtree = tx
+            .query(
+                Query::table("pages")
+                    .descendants([[page_id]], "parent_id", "pages_parent_idx")
+                    .prune(col("deleted_at").is_null())
+                    .columns(["id"]),
+            )
+            .await?;
+        let ids: Vec<String> = subtree.iter().map(|r| r.str("id")).collect();
+        if ids.is_empty() {
+            return Ok(());
+        }
+        tx.delete(Delete::rows(Query::table("shares").index_ranges("shares_page_id_key", ids.iter().map(|id| KeyRange::eq([id.as_str()])))))
+            .await?;
+        tx.update(
+            Update::rows(Query::table("pages").keys(ids.iter().map(|id| [id.as_str()])))
+                .set("deleted_at", now())
+                .set("deleted_by", user_id),
+        )
+        .await?;
+        Ok(())
+    })
+    .await
 }
 
 /// Restores a trashed page with the descendants trashed together with it. When
@@ -452,30 +583,31 @@ pub async fn trash_page(page_id: &str, user_id: &str) -> Result<()> {
 pub async fn restore_page(page_id: &str) -> Result<()> {
     begin(async |tx| -> Result<()> {
         let page = tx
-            .first(sql!(
-                "SELECT p.id, p.space_id, p.parent_id, p.deleted_at, parent.deleted_at AS parent_deleted_at,
-                   parent.id AS existing_parent
-                 FROM pages p LEFT JOIN pages parent ON parent.id = p.parent_id
-                 WHERE p.id = {} FOR UPDATE OF p",
-                page_id
-            ))
+            .first(
+                Query::table("pages")
+                    .alias("p")
+                    .key([page_id])
+                    .left_join(Query::table("pages").alias("parent").key([col("p.parent_id")]))
+                    .columns(["p.id", "p.space_id", "p.parent_id", "p.deleted_at"])
+                    .select("parent_deleted_at", col("parent.deleted_at"))
+                    .select("existing_parent", col("parent.id")),
+            )
             .await?;
         let Some(page) = page.filter(|p| !p.is_null("deleted_at")) else { return Ok(()) };
+        let deleted_at = page.opt_micros("deleted_at").unwrap_or_default();
         if !page.is_null("parent_id") && (page.is_null("existing_parent") || !page.is_null("parent_deleted_at")) {
             let position = sibling_position(tx, &page.str("space_id"), None, Place::Last, Some(page_id)).await?;
-            tx.execute(sql!("UPDATE pages SET parent_id = NULL, position = {} WHERE id = {}", position, page_id)).await?;
+            tx.update(Update::table("pages").key([page_id]).set("parent_id", DbValue::Null).set("position", position)).await?;
         }
-        tx.execute(sql!(
-            "WITH RECURSIVE root AS (SELECT deleted_at FROM pages WHERE id = {}),
-             subtree AS (
-               SELECT id FROM pages WHERE id = {}
-               UNION
-               SELECT p.id FROM pages p JOIN subtree s ON p.parent_id = s.id JOIN root ON p.deleted_at = root.deleted_at
-             )
-             UPDATE pages SET deleted_at = NULL, deleted_by = NULL WHERE id IN (SELECT id FROM subtree)",
-            page_id,
-            page_id
-        ))
+        tx.update(
+            Update::rows(
+                Query::table("pages")
+                    .descendants([[page_id]], "parent_id", "pages_parent_idx")
+                    .prune(col("deleted_at").eq(db::micros(deleted_at))),
+            )
+            .set("deleted_at", DbValue::Null)
+            .set("deleted_by", DbValue::Null),
+        )
         .await?;
         Ok(())
     })
@@ -483,18 +615,16 @@ pub async fn restore_page(page_id: &str) -> Result<()> {
 }
 
 /// True when `candidate_id` is `page_id` itself or one of its descendants.
-pub async fn is_in_subtree(db: Conn<'_>, page_id: &str, candidate_id: &str) -> Result<bool> {
-    let row = db
-        .first(sql!(
-            "WITH RECURSIVE chain AS (
-               SELECT id, parent_id, 0 AS depth FROM pages WHERE id = {}
-               UNION ALL
-               SELECT p.id, p.parent_id, chain.depth + 1 FROM pages p JOIN chain ON p.id = chain.parent_id WHERE chain.depth < 1000
-             )
-             SELECT EXISTS (SELECT 1 FROM chain WHERE id = {}) AS inside",
-            candidate_id,
-            page_id
-        ))
+pub async fn is_in_subtree(conn: Conn<'_>, page_id: &str, candidate_id: &str) -> Result<bool> {
+    let row = conn
+        .first(
+            Query::table("pages")
+                .ancestors([[candidate_id]], "parent_id")
+                .max_depth(1000)
+                .stop_at(col("id").eq(page_id))
+                .filter(col("id").eq(page_id))
+                .columns(["id"]),
+        )
         .await?;
-    Ok(row.is_some_and(|r| r.bool("inside")))
+    Ok(row.is_some())
 }

@@ -1,20 +1,38 @@
 //! Sessions and their cookie.
 
 use chrono::{Duration, Utc};
+use hoie_database_client::{col, now, Bound, Delete, Insert, KeyRange, Query, Update, Value};
 use hyper::HeaderMap;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
 use crate::common::ids::token;
 use crate::config::config;
-use crate::db::{array, db, Row};
+use crate::db::{db, opt_text, time, Row};
 use crate::http::{header, unauthorized, Ctx, Result};
 use crate::jsutil::{js_slice, js_trim};
-use crate::sql;
 use crate::sso::{authenticate_api_key, end_session, recheck_session, DueRecheck, RECHECK_MS};
 use crate::users::UserRow;
 
 pub type AuthUser = UserRow;
+
+/// Columns read by [`UserRow::from_row`] when joining `users` as `u`.
+const JOINED_USER_COLUMNS: &[&str] = &[
+    "u.id",
+    "u.email",
+    "u.name",
+    "u.password_hash",
+    "u.avatar",
+    "u.role",
+    "u.locale",
+    "u.timezone",
+    "u.preferences",
+    "u.last_login_at",
+    "u.deactivated_at",
+    "u.created_at",
+    "u.auth_sub",
+    "u.email_from_provider",
+];
 
 #[derive(Debug, Clone)]
 pub struct AuthSession {
@@ -74,28 +92,28 @@ pub async fn sign_in(ctx: &mut Ctx, user_id: &str, provider: Option<ProviderSess
     let value = token();
     let user_agent = Some(js_slice(&ctx.header("user-agent").unwrap_or_default(), 0, Some(500))).filter(|ua| !ua.is_empty());
     let ip = Some(ctx.ip.clone()).filter(|ip| !ip.is_empty());
-    let now = Utc::now();
+    let now_utc = Utc::now();
     let (sid, refresh_token) = match &provider {
         Some(p) => (Some(p.sid.clone()), p.refresh_token.clone()),
         None => (None, None),
     };
-    let recheck_at = provider.as_ref().map(|_| now + Duration::milliseconds(RECHECK_MS));
+    let recheck_at = provider.as_ref().map(|_| now_utc + Duration::milliseconds(RECHECK_MS));
     let row = db()
-        .first(sql!(
-            "INSERT INTO sessions (user_id, token_hash, user_agent, ip, expires_at, auth_sid, auth_refresh_token, auth_recheck_at)
-             VALUES ({}, {}, {}, {}, {}, {}, {}, {})
-             RETURNING id",
-            user_id,
-            hash_token(&value),
-            user_agent,
-            ip,
-            now + Duration::milliseconds(SESSION_MS),
-            sid.clone(),
-            refresh_token.clone(),
-            recheck_at
-        ))
-        .await?;
-    db().execute(sql!("UPDATE users SET last_login_at = now() WHERE id = {}", user_id)).await?;
+        .insert(
+            Insert::into("sessions")
+                .set("user_id", user_id)
+                .set("token_hash", hash_token(&value))
+                .set("user_agent", opt_text(user_agent.as_deref()))
+                .set("ip", opt_text(ip.as_deref()))
+                .set("expires_at", time(now_utc + Duration::milliseconds(SESSION_MS)))
+                .set("auth_sid", opt_text(sid.as_deref()))
+                .set("auth_refresh_token", opt_text(refresh_token.as_deref()))
+                .set("auth_recheck_at", recheck_at.map_or(Value::Null, time))
+                .returning(["id"]),
+        )
+        .await?
+        .first();
+    db().update(Update::table("users").key([user_id]).set("last_login_at", now())).await?;
     ctx.cookies.push(session_cookie(&value));
     ctx.session = Some(AuthSession { id: row.map(|r| r.str("id")).unwrap_or_default(), auth_sid: sid, auth_refresh_token: refresh_token });
     Ok(())
@@ -103,7 +121,7 @@ pub async fn sign_in(ctx: &mut Ctx, user_id: &str, provider: Option<ProviderSess
 
 pub async fn sign_out(ctx: &mut Ctx) -> Result<()> {
     if let Some(session) = &ctx.session {
-        db().execute(sql!("DELETE FROM sessions WHERE id = {}", &session.id)).await?;
+        db().delete(Delete::from("sessions").key([&session.id])).await?;
     }
     ctx.cookies.push(cleared_session_cookie());
     Ok(())
@@ -176,13 +194,19 @@ pub async fn authenticate(headers: &HeaderMap) -> Result<Option<SessionLookup>> 
         return Ok(None);
     };
     let row = db()
-        .first(sql!(
-            "SELECT s.id AS session_id, s.last_seen_at AS session_last_seen_at, s.auth_sid AS session_auth_sid,
-               s.auth_refresh_token AS session_auth_refresh_token, s.auth_recheck_at AS session_auth_recheck_at, u.*
-             FROM sessions s JOIN users u ON u.id = s.user_id
-             WHERE s.token_hash = {} AND s.expires_at > now() AND u.deactivated_at IS NULL",
-            hash_token(&value)
-        ))
+        .first(
+            Query::table("sessions")
+                .alias("s")
+                .index("sessions_token_hash_key", KeyRange::eq([hash_token(&value)]))
+                .join(Query::table("users").alias("u").key([col("s.user_id")]).filter(col("u.deactivated_at").is_null()))
+                .filter(col("s.expires_at").gt(now()))
+                .select("session_id", col("s.id"))
+                .select("session_last_seen_at", col("s.last_seen_at"))
+                .select("session_auth_sid", col("s.auth_sid"))
+                .select("session_auth_refresh_token", col("s.auth_refresh_token"))
+                .select("session_auth_recheck_at", col("s.auth_recheck_at"))
+                .columns(JOINED_USER_COLUMNS),
+        )
         .await?;
     let Some(row) = row else { return Ok(None) };
     let Some(user) = session_user(&row).await? else { return Ok(None) };
@@ -190,11 +214,12 @@ pub async fn authenticate(headers: &HeaderMap) -> Result<Option<SessionLookup>> 
     let mut refreshed_cookie = None;
     let last_seen = row.opt_millis("session_last_seen_at").unwrap_or(0);
     if Utc::now().timestamp_millis() - last_seen > SLIDE_AFTER_MS {
-        db().execute(sql!(
-            "UPDATE sessions SET last_seen_at = now(), expires_at = {} WHERE id = {}",
-            Utc::now() + Duration::milliseconds(SESSION_MS),
-            &session_id
-        ))
+        db().update(
+            Update::table("sessions")
+                .key([&session_id])
+                .set("last_seen_at", now())
+                .set("expires_at", time(Utc::now() + Duration::milliseconds(SESSION_MS))),
+        )
         .await?;
         refreshed_cookie = Some(session_cookie(&value));
     }
@@ -214,12 +239,17 @@ pub async fn live_sessions(session_ids: &[String]) -> Result<Vec<String>> {
         return Ok(Vec::new());
     }
     let rows = db()
-        .query(sql!(
-            "SELECT s.id AS session_id, s.auth_refresh_token AS session_auth_refresh_token, s.auth_recheck_at AS session_auth_recheck_at, u.*
-             FROM sessions s JOIN users u ON u.id = s.user_id
-             WHERE s.id = ANY({}::uuid[]) AND s.expires_at > now() AND u.deactivated_at IS NULL",
-            array(session_ids)
-        ))
+        .query(
+            Query::table("sessions")
+                .alias("s")
+                .keys(session_ids.iter().map(|id| [id.as_str()]))
+                .join(Query::table("users").alias("u").key([col("s.user_id")]).filter(col("u.deactivated_at").is_null()))
+                .filter(col("s.expires_at").gt(now()))
+                .select("session_id", col("s.id"))
+                .select("session_auth_refresh_token", col("s.auth_refresh_token"))
+                .select("session_auth_recheck_at", col("s.auth_recheck_at"))
+                .columns(JOINED_USER_COLUMNS),
+        )
         .await?;
     let checks = rows.iter().map(|row| async move { (row.str("session_id"), session_user(row).await) });
     let mut live = Vec::new();
@@ -236,16 +266,17 @@ pub fn require_user(ctx: &Ctx) -> Result<&AuthUser> {
 }
 
 pub async fn revoke_user_sessions(user_id: &str, except_session_id: Option<&str>) -> Result<()> {
-    match except_session_id {
-        Some(except) => db().execute(sql!("DELETE FROM sessions WHERE user_id = {} AND id <> {}", user_id, except)).await?,
-        None => db().execute(sql!("DELETE FROM sessions WHERE user_id = {}", user_id)).await?,
+    let mut delete = Delete::from("sessions").index("sessions_user_idx", KeyRange::eq([user_id]));
+    if let Some(except) = except_session_id {
+        delete = delete.filter(col("id").ne(except));
     }
+    db().delete(delete).await?;
     Ok(())
 }
 
 pub async fn purge_expired_sessions() -> Result<()> {
-    db().execute(sql!("DELETE FROM sessions WHERE expires_at < now()")).await?;
-    db().execute(sql!("DELETE FROM user_tokens WHERE expires_at < now()")).await?;
+    db().delete(Delete::from("sessions").index("sessions_expires_idx", KeyRange::new(Bound::Unbounded, Bound::excluded([now()])))).await?;
+    db().delete(Delete::from("user_tokens").filter(col("expires_at").lt(now()))).await?;
     Ok(())
 }
 

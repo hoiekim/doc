@@ -1,7 +1,8 @@
-import type { SQL } from "bun";
+import { type Client as DbClient, Query, col } from "@hoie/database-client";
 import { createHash, generateKeyPairSync, randomBytes, sign as edSign, type KeyObject } from "node:crypto";
 import { Client } from "./client";
 import { expectViolation, reportViolation } from "./contract";
+import { selectOne } from "./server";
 
 /*
  * A stand-in for the OpenID Connect provider the servers under test sign
@@ -783,10 +784,9 @@ export const forgeLogin = (
 };
 
 /** The row of the session a client's cookie stands for, or undefined once it has ended. */
-export const sessionRow = async (sql: SQL, client: Client): Promise<Record<string, any> | undefined> => {
+export const sessionRow = async (db: DbClient, client: Client): Promise<Record<string, any> | undefined> => {
   if (!client.cookie) return undefined;
-  const [row] = await sql`SELECT * FROM sessions WHERE token_hash = ${sha256Hex(client.cookie)}`;
-  return row;
+  return selectOne(Query.table("sessions").filter(col("token_hash").eq(sha256Hex(client.cookie))), db);
 };
 
 /**

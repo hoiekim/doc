@@ -30,6 +30,7 @@ pub mod permissions;
 pub mod ratelimit;
 pub mod realtime;
 pub mod routes;
+pub mod schema;
 pub mod search;
 pub mod shares;
 pub mod smtp;

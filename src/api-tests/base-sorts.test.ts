@@ -1,3 +1,4 @@
+import { Update, col } from "@hoie/database-client";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import type { Base } from "client/common/bases";
 import { startServer, type Client, type TestServer } from "./harness";
@@ -161,12 +162,16 @@ describe("sorting choices", () => {
   test("a stored choiceOrder that names unknown or too few choices is repaired when sorting, and unknown cell values are empty", async () => {
     const tb = await table([["S", "select", { choices }]], { r1: { S: "zz" }, r2: { S: "aa" }, r3: { S: "mm" }, odd: {} });
     // Only a direct write can leave such options and such a cell behind.
-    await t.sql`UPDATE base_properties SET options = ${{ choices, choiceOrder: ["gone", "mm"] }}::jsonb WHERE page_id = ${tb.base.id} AND id = ${tb.ids.S!}`;
-    await t.sql`UPDATE base_rows SET cells = cells || ${{ [tb.ids.S!]: "gone" }}::jsonb WHERE page_id = ${tb.base.id} AND cells ->> ${tb.title} = 'odd'`;
+    await t.db.update(Update.table("base_properties").key([tb.base.id, tb.ids.S!]).set("options", { choices, choiceOrder: ["gone", "mm"] }));
+    await t.db.update(
+      Update.table("base_rows")
+        .filter(col("page_id").eq(tb.base.id).and(col("cells").jsonText([tb.title]).eq("odd")))
+        .set("cells", col("cells").jsonMerge({ [tb.ids.S!]: "gone" })),
+    );
     expect(await sorted(tb, [["S", "asc"]])).toBe("r3 r1 r2 odd");
-    await t.sql`UPDATE base_properties SET options = ${{ choices }}::jsonb WHERE page_id = ${tb.base.id} AND id = ${tb.ids.S!}`;
+    await t.db.update(Update.table("base_properties").key([tb.base.id, tb.ids.S!]).set("options", { choices }));
     expect(await sorted(tb, [["S", "asc"]])).toBe("r1 r2 r3 odd");
-    await t.sql`UPDATE base_properties SET options = '{}'::jsonb WHERE page_id = ${tb.base.id} AND id = ${tb.ids.S!}`;
+    await t.db.update(Update.table("base_properties").key([tb.base.id, tb.ids.S!]).set("options", {}));
     expect(await sorted(tb, [["S", "asc"]])).toBe("r1 r2 r3 odd");
   });
 });
@@ -202,10 +207,10 @@ describe("sorting people", () => {
     // one: edited by cat. two: edited by bob. three: created by Owner, never edited. four: nobody left.
     await updateRow(cat.client, tb.base.id, rows[0]!.id, { [tb.ids.T!]: "x" });
     await updateRow(bob.client, tb.base.id, rows[1]!.id, { [tb.ids.T!]: "x" });
-    await t.sql`UPDATE base_rows SET creator_id = NULL, last_editor_id = NULL WHERE id = ${rows[3]!.id}`;
+    await t.db.update(Update.table("base_rows").key([rows[3]!.id]).set("creator_id", null).set("last_editor_id", null));
     expect(await sorted(tb, [["By", "asc"]])).toBe("two one three four");
     expect(await sorted(tb, [["By", "desc"]])).toBe("three one two four");
-    await t.sql`UPDATE base_rows SET last_editor_id = NULL, creator_id = ${bob.user.id} WHERE id = ${rows[2]!.id}`;
+    await t.db.update(Update.table("base_rows").key([rows[2]!.id]).set("last_editor_id", null).set("creator_id", bob.user.id));
     expect(await sorted(tb, [["By", "asc"]])).toBe("two three one four");
   });
 });
@@ -214,9 +219,9 @@ describe("sorting by system and formula columns", () => {
   test("created time and last edited time sort by the row's timestamps", async () => {
     const tb = await table([["CA", "createdAt"], ["EA", "lastEditedAt"]], { a: {}, b: {}, c: {} });
     const rows = (await queryRows(owner, tb.base.id)).items;
-    await t.sql`UPDATE base_rows SET created_at = '2026-03-01T00:00:00Z', updated_at = '2026-03-05T00:00:00Z' WHERE id = ${rows[0]!.id}`;
-    await t.sql`UPDATE base_rows SET created_at = '2026-01-01T00:00:00Z', updated_at = '2026-03-09T00:00:00Z' WHERE id = ${rows[1]!.id}`;
-    await t.sql`UPDATE base_rows SET created_at = '2026-02-01T00:00:00Z', updated_at = '2026-02-02T00:00:00Z' WHERE id = ${rows[2]!.id}`;
+    await t.db.update(Update.table("base_rows").key([rows[0]!.id]).set("created_at", new Date("2026-03-01T00:00:00Z")).set("updated_at", new Date("2026-03-05T00:00:00Z")));
+    await t.db.update(Update.table("base_rows").key([rows[1]!.id]).set("created_at", new Date("2026-01-01T00:00:00Z")).set("updated_at", new Date("2026-03-09T00:00:00Z")));
+    await t.db.update(Update.table("base_rows").key([rows[2]!.id]).set("created_at", new Date("2026-02-01T00:00:00Z")).set("updated_at", new Date("2026-02-02T00:00:00Z")));
     expect(await sorted(tb, [["CA", "asc"]])).toBe("b c a");
     expect(await sorted(tb, [["CA", "desc"]])).toBe("a c b");
     expect(await sorted(tb, [["EA", "asc"]])).toBe("c a b");

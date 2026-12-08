@@ -1,3 +1,4 @@
+import { Delete, Insert, Update, col } from "@hoie/database-client";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { startServer, type Client, type TestServer } from "./harness";
 import { readZip, type ZipEntry } from "./harness/zip";
@@ -149,7 +150,7 @@ describe("GET /pages/:id/export: a single document", () => {
 
   test("a page whose document was never stored exports as an empty one", async () => {
     const page = await newPage("No document");
-    await t.sql`UPDATE pages SET content = NULL WHERE id = ${page.id}`;
+    await t.db.update(Update.table("pages").key([page.id]).set("content", null));
     expect((await download(`/pages/${page.id}/export`)).text).toBe("# No document\n\n\n");
     expect((await download(`/pages/${page.id}/export?format=html`)).text).toBe(htmlPage("No document", ""));
   });
@@ -889,7 +890,7 @@ describe("bases in an export", () => {
 
   test("an untitled base is `Untitled base` in the document and `Untitled` as a file", async () => {
     const base = await newBase(null);
-    await t.sql`DELETE FROM base_rows WHERE page_id = ${base.id}`;
+    await t.db.delete(Delete.from("base_rows").filter(col("page_id").eq(base.id)));
     const markdown = await download(`/pages/${base.id}/export`);
     expect(markdown.text).toBe("# Untitled base\n\n| Title | Text 1 | Text 2 |\n| --- | --- | --- |\n");
     expect(markdown.headers.get("content-disposition")).toBe("attachment; filename=\"Untitled.md\"; filename*=UTF-8''Untitled.md");
@@ -900,7 +901,7 @@ describe("bases in an export", () => {
   test("cells are escaped for a Markdown table: pipes, backslashes and line breaks", async () => {
     const base = await newBase("Escapes");
     const [title, first, second] = base.properties as [Property, Property, Property];
-    await t.sql`DELETE FROM base_rows WHERE page_id = ${base.id}`;
+    await t.db.delete(Delete.from("base_rows").filter(col("page_id").eq(base.id)));
     expect((await owner.post(`/bases/${base.id}/properties/${first.id}/update`, { name: "A | B" })).status).toBe(200);
     expect((await owner.post(`/bases/${base.id}/rows`, { cells: { [title.id]: "a | b || c", [first.id]: "back\\slash \\| both", [second.id]: "line one\nline two\r\nline three" } })).status).toBe(200);
     expect((await download(`/pages/${base.id}/export`)).text).toBe(
@@ -914,7 +915,7 @@ describe("bases in an export", () => {
   test("every type of property is written as text", async () => {
     const base = await newBase("Every type");
     const [title, first, second] = base.properties as [Property, Property, Property];
-    await t.sql`DELETE FROM base_rows WHERE page_id = ${base.id}`;
+    await t.db.delete(Delete.from("base_rows").filter(col("page_id").eq(base.id)));
     const member = await t.addMember(owner, "export-person@example.com");
     const related = await newPage("Related page");
     const untitledPage = await newPage(null);
@@ -1006,10 +1007,17 @@ describe("limits and configuration of exports", () => {
   test("a base is exported with at most 10,000 rows", async () => {
     const created = await owner.post("/bases", { spaceId, title: "Huge base" });
     const base = created.body.data.page as PageRef;
-    await t.sql`DELETE FROM base_rows WHERE page_id = ${base.id}`;
-    await t.sql`
-      INSERT INTO base_rows (page_id, cells, position)
-      SELECT ${base.id}, '{}'::jsonb, 'n' || lpad(i::text, 6, '0') FROM generate_series(1, 10001) AS i`;
+    await t.db.delete(Delete.from("base_rows").filter(col("page_id").eq(base.id)));
+    await t.db.exclusive(async (tx) => {
+      for (let start = 1; start <= 10001; start += 1000) {
+        let ins = Insert.into("base_rows").columns(["page_id", "cells", "position"]);
+        const end = Math.min(start + 999, 10001);
+        for (let i = start; i <= end; i++) {
+          ins = ins.values([base.id, {}, `n${String(i).padStart(6, "0")}`]);
+        }
+        await tx.insert(ins);
+      }
+    });
     const res = await download(`/pages/${base.id}/export`);
     expect(res.status).toBe(200);
     const lines = res.text.split("\n");

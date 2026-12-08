@@ -1,5 +1,6 @@
+import { Query, Update } from "@hoie/database-client";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { connect, startServer, type Client, type Socket, type TestServer } from "./harness";
+import { connect, selectOne, startServer, type Client, type Socket, type TestServer } from "./harness";
 import { ERRORS, createPage, docOf, insertText, join, liveDoc, p, pushSteps, sendSteps, text, untilStored, type Step } from "./harness/realtime";
 
 /**
@@ -50,8 +51,8 @@ const apply = async (start: Node, steps: Step[], confirmedAs: Step[] = steps): P
   expect(live.version).toBe(steps.length);
   await socket.close();
   for (let tries = 0; ; tries++) {
-    const [row] = await t.sql`SELECT content, doc_version::int AS version FROM pages WHERE id = ${id}`;
-    if (row.version === steps.length) {
+    const row = (await selectOne(Query.table("pages").key([id]).columns(["content", "doc_version"]), t.db))!;
+    if (row.doc_version === steps.length) {
       expect(row.content).toEqual(live.doc);
       break;
     }
@@ -747,7 +748,7 @@ describe("the size of a document", () => {
 
   test("a document that is already larger can shrink or stay the same size, but not grow", async () => {
     const { id } = await createPage(owner, spaceId, big(10));
-    await t.sql`UPDATE pages SET content = jsonb_set(content, '{content,0,content,0,text}', to_jsonb(repeat('x', 2000100))) WHERE id = ${id}`;
+    await t.db.update(Update.table("pages").key([id]).set("content", big(2_000_100)));
     const a = await open();
     await join(a, id, 0);
     expect((await sendSteps(a, id, 0, [{ stepType: "replace", from: 1, to: 11, slice: [] }])).version).toBe(1);

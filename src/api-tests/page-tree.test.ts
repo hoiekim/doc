@@ -1,7 +1,8 @@
+import { Insert, Query, Update, Uuid, col, count } from "@hoie/database-client";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { existsSync } from "node:fs";
 import path from "node:path";
-import { doc, startServer, type Client, type TestServer } from "./harness";
+import { doc, select, selectOne, startServer, type Client, type TestServer } from "./harness";
 import {
   NO_SUCH_ID,
   SLUG_ID_RE,
@@ -139,14 +140,14 @@ describe("positions", () => {
     const a = await createPage(owner, { spaceId: space.id, title: "A" });
     const b = await createPage(owner, { spaceId: space.id, title: "B" });
     // Keys the server never produces, arranged directly: nothing sorts between "a" and "a0".
-    await t.sql`UPDATE pages SET position = 'a' WHERE id = ${a.id}`;
-    await t.sql`UPDATE pages SET position = 'a0' WHERE id = ${b.id}`;
+    await t.db.update(Update.table("pages").key([a.id]).set("position", "a"));
+    await t.db.update(Update.table("pages").key([b.id]).set("position", "a0"));
     expectError(await owner.post("/pages", { spaceId: space.id, afterId: a.id }), 409, "position_conflict", "Could not place the page between its neighbours");
-    await t.sql`UPDATE pages SET position = 'a-' WHERE id = ${b.id}`;
+    await t.db.update(Update.table("pages").key([b.id]).set("position", "a-"));
     expectError(await owner.post("/pages", { spaceId: space.id }), 409, "position_conflict", "Could not place the page between its neighbours");
     // Keys outside the usual format are still ordered, as plain base-62 fractions.
-    await t.sql`UPDATE pages SET position = 'm' WHERE id = ${a.id}`;
-    await t.sql`UPDATE pages SET position = 'n5' WHERE id = ${b.id}`;
+    await t.db.update(Update.table("pages").key([a.id]).set("position", "m"));
+    await t.db.update(Update.table("pages").key([b.id]).set("position", "n5"));
     expect((await createPage(owner, { spaceId: space.id, title: "Between", afterId: a.id })).position).toBe("n");
     expect((await createPage(owner, { spaceId: space.id, title: "Last" })).position).toBe("u");
   });
@@ -324,7 +325,10 @@ describe("POST /pages/:id/move-to-space", () => {
     data(await owner.post(`/pages/${moving.id}/move-to-space`, { spaceId: to.id }));
     expect([await status(fromOnly, rootFile), await status(fromOnly, kidFile), await status(fromOnly, stayingFile)]).toEqual([404, 404, 200]);
     expect([await status(toOnly, rootFile), await status(toOnly, kidFile), await status(toOnly, stayingFile)]).toEqual([200, 200, 404]);
-    const rows = await t.sql`SELECT name, space_id FROM files WHERE id IN (${rootFile.id}, ${kidFile.id}, ${stayingFile.id}) ORDER BY name`;
+    const rows = await select(
+      Query.table("files").keys([[rootFile.id], [kidFile.id], [stayingFile.id]]).orderBy(col("name")).columns(["name", "space_id"]),
+      t.db,
+    );
     expect(rows.map((r: any) => [r.name, r.space_id])).toEqual([["kid.txt", to.id], ["root.txt", to.id], ["staying.txt", from.id]]);
     expect(data(await toOnly.client.get(`/pages/${kid.id}/files`)).map((f: any) => f.name)).toEqual(["kid.txt"]);
   });
@@ -352,7 +356,7 @@ describe("POST /pages/:id/move-to-space", () => {
     expect(data(await owner.get(`/pages/${dropped.root.id}/share`))).toEqual({ share: null, inheritedFrom: null });
     expect(data(await owner.get(`/pages/${dropped.kid.id}/share`))).toEqual({ share: null, inheritedFrom: null });
     expect(data(await owner.get(`/spaces/${from.id}/shares`)).map((s: any) => s.id).sort()).toEqual([stays.rootShare.id, stays.kidShare.id].sort());
-    const [{ n }] = await t.sql`SELECT count(*)::int AS n FROM shares WHERE id IN (${dropped.rootShare.id}, ${dropped.kidShare.id})`;
+    const n = (await selectOne(Query.table("shares").keys([[dropped.rootShare.id], [dropped.kidShare.id]]).select("n", count()), t.db))!.n;
     expect(n).toBe(0);
   });
 
@@ -443,8 +447,9 @@ describe("POST /pages/:id/delete and GET /spaces/:id/trash", () => {
     expect(trashed[1]).toEqual({ ...child, deletedAt: trashed[0].deletedAt });
     expect(trashed[2]).toEqual({ ...leaf, deletedAt: trashed[0].deletedAt });
     expect((await page(bystander.id)).deletedAt).toBeNull();
-    const rows = await t.sql`SELECT deleted_by, count(DISTINCT deleted_at)::int AS moments FROM pages WHERE id IN (${root.id}, ${child.id}, ${leaf.id}) GROUP BY deleted_by`;
-    expect(rows).toEqual([{ deleted_by: writer.id, moments: 1 }]);
+    const rows = await select(Query.table("pages").keys([[root.id], [child.id], [leaf.id]]).columns(["deleted_by", "deleted_at"]), t.db);
+    expect(rows.map((r) => r.deleted_by)).toEqual([writer.id, writer.id, writer.id]);
+    expect(new Set(rows.map((r) => (r.deleted_at as Date).getTime())).size).toBe(1);
 
     // Only the root of what was trashed is listed.
     const trash = await reader.client.get(`/spaces/${space.id}/trash`);
@@ -497,10 +502,10 @@ describe("POST /pages/:id/delete and GET /spaces/:id/trash", () => {
     expect((await page(early.id)).deletedAt).toBe(trash[3].deletedAt);
     expect((await page(earlyKid.id)).deletedAt).toBe(trash[3].deletedAt);
     expect((await page(late.id)).deletedAt).toBe(trash[1].deletedAt);
-    const [row] = await t.sql`SELECT deleted_by FROM pages WHERE id = ${early.id}`;
+    const row = (await selectOne(Query.table("pages").key([early.id]).columns(["deleted_by"]), t.db))!;
     expect(row.deleted_by).toBe(ownerUser.id);
     // Pages trashed at the same moment are listed by id.
-    await t.sql`UPDATE pages SET deleted_at = '2025-01-01T00:00:00Z' WHERE id IN (${lone.id}, ${liveKid.id})`;
+    await t.db.update(Update.rows(Query.table("pages").keys([[lone.id], [liveKid.id]])).set("deleted_at", new Date("2025-01-01T00:00:00Z")));
     const tied = [lone, liveKid].map((p) => p.id).sort();
     expect(data(await owner.get(`/spaces/${space.id}/trash`)).slice(2).map((p: any) => p.id)).toEqual(tied);
   });
@@ -570,10 +575,17 @@ describe("POST /pages/:id/delete and GET /spaces/:id/trash", () => {
   test("at most the 1000 latest roots are listed", async () => {
     const space = await createSpace(owner, "Full trash", `tree-${++counter}`);
     // Arranged directly: a thousand and one pages, each trashed at its own moment.
-    await t.sql`
-      INSERT INTO pages (slug_id, space_id, position, title, deleted_at)
-      SELECT 'trash' || lpad(n::text, 5, '0'), ${space.id}, 'a0', 'T' || n, '2025-01-01T00:00:00Z'::timestamptz + make_interval(mins => n)
-      FROM generate_series(1, 1001) AS n`;
+    await t.db.exclusive(async (tx) => {
+      const baseMs = Date.parse("2025-01-01T00:00:00Z");
+      for (let start = 1; start <= 1001; start += 500) {
+        let ins = Insert.into("pages").columns(["slug_id", "space_id", "position", "title", "deleted_at"]);
+        const end = Math.min(start + 499, 1001);
+        for (let n = start; n <= end; n++) {
+          ins = ins.values([`trash${String(n).padStart(5, "0")}`, space.id, "a0", `T${n}`, new Date(baseMs + n * 60_000)]);
+        }
+        await tx.insert(ins);
+      }
+    });
     const trash = data(await owner.get(`/spaces/${space.id}/trash`));
     expect(trash).toHaveLength(1000);
     expect([trash[0].title, trash[999].title, trash[0].deletedBy]).toEqual(["T1001", "T2", null]);
@@ -600,7 +612,7 @@ describe("POST /pages/:id/restore", () => {
     // What was trashed on its own before stays in the trash.
     expect(data(await owner.get(`/spaces/${space.id}/trash`)).map((p: any) => p.title)).toEqual(["Trashed before"]);
     expect((await page(beforeKid.id)).deletedAt).not.toBeNull();
-    const rows = await t.sql`SELECT deleted_at, deleted_by FROM pages WHERE id IN (${root.id}, ${child.id}, ${leaf.id})`;
+    const rows = await select(Query.table("pages").keys([[root.id], [child.id], [leaf.id]]).columns(["deleted_at", "deleted_by"]), t.db);
     expect(rows).toEqual(Array(3).fill({ deleted_at: null, deleted_by: null }));
     data(await owner.post(`/pages/${before.id}/restore`));
     expect(await children(space.id, root.id)).toEqual(["Trashed before", "Child"]);
@@ -683,7 +695,7 @@ describe("POST /pages/:id/delete-permanently", () => {
     data(await owner.post("/comments", { pageId: child.id, body: doc("soon gone") }));
     data(await owner.post(`/pages/${child.id}/labels`, { names: ["doomed"] }));
     data(await owner.post("/favorites", { pageId: child.id }));
-    await t.sql`INSERT INTO page_versions (page_id, title) VALUES (${child.id}, 'old')`;
+    await t.db.insert(Insert.into("page_versions").set("page_id", child.id).set("title", "old"));
     expect(data(await owner.get(`/pages/${root.id}/backlinks`))).toHaveLength(1);
 
     const res = await spaceAdmin.client.post(`/pages/${root.id}/delete-permanently`);
@@ -697,16 +709,18 @@ describe("POST /pages/:id/delete-permanently", () => {
       expect([onDisk("files", file.id, file.name), onDisk("files", file.id)]).toEqual([false, false]);
     }
     expect(onDisk("files", keptFile.id, "kept.txt")).toBe(true);
-    const [counts] = await t.sql`
-      SELECT (SELECT count(*)::int FROM pages WHERE id IN (${root.id}, ${child.id}, ${trashedChild.id})) AS pages,
-        (SELECT count(*)::int FROM files WHERE id IN (${rootFile.id}, ${childFile.id}, ${trashedFile.id})) AS files,
-        (SELECT count(*)::int FROM files WHERE id = ${keptFile.id}) AS kept_files,
-        (SELECT count(*)::int FROM comments WHERE page_id = ${child.id}) AS comments,
-        (SELECT count(*)::int FROM page_labels WHERE page_id = ${child.id}) AS labels,
-        (SELECT count(*)::int FROM favorites WHERE page_id = ${child.id}) AS favorites,
-        (SELECT count(*)::int FROM page_versions WHERE page_id = ${child.id}) AS versions,
-        (SELECT count(*)::int FROM watchers WHERE page_id IN (${root.id}, ${child.id})) AS watchers,
-        (SELECT count(*)::int FROM page_links WHERE target_id = ${root.id}) AS links`;
+    const countOf = async (q: Query) => (await selectOne(q.select("n", count()), t.db))!.n as number;
+    const counts = {
+      pages: await countOf(Query.table("pages").keys([[root.id], [child.id], [trashedChild.id]])),
+      files: await countOf(Query.table("files").keys([[rootFile.id], [childFile.id], [trashedFile.id]])),
+      kept_files: await countOf(Query.table("files").key([keptFile.id])),
+      comments: await countOf(Query.table("comments").filter(col("page_id").eq(child.id))),
+      labels: await countOf(Query.table("page_labels").filter(col("page_id").eq(child.id))),
+      favorites: await countOf(Query.table("favorites").filter(col("page_id").eq(child.id))),
+      versions: await countOf(Query.table("page_versions").filter(col("page_id").eq(child.id))),
+      watchers: await countOf(Query.table("watchers").filter(col("page_id").inList([Uuid.parse(root.id), Uuid.parse(child.id)]))),
+      links: await countOf(Query.table("page_links").filter(col("target_id").eq(root.id))),
+    };
     expect(counts).toEqual({ pages: 0, files: 0, kept_files: 1, comments: 0, labels: 0, favorites: 0, versions: 0, watchers: 0, links: 0 });
     expect(data(await owner.get(`/pages/${bystander.id}/links`))).toEqual([]);
     expectNotFound(await spaceAdmin.client.post(`/pages/${root.id}/delete-permanently`), "Page");
@@ -800,7 +814,7 @@ describe("POST /pages/:id/duplicate", () => {
     expect(new Set([...all, ...originals].map((p) => p.slugId)).size).toBe(9);
     const copiedKid = await page(copiedKids[0].id);
     expect(copiedKid).toMatchObject({ content: doc("kid text"), creator: userRef(writer.user), lastEditor: userRef(writer.user), contributors: [userRef(writer.user)], docVersion: 0, cover: null });
-    const [row] = await t.sql`SELECT text_content FROM pages WHERE id = ${copiedKid.id}`;
+    const row = (await selectOne(Query.table("pages").key([copiedKid.id]).columns(["text_content"]), t.db))!;
     expect(row.text_content).toBe("kid text");
     // The original is untouched.
     expect(await page(original.id)).toEqual({ ...original, cover: "/covers/1.png", hasChildren: true, updatedAt: anyTime() });
@@ -834,9 +848,9 @@ describe("POST /pages/:id/duplicate", () => {
     const emoji = await createPage(owner, { spaceId: space.id, title: "😀".repeat(300) });
     expect(data(await owner.post(`/pages/${emoji.id}/duplicate`)).page.title).toBe(`Copy of ${"😀".repeat(246)}`);
     const split = await createPage(owner, { spaceId: space.id, title: `a${"😀".repeat(300)}` });
-    // Accident: the cut falls inside an emoji, and the half that is left makes the insert fail.
-    expectError(await owner.post(`/pages/${split.id}/duplicate`), 500, "internal_error", "Something went wrong");
-    expect(await children(space.id)).toHaveLength(5);
+    // The cut falls inside an emoji; the lone surrogate is stored as U+FFFD.
+    expect(data(await owner.post(`/pages/${split.id}/duplicate`)).page.title).toBe(`Copy of a${"😀".repeat(245)}\uFFFD`);
+    expect(await children(space.id)).toHaveLength(6);
   });
 
   test("into another space the copy becomes the last root page", async () => {
@@ -961,13 +975,16 @@ describe("POST /pages/:id/duplicate", () => {
     expect(await Bun.file(path.join(t.storageDir, "files", newUnused.id, "unused.bin")).text()).toBe("never referenced");
     expect(await (await reader.client.raw("GET", newNotes.url.slice("/api".length))).text()).toBe("hello file");
     expect(await (await reader.client.raw("GET", notes.url.slice("/api".length))).text()).toBe("hello file");
-    const rows = await t.sql`SELECT purpose, page_id, space_id, uploader_id, storage_key FROM files WHERE id = ${newNotes.id}`;
+    const rows = await select(
+      Query.table("files").key([newNotes.id]).columns(["purpose", "page_id", "space_id", "uploader_id", "storage_key"]),
+      t.db,
+    );
     expect(rows).toEqual([{ purpose: "page", page_id: copy.id, space_id: space.id, uploader_id: writer.id, storage_key: `files/${newNotes.id}/notes é.txt` }]);
     // Into another space, the copied files belong to that space.
     const other = await newSpace("Copy files elsewhere");
     const far = data(await owner.post(`/pages/${original.id}/duplicate`, { spaceId: other.id })).page;
     const farFile = data(await owner.get(`/pages/${far.id}/files`))[0];
-    const [farRow] = await t.sql`SELECT space_id, uploader_id FROM files WHERE id = ${farFile.id}`;
+    const farRow = (await selectOne(Query.table("files").key([farFile.id]).columns(["space_id", "uploader_id"]), t.db))!;
     expect(farRow).toEqual({ space_id: other.id, uploader_id: ownerUser.id });
     // Deleting a copy leaves the original's files in place.
     data(await owner.post(`/pages/${copy.id}/delete-permanently`));
@@ -1085,19 +1102,25 @@ describe("POST /pages/:id/duplicate", () => {
     const space = await createSpace(owner, "Copy many", `tree-${++counter}`);
     const root = await createPage(owner, { spaceId: space.id, title: "Big tree" });
     // Arranged directly: 1999 children make a subtree of exactly 2000 pages.
-    await t.sql`
-      INSERT INTO pages (slug_id, space_id, parent_id, position, title, content)
-      SELECT 'many' || lpad(n::text, 6, '0'), ${space.id}, ${root.id}, 'a' || lpad(n::text, 4, '0'), 'Child ' || n, NULL
-      FROM generate_series(1, 1999) AS n`;
+    await t.db.exclusive(async (tx) => {
+      for (let start = 1; start <= 1999; start += 500) {
+        let ins = Insert.into("pages").columns(["slug_id", "space_id", "parent_id", "position", "title", "content"]);
+        const end = Math.min(start + 499, 1999);
+        for (let n = start; n <= end; n++) {
+          ins = ins.values([`many${String(n).padStart(6, "0")}`, space.id, root.id, `a${String(n).padStart(4, "0")}`, `Child ${n}`, null]);
+        }
+        await tx.insert(ins);
+      }
+    });
     const copy = data(await owner.post(`/pages/${root.id}/duplicate`)).page;
-    const [{ n }] = await t.sql`SELECT count(*)::int AS n FROM pages WHERE parent_id = ${copy.id}`;
+    const n = (await selectOne(Query.table("pages").filter(col("parent_id").eq(copy.id)).select("n", count()), t.db))!.n;
     expect(n).toBe(1999);
     // A page without content is copied without content.
-    const [kid] = await t.sql`SELECT content, text_content FROM pages WHERE parent_id = ${copy.id} LIMIT 1`;
+    const kid = await selectOne(Query.table("pages").filter(col("parent_id").eq(copy.id)).columns(["content", "text_content"]), t.db);
     expect(kid).toEqual({ content: null, text_content: "" });
     await createPage(owner, { spaceId: space.id, parentId: root.id, title: "One too many" });
     expectError(await owner.post(`/pages/${root.id}/duplicate`), 413, "too_large", "Cannot duplicate more than 2000 pages at once");
-    const [{ total }] = await t.sql`SELECT count(*)::int AS total FROM pages WHERE space_id = ${space.id}`;
+    const total = (await selectOne(Query.table("pages").filter(col("space_id").eq(space.id)).select("total", count()), t.db))!.total;
     expect(total).toBe(2001 + 2000);
   }, 20_000);
 });

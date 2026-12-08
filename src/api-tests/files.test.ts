@@ -1,7 +1,8 @@
+import { Query, col, count } from "@hoie/database-client";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
-import { startServer, type ApiResponse, type Client, type TestServer } from "./harness";
+import { select, selectOne, startServer, type ApiResponse, type Client, type TestServer } from "./harness";
 import { rawRequest } from "./harness/raw-http";
 import { apiError } from "./harness/errors";
 
@@ -69,12 +70,12 @@ const objectDirs = (server: TestServer): string[] => {
   return existsSync(dir) ? readdirSync(dir).sort() : [];
 };
 
-const fileRow = async (id: string) => {
-  const [row] = await t.sql`
-    SELECT id, purpose, page_id, space_id, uploader_id, name, mime, size::int AS size, storage_key, created_at, updated_at
-    FROM files WHERE id = ${id}`;
-  return row;
-};
+const fileRow = async (id: string) =>
+  (await selectOne(
+    Query.table("files")
+      .key([id])
+      .columns(["id", "purpose", "page_id", "space_id", "uploader_id", "name", "mime", "size", "storage_key", "created_at", "updated_at"]),
+  ))!;
 
 const download = async (client: Client, url: string) => {
   const res = await client.raw("GET", url.slice("/api".length));
@@ -187,7 +188,7 @@ describe("POST /files: storing the request body", () => {
 
   test("an empty body is refused, however it is sent, and nothing is stored", async () => {
     const before = stored(t);
-    const [{ n: rowsBefore }] = await t.sql`SELECT count(*)::int AS n FROM files`;
+    const { n: rowsBefore } = (await selectOne(Query.table("files").select("n", count())))!;
     const expected = apiError("invalid_input", "The file is empty");
     const noBody = await upload(owner, { pageId, name: "empty.txt" }, null);
     expect([noBody.status, noBody.body]).toEqual([400, expected]);
@@ -202,7 +203,7 @@ describe("POST /files: storing the request body", () => {
     const zero = await rawRequest(t.port, `${head}\nContent-Length: 0`);
     expect([zero.status, JSON.parse(zero.body)]).toEqual([400, expected]);
     expect(stored(t)).toEqual(before);
-    const [{ n: rowsAfter }] = await t.sql`SELECT count(*)::int AS n FROM files`;
+    const { n: rowsAfter } = (await selectOne(Query.table("files").select("n", count())))!;
     expect(rowsAfter).toBe(rowsBefore);
   });
 
@@ -601,7 +602,7 @@ describe("POST /files: the stored name", () => {
     expect(res.status).toBe(500);
     expect(res.body).toEqual(apiError("internal_error", "Something went wrong"));
     expect(stored(t)).toEqual(before);
-    const [{ n }] = await t.sql`SELECT count(*)::int AS n FROM files WHERE name LIKE '文%'`;
+    const { n } = (await selectOne(Query.table("files").filter(col("name").like("文%")).select("n", count())))!;
     expect(n).toBe(0);
     // 85 such characters fit.
     expect(await nameOf("文".repeat(83) + ".txt")).toBe("文".repeat(83) + ".txt");
@@ -624,21 +625,21 @@ describe("POST /files: the size limit", () => {
   test("a declared length over the limit is refused before anything is stored", async () => {
     const before = stored(small);
     const dirs = objectDirs(small);
-    const [{ n: rowsBefore }] = await t.sql`SELECT count(*)::int AS n FROM files`;
+    const { n: rowsBefore } = (await selectOne(Query.table("files").select("n", count())))!;
     const res = await upload(onSmall(owner), { pageId, name: "big.bin" }, new Uint8Array(1001));
     expect(res.status).toBe(413);
     expect(res.body).toEqual(tooLarge(1000));
     expect(res.headers.get("cache-control")).toBe("no-store");
     expect(stored(small)).toEqual(before);
     expect(objectDirs(small)).toEqual(dirs);
-    const [{ n: rowsAfter }] = await t.sql`SELECT count(*)::int AS n FROM files`;
+    const { n: rowsAfter } = (await selectOne(Query.table("files").select("n", count())))!;
     expect(rowsAfter).toBe(rowsBefore);
   });
 
   test("a body that turns out longer than the limit is refused and what was written is removed", async () => {
     const before = stored(small);
     const dirs = objectDirs(small);
-    const [{ n: rowsBefore }] = await t.sql`SELECT count(*)::int AS n FROM files`;
+    const { n: rowsBefore } = (await selectOne(Query.table("files").select("n", count())))!;
     const res = await upload(onSmall(owner), { pageId, name: "streamed.bin" }, chunked(new Uint8Array(600), new Uint8Array(600)));
     expect(res.status).toBe(413);
     expect(res.body).toEqual(tooLarge(1000));
@@ -648,7 +649,7 @@ describe("POST /files: the size limit", () => {
     expect(stored(small)).toEqual(before);
     // The directory made for the object is gone too.
     expect(objectDirs(small)).toEqual(dirs);
-    const [{ n: rowsAfter }] = await t.sql`SELECT count(*)::int AS n FROM files`;
+    const { n: rowsAfter } = (await selectOne(Query.table("files").select("n", count())))!;
     expect(rowsAfter).toBe(rowsBefore);
   });
 
@@ -668,7 +669,7 @@ describe("POST /files: the size limit", () => {
     const over = await rawRequest(t.port, head(50 * 1024 * 1024 + 1));
     expect(over.status).toBe(413);
     expect(JSON.parse(over.body)).toEqual(tooLarge(52428800));
-    const [{ n }] = await t.sql`SELECT count(*)::int AS n FROM files WHERE name = 'declared.bin'`;
+    const { n } = (await selectOne(Query.table("files").filter(col("name").eq("declared.bin")).select("n", count())))!;
     expect(n).toBe(0);
   });
 
@@ -771,7 +772,7 @@ describe("POST /files?replaceId: replacing a file's content", () => {
     const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0]);
     const avatar = await owner.upload("/me/avatar", { file: new File([png], "me.png", { type: "image/png" }) });
     expect(avatar.status).toBe(200);
-    const [row] = await t.sql`SELECT id FROM files WHERE purpose = 'avatar' ORDER BY created_at DESC LIMIT 1`;
+    const row = (await selectOne(Query.table("files").filter(col("purpose").eq("avatar")).orderBy(col("created_at").desc()).columns(["id"])))!;
     const res = await upload(owner, { pageId, replaceId: row.id }, "x", "image/png");
     expect(res.status).toBe(404);
     expect(res.body).toEqual(apiError("not_found", "File not found"));
@@ -860,7 +861,12 @@ describe("a page's files when the page is duplicated or deleted", () => {
     expect(res.status).toBe(200);
     const copy = res.body.data.page;
     expect(copy.title).toBe("Copy of Original with files");
-    const rows = await t.sql`SELECT id, name, mime, size::int AS size, storage_key, space_id, uploader_id FROM files WHERE page_id = ${copy.id} ORDER BY name`;
+    const rows = await select(
+      Query.table("files")
+        .filter(col("page_id").eq(copy.id))
+        .orderBy(col("name"))
+        .columns(["id", "name", "mime", "size", "storage_key", "space_id", "uploader_id"]),
+    );
     expect(rows.length).toBe(2);
     const [mineCopy, replacedCopy] = [...rows] as { id: string; name: string; storage_key: string }[];
     expect(rows[0]).toEqual({ id: expect.stringMatching(UUID), name: "mine one.txt", mime: "text/plain", size: 4, storage_key: `files/${mineCopy!.id}/mine one.txt`, space_id: spaceId, uploader_id: ownerId });
@@ -906,7 +912,7 @@ describe("a page's files when the page is duplicated or deleted", () => {
     // Their directories are gone as well.
     for (const dir of [a.id, b.id, replacedKey.split("/")[1]!]) expect(objectDirs(t)).not.toContain(dir);
     expect(stored(t)).toContain(`files/${survivor.id}/survivor.txt`);
-    const [{ n }] = await t.sql`SELECT count(*)::int AS n FROM files WHERE id IN (${a.id}, ${b.id}, ${replaced.id})`;
+    const { n } = (await selectOne(Query.table("files").filter(col("id").inList([a.id, b.id, replaced.id])).select("n", count())))!;
     expect(n).toBe(0);
     const gone = await owner.get(`/files/${a.id}/a.txt`);
     expect(gone.status).toBe(404);

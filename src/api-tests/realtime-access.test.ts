@@ -1,3 +1,4 @@
+import { Update } from "@hoie/database-client";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { connect, doc, startServer, until, type Client, type Socket, type TestServer } from "./harness";
 import { ERRORS, addToSpace, createPage, forget, insertText, join, nextPresence, pushSteps, sendSteps, untilStored, type PageRef } from "./harness/realtime";
@@ -433,7 +434,7 @@ describe("the spaces a socket hears about", () => {
 
   test("a space the user creates is heard on the sockets they have open", async () => {
     const m = await member("space-creator");
-    await t.sql`UPDATE users SET role = 'admin' WHERE id = ${m.id}`;
+    await t.db.update(Update.table("users").key([m.id]).set("role", "admin"));
     const socket = await open(m.client);
     const created = await m.client.post("/spaces", { name: "Made here", slug: `made-here-${++counter}` });
     expect(created.status).toBe(200);

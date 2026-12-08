@@ -4,12 +4,13 @@ use std::sync::OnceLock;
 
 use bytes::Bytes;
 use futures_util::StreamExt;
+use hoie_database_client::{call, col, exists, now, val, Bound, Delete, Expr, Func, Insert, KeyRange, Query, Update};
 use regex::Regex;
 use serde_json::{json, Map, Value};
 
 use crate::bases::{
-    all_rows, load_properties, load_views, new_property_id, parse_filter, parse_sorts, query_rows, require_base, resolve_pages, row_columns,
-    row_references, row_text, seed_base, text_context, to_base, to_view, AllRows, RowQuery, RowRecord,
+    all_rows, load_properties, load_views, new_property_id, parse_filter, parse_sorts, query_rows, require_base, resolve_pages, row_references, row_text,
+    seed_base, text_context, to_base, to_view, AllRows, RowQuery, RowRecord, ROW_COLUMNS,
 };
 use crate::common::bases::{
     convert_cell, is_choice_type, is_editable_type, is_filter_group, is_system_type, normalize_cells, Property, RowMeta, TextContext, LIMITS,
@@ -20,18 +21,18 @@ use crate::common::formula::{affected_formulas, compile_formula, compute_formula
 use crate::common::ids::{is_uuid, slug_id};
 use crate::common::positions::key_between;
 use crate::common::text::doc_text;
-use crate::db::{array, begin, db, Conn};
+use crate::db::{self, begin, db, Conn};
 use crate::files::try_content_disposition;
+use crate::handler;
 use crate::http::{bad_request, conflict, empty, get, not_found, post, read_json, read_json_limit, response, AppError, Ctx, Reply, Result, Route};
 use crate::jsutil::{is_integer, js_json, js_number, js_slice, js_trim, js_truthy_opt, same_json, utf16_len};
 use crate::logger;
 use crate::notifications::watch_page;
-use crate::pages::{require_page, sibling_position, to_tree_item, tree_columns, PageAccess, PageOptions, Place};
+use crate::pages::{require_page, sibling_position, to_tree_item, PageAccess, PageOptions, Place};
 use crate::permissions::require_space_role;
 use crate::realtime::hub::emit_to_space;
 use crate::storage::{stream_body, ByteStream};
 use crate::validate::{input, max, min_max, Input, StringRule};
-use crate::{handler, sql};
 
 const NAME_RULE: StringRule = min_max(1, LIMITS.name);
 const VIEW_NAME_RULE: StringRule = min_max(0, LIMITS.name);
@@ -210,19 +211,42 @@ fn name_taken() -> AppError {
 // ---------------------------------------------------------------------------
 // Bulk cell rewrites
 
-/// Applies per-row cell patches in one statement; a null value removes a key.
-async fn patch_rows(conn: Conn<'_>, page_id: &str, patches: Map<String, Value>) -> Result<()> {
-    if patches.is_empty() {
-        return Ok(());
+/// Applies a cell patch: a JSON null removes the key, anything else sets it.
+fn apply_cell_patch_expr(cells: Expr, patch: &Map<String, Value>) -> Expr {
+    let mut set_map = Map::new();
+    let mut remove_keys: Vec<&str> = Vec::new();
+    for (key, value) in patch {
+        if value.is_null() {
+            remove_keys.push(key.as_str());
+        } else {
+            set_map.insert(key.clone(), value.clone());
+        }
     }
-    conn.execute(sql!(
-        "UPDATE base_rows r SET cells = apply_cell_patch(r.cells, p.value)
-         FROM jsonb_each({}::jsonb) p
-         WHERE r.page_id = {} AND r.id = p.key::uuid",
-        Value::Object(patches),
-        page_id
-    ))
-    .await?;
+    let mut expr = cells;
+    if !set_map.is_empty() {
+        expr = expr.json_merge(db::json(&Value::Object(set_map)));
+    }
+    for key in remove_keys {
+        expr = call(Func::JsonRemove, [expr, val(db::text(key))]);
+    }
+    expr
+}
+
+/// Applies per-row cell patches; a null value removes a key.
+async fn patch_rows(conn: Conn<'_>, page_id: &str, patches: Map<String, Value>) -> Result<()> {
+    for (row_id, patch) in patches {
+        let Value::Object(patch) = patch else { continue };
+        if patch.is_empty() {
+            continue;
+        }
+        conn.update(
+            Update::table("base_rows")
+                .key([row_id.as_str()])
+                .filter(col("page_id").eq(page_id))
+                .set("cells", apply_cell_patch_expr(col("cells"), &patch)),
+        )
+        .await?;
+    }
     Ok(())
 }
 
@@ -337,8 +361,13 @@ async fn strip_from_views(conn: Conn<'_>, page_id: &str, property_id: &str) -> R
         }
         let next = Value::Object(next);
         if js_json(&Value::Object(config.clone())) != js_json(&next) {
-            conn.execute(sql!("UPDATE base_views SET config = {}::jsonb, updated_at = now() WHERE id = {}", &next, view["id"].as_str().unwrap_or_default()))
-                .await?;
+            conn.update(
+                Update::table("base_views")
+                    .key([view["id"].as_str().unwrap_or_default()])
+                    .set("config", db::json(&next))
+                    .set("updated_at", now()),
+            )
+            .await?;
         }
     }
     Ok(())
@@ -449,8 +478,14 @@ async fn create_base_page(user_id: &str, options: NewBase) -> Result<Value> {
     let space_id = options.space_id.clone();
     let id = begin(async |tx| -> Result<String> {
         if let Some(parent_id) = &options.parent_id {
-            let parent =
-                tx.first(sql!("SELECT id FROM pages WHERE id = {} AND space_id = {} AND deleted_at IS NULL", parent_id, &options.space_id)).await?;
+            let parent = tx
+                .first(
+                    Query::table("pages")
+                        .key([parent_id.as_str()])
+                        .filter(col("space_id").eq(options.space_id.as_str()).and(col("deleted_at").is_null()))
+                        .columns(["id"]),
+                )
+                .await?;
             if parent.is_none() {
                 return Err(not_found("Parent page"));
             }
@@ -459,25 +494,24 @@ async fn create_base_page(user_id: &str, options: NewBase) -> Result<Value> {
         let pos = sibling_position(tx, &options.space_id, options.parent_id.as_deref(), place, None).await?;
         let content = empty_doc();
         let row = tx
-            .first(sql!(
-                "INSERT INTO pages (slug_id, space_id, parent_id, position, title, icon, content, text_content,
-                   creator_id, last_editor_id, contributor_ids, is_base)
-                 VALUES ({}, {}, {}, {}, {}, {}, {}::jsonb,
-                   {}, {}, {}, ARRAY[{}]::uuid[], true)
-                 RETURNING id",
-                slug_id(),
-                &options.space_id,
-                options.parent_id.clone(),
-                pos,
-                options.title.clone(),
-                options.icon.clone(),
-                &content,
-                doc_text(Some(&content)),
-                user_id,
-                user_id,
-                user_id
-            ))
-            .await?;
+            .insert(
+                Insert::into("pages")
+                    .set("slug_id", slug_id())
+                    .set("space_id", options.space_id.as_str())
+                    .set("parent_id", db::opt_text(options.parent_id.as_deref()))
+                    .set("position", pos)
+                    .set("title", db::opt_text(options.title.as_deref()))
+                    .set("icon", db::opt_text(options.icon.as_deref()))
+                    .set("content", db::json(&content))
+                    .set("text_content", db::text(&doc_text(Some(&content))))
+                    .set("creator_id", user_id)
+                    .set("last_editor_id", user_id)
+                    .set("contributor_ids", db::uuids(&[user_id]))
+                    .set("is_base", true)
+                    .returning(["id"]),
+            )
+            .await?
+            .first();
         let id = row.map(|row| row.str("id")).unwrap_or_default();
         seed_base(tx, &id, user_id, &options.template).await?;
         Ok(id)
@@ -485,7 +519,30 @@ async fn create_base_page(user_id: &str, options: NewBase) -> Result<Value> {
     .await?;
     watch_page(&id, &[user_id.to_string()]).await?;
     emit_to_space(&space_id, &json!({ "kind": "tree", "spaceId": space_id }));
-    let tree = db().first(sql!("SELECT {} FROM pages p WHERE p.id = {}", tree_columns(), &id)).await?;
+    let tree = db()
+        .first(
+            Query::table("pages")
+                .alias("p")
+                .key([id.as_str()])
+                .select("id", col("p.id"))
+                .select("slug_id", col("p.slug_id"))
+                .select("title", col("p.title"))
+                .select("icon", col("p.icon"))
+                .select("parent_id", col("p.parent_id"))
+                .select("space_id", col("p.space_id"))
+                .select("position", col("p.position"))
+                .select("is_base", col("p.is_base"))
+                .select(
+                    "has_children",
+                    exists(
+                        Query::table("pages")
+                            .alias("c")
+                            .index("pages_parent_idx", KeyRange::eq([col("p.id")]))
+                            .filter(col("c.deleted_at").is_null()),
+                    ),
+                ),
+        )
+        .await?;
     Ok(Value::Object(to_tree_item(&tree.ok_or_else(|| AppError::other("the base disappeared"))?)))
 }
 
@@ -516,11 +573,14 @@ async fn convert(ctx: &mut Ctx) -> Result<Reply> {
     let template = input(read_json(ctx).await?).one_of("template", TEMPLATES)?.unwrap_or_else(|| "table".to_string());
     let page_id = access.id();
     begin(async |tx| -> Result<()> {
-        let existing = tx.first(sql!("SELECT 1 AS one FROM base_properties WHERE page_id = {} LIMIT 1", &page_id)).await?;
+        let existing = tx
+            .first(Query::table("base_properties").index("base_properties_order_idx", KeyRange::eq([page_id.as_str()])).columns(["id"]).limit(1))
+            .await?;
         if existing.is_some() {
             return Err(conflict("already_base", "This page already has base data"));
         }
-        tx.execute(sql!("UPDATE pages SET is_base = true, updated_at = now(), last_editor_id = {} WHERE id = {}", &user.id, &page_id)).await?;
+        tx.update(Update::table("pages").key([page_id.as_str()]).set("is_base", true).set("updated_at", now()).set("last_editor_id", user.id.as_str()))
+            .await?;
         seed_base(tx, &page_id, &user.id, &template).await
     })
     .await?;
@@ -576,39 +636,63 @@ async fn create_row(ctx: &mut Ctx) -> Result<Reply> {
     let row = begin(async |tx| -> Result<RowRecord> {
         let mut pos = explicit.clone().filter(|pos| !pos.is_empty());
         if let (None, Some(after_row_id)) = (&pos, &after_row_id) {
-            let after = tx.first(sql!("SELECT position FROM base_rows WHERE id = {} AND page_id = {}", after_row_id, &page_id)).await?;
+            let after = tx
+                .first(
+                    Query::table("base_rows")
+                        .key([after_row_id.as_str()])
+                        .filter(col("page_id").eq(page_id.as_str()))
+                        .columns(["position"]),
+                )
+                .await?;
             if let Some(after) = after {
                 let after_position = after.str("position");
-                let next =
-                    tx.first(sql!("SELECT min(position) AS position FROM base_rows WHERE page_id = {} AND position > {}", &page_id, &after_position)).await?;
+                let next = tx
+                    .first(
+                        Query::table("base_rows")
+                            .index(
+                                "base_rows_order_idx",
+                                KeyRange::within([page_id.as_str()], Bound::excluded([after_position.as_str()]), Bound::Unbounded),
+                            )
+                            .columns(["position"])
+                            .limit(1),
+                    )
+                    .await?;
                 pos = Some(next_key(Some(&after_position), next.and_then(|next| next.opt_str("position")).as_deref())?);
             }
         }
         let pos = match pos {
             Some(pos) => pos,
             None => {
-                let last = tx.first(sql!("SELECT max(position) AS position FROM base_rows WHERE page_id = {}", &page_id)).await?;
+                let last = tx
+                    .first(
+                        Query::table("base_rows")
+                            .index("base_rows_order_idx", KeyRange::eq([page_id.as_str()]))
+                            .reverse()
+                            .columns(["position"])
+                            .limit(1),
+                    )
+                    .await?;
                 next_key(last.and_then(|last| last.opt_str("position")).as_deref(), None)?
             }
         };
-        let now = logger::now_iso();
-        for (id, value) in compute_formulas(&props, &cells, &now, &now, None, now_ms()) {
+        let now_str = logger::now_iso();
+        for (id, value) in compute_formulas(&props, &cells, &now_str, &now_str, None, now_ms()) {
             if !value.is_null() {
                 cells.insert(id, value);
             }
         }
         let inserted = tx
-            .first(sql!(
-                "INSERT INTO base_rows (page_id, cells, position, creator_id, last_editor_id)
-                 VALUES ({}, {}::jsonb, {}, {}, {})
-                 RETURNING id, cells, position, creator_id, last_editor_id, created_at, updated_at",
-                &page_id,
-                Value::Object(cells),
-                pos,
-                &user_id,
-                &user_id
-            ))
-            .await?;
+            .insert(
+                Insert::into("base_rows")
+                    .set("page_id", page_id.as_str())
+                    .set("cells", db::json(&Value::Object(cells)))
+                    .set("position", pos)
+                    .set("creator_id", user_id.as_str())
+                    .set("last_editor_id", user_id.as_str())
+                    .returning(ROW_COLUMNS),
+            )
+            .await?
+            .first();
         Ok(RowRecord::from_row(&inserted.ok_or_else(|| AppError::other("the row was not saved"))?))
     })
     .await?;
@@ -625,7 +709,9 @@ async fn show_row(ctx: &mut Ctx) -> Result<Reply> {
         return Err(not_found("Row"));
     }
     let page_id = access.id();
-    let row = db().first(sql!("SELECT {} FROM base_rows r WHERE r.id = {} AND r.page_id = {}", row_columns(), &row_id, &page_id)).await?;
+    let row = db()
+        .first(Query::table("base_rows").key([row_id.as_str()]).filter(col("page_id").eq(page_id.as_str())).columns(ROW_COLUMNS))
+        .await?;
     let Some(row) = row else { return Err(not_found("Row")) };
     let record = RowRecord::from_row(&row);
     let props = load_properties(&page_id, db()).await?;
@@ -647,8 +733,9 @@ async fn update_row(ctx: &mut Ctx) -> Result<Reply> {
         return Err(not_found("Row"));
     }
     let (row, changed) = begin(async |tx| -> Result<(RowRecord, Option<Map<String, Value>>)> {
-        let current =
-            tx.first(sql!("SELECT {} FROM base_rows r WHERE r.id = {} AND r.page_id = {} FOR UPDATE", row_columns(), &row_id, &page_id)).await?;
+        let current = tx
+            .first(Query::table("base_rows").key([row_id.as_str()]).filter(col("page_id").eq(page_id.as_str())).columns(ROW_COLUMNS))
+            .await?;
         let Some(current) = current else { return Err(not_found("Row")) };
         let row = RowRecord::from_row(&current);
         patch.retain(|key, value| !same_json(row.cells.get(key), Some(value)));
@@ -673,18 +760,16 @@ async fn update_row(ctx: &mut Ctx) -> Result<Reply> {
                 }
             }
         }
-        let updated = tx
-            .first(sql!(
-                "UPDATE base_rows SET cells = apply_cell_patch(cells, {}::jsonb), updated_at = now(), last_editor_id = {},
-                   position = coalesce({}::text, position)
-                 WHERE id = {}
-                 RETURNING id, cells, position, creator_id, last_editor_id, created_at, updated_at",
-                Value::Object(patch.clone()),
-                &user_id,
-                pos.clone(),
-                &row.id
-            ))
-            .await?;
+        let mut update = Update::table("base_rows")
+            .key([row.id.as_str()])
+            .set("cells", apply_cell_patch_expr(col("cells"), &patch))
+            .set("updated_at", now())
+            .set("last_editor_id", user_id.as_str())
+            .returning(ROW_COLUMNS);
+        if let Some(pos) = &pos {
+            update = update.set("position", pos.as_str());
+        }
+        let updated = tx.update(update).await?.first();
         Ok((RowRecord::from_row(&updated.ok_or_else(|| AppError::other("the row disappeared"))?), Some(patch)))
     })
     .await?;
@@ -710,8 +795,24 @@ async fn delete_rows(ctx: &mut Ctx) -> Result<Reply> {
     if ids.is_empty() {
         return Err(bad_request("rowIds is required"));
     }
-    let deleted = db().query(sql!("DELETE FROM base_rows WHERE page_id = {} AND id = ANY({}::uuid[]) RETURNING id", &access.id(), array(&ids))).await?;
-    let row_ids: Vec<String> = deleted.iter().map(|row| row.str("id")).collect();
+    let mut unique: Vec<String> = Vec::with_capacity(ids.len());
+    for id in ids {
+        let lower = id.to_lowercase();
+        if !unique.contains(&lower) {
+            unique.push(lower);
+        }
+    }
+    let deleted = db()
+        .delete(
+            Delete::rows(
+                Query::table("base_rows")
+                    .keys(unique.iter().map(|id| [id.as_str()]))
+                    .filter(col("page_id").eq(access.id().as_str())),
+            )
+            .returning(["id"]),
+        )
+        .await?;
+    let row_ids: Vec<String> = deleted.rows.iter().map(|row| row.str("id")).collect();
     if !row_ids.is_empty() {
         emit(&access, json!({ "op": "rowsDeleted", "rowIds": row_ids }), request_id(&body)?);
     }
@@ -739,16 +840,15 @@ async fn create_property(ctx: &mut Ctx) -> Result<Reply> {
     let last = props.iter().map(|p| p.position.as_str()).max();
     let property = Property { id, name, type_, options, is_primary: false, position: next_key(last, None)? };
     let saved = begin(async |tx| -> Result<()> {
-        tx.execute(sql!(
-            "INSERT INTO base_properties (page_id, id, name, type, options, position)
-             VALUES ({}, {}, {}, {}, {}::jsonb, {})",
-            &page_id,
-            &property.id,
-            &property.name,
-            &property.type_,
-            Value::Object(property.options.clone()),
-            &property.position
-        ))
+        tx.insert(
+            Insert::into("base_properties")
+                .set("page_id", page_id.as_str())
+                .set("id", property.id.as_str())
+                .set("name", db::text(&property.name))
+                .set("type", property.type_.as_str())
+                .set("options", db::json(&Value::Object(property.options.clone())))
+                .set("position", property.position.as_str()),
+        )
         .await?;
         if property.type_ == "formula" {
             let mut all = props.clone();
@@ -823,17 +923,15 @@ async fn update_property(ctx: &mut Ctx) -> Result<Reply> {
     let mut next_props: Vec<Property> = others.into_iter().map(|p| if p.id == prop.id { next.clone() } else { p }).collect();
     let saved = begin(async |tx| -> Result<bool> {
         let mut rows_changed = false;
-        tx.execute(sql!(
-            "UPDATE base_properties SET name = {}, type = {}, options = {}::jsonb,
-               position = {}, updated_at = now()
-             WHERE page_id = {} AND id = {}",
-            &next.name,
-            &next.type_,
-            Value::Object(next.options.clone()),
-            &next.position,
-            &page_id,
-            &prop.id
-        ))
+        tx.update(
+            Update::table("base_properties")
+                .key([page_id.as_str(), prop.id.as_str()])
+                .set("name", db::text(&next.name))
+                .set("type", next.type_.as_str())
+                .set("options", db::json(&Value::Object(next.options.clone())))
+                .set("position", next.position.as_str())
+                .set("updated_at", now()),
+        )
         .await?;
         if renamed {
             for formula in next_props.iter_mut().filter(|p| p.type_ == "formula") {
@@ -847,12 +945,12 @@ async fn update_property(ctx: &mut Ctx) -> Result<Reply> {
                     continue;
                 }
                 formula.options.insert("source".into(), Value::String(source));
-                tx.execute(sql!(
-                    "UPDATE base_properties SET options = {}::jsonb, updated_at = now() WHERE page_id = {} AND id = {}",
-                    Value::Object(formula.options.clone()),
-                    &page_id,
-                    &formula.id
-                ))
+                tx.update(
+                    Update::table("base_properties")
+                        .key([page_id.as_str(), formula.id.as_str()])
+                        .set("options", db::json(&Value::Object(formula.options.clone())))
+                        .set("updated_at", now()),
+                )
                 .await?;
             }
         }
@@ -906,8 +1004,14 @@ async fn delete_property(ctx: &mut Ctx) -> Result<Reply> {
     }
     let rest: Vec<Property> = props.iter().filter(|p| p.id != prop.id).cloned().collect();
     begin(async |tx| -> Result<()> {
-        tx.execute(sql!("DELETE FROM base_properties WHERE page_id = {} AND id = {}", &page_id, &prop.id)).await?;
-        tx.execute(sql!("UPDATE base_rows SET cells = cells - {}::text WHERE page_id = {} AND cells ? {}::text", &prop.id, &page_id, &prop.id)).await?;
+        tx.delete(Delete::from("base_properties").key([page_id.as_str(), prop.id.as_str()])).await?;
+        tx.update(
+            Update::table("base_rows")
+                .index("base_rows_order_idx", KeyRange::eq([page_id.as_str()]))
+                .filter(col("cells").json_has_key(prop.id.as_str()))
+                .set("cells", call(Func::JsonRemove, [col("cells"), val(prop.id.as_str())])),
+        )
+        .await?;
         strip_from_views(tx, &page_id, &prop.id).await?;
         backfill_formulas(tx, &page_id, &rest, &affected_formulas(&props, std::slice::from_ref(&prop.id))).await?;
         Ok(())
@@ -928,21 +1032,29 @@ async fn create_view(ctx: &mut Ctx) -> Result<Reply> {
     let type_ = body.one_of("type", &VIEW_TYPES)?.unwrap_or_else(|| "table".to_string());
     let config = parse_config(body.raw("config"))?;
     let page_id = access.id();
-    let last = db().first(sql!("SELECT max(position) AS position FROM base_views WHERE page_id = {}", &page_id)).await?;
+    let last = db()
+        .first(
+            Query::table("base_views")
+                .index("base_views_page_idx", KeyRange::eq([page_id.as_str()]))
+                .reverse()
+                .columns(["position"])
+                .limit(1),
+        )
+        .await?;
     let pos = next_key(last.and_then(|last| last.opt_str("position")).as_deref(), None)?;
     let row = db()
-        .first(sql!(
-            "INSERT INTO base_views (page_id, name, type, config, position, creator_id)
-             VALUES ({}, {}, {}, {}::jsonb, {}, {})
-             RETURNING id, name, type, config, position",
-            &page_id,
-            name,
-            type_,
-            config,
-            pos,
-            &user_id
-        ))
+        .insert(
+            Insert::into("base_views")
+                .set("page_id", page_id.as_str())
+                .set("name", db::text(&name))
+                .set("type", type_.as_str())
+                .set("config", db::json(&config))
+                .set("position", pos)
+                .set("creator_id", user_id.as_str())
+                .returning(["id", "name", "type", "config", "position"]),
+        )
         .await?
+        .first()
         .ok_or_else(|| AppError::other("the view was not saved"))?;
     emit_base(&access, request_id(&body)?).await?;
     Ok(to_view(&row).into())
@@ -955,7 +1067,14 @@ async fn update_view(ctx: &mut Ctx) -> Result<Reply> {
     if !is_uuid(&view_id) {
         return Err(not_found("View"));
     }
-    let view = db().first(sql!("SELECT id, name, type, config, position FROM base_views WHERE page_id = {} AND id = {}", &access.id(), &view_id)).await?;
+    let view = db()
+        .first(
+            Query::table("base_views")
+                .key([view_id.as_str()])
+                .filter(col("page_id").eq(access.id().as_str()))
+                .columns(["id", "name", "type", "config", "position"]),
+        )
+        .await?;
     let Some(view) = view else { return Err(not_found("View")) };
     let name = body.optional_string("name", VIEW_NAME_RULE)?.filter(|name| !name.is_empty()).unwrap_or_else(|| view.str("name"));
     let type_ = body.one_of("type", &VIEW_TYPES)?.unwrap_or_else(|| view.str("type"));
@@ -966,16 +1085,18 @@ async fn update_view(ctx: &mut Ctx) -> Result<Reply> {
     };
     let pos = position(&body)?.unwrap_or_else(|| view.str("position"));
     let row = db()
-        .first(sql!(
-            "UPDATE base_views SET name = {}, type = {}, config = {}::jsonb, position = {}, updated_at = now()
-             WHERE id = {} RETURNING id, name, type, config, position",
-            name,
-            type_,
-            config,
-            pos,
-            &view.str("id")
-        ))
+        .update(
+            Update::table("base_views")
+                .key([view.str("id").as_str()])
+                .set("name", db::text(&name))
+                .set("type", type_.as_str())
+                .set("config", db::json(&config))
+                .set("position", pos)
+                .set("updated_at", now())
+                .returning(["id", "name", "type", "config", "position"]),
+        )
         .await?
+        .first()
         .ok_or_else(|| AppError::other("the view disappeared"))?;
     emit_base(&access, request_id(&body)?).await?;
     Ok(to_view(&row).into())
@@ -990,14 +1111,14 @@ async fn delete_view(ctx: &mut Ctx) -> Result<Reply> {
     }
     let page_id = access.id();
     begin(async |tx| -> Result<()> {
-        let views = tx.query(sql!("SELECT id FROM base_views WHERE page_id = {} FOR UPDATE", &page_id)).await?;
+        let views = tx.query(Query::table("base_views").index("base_views_page_idx", KeyRange::eq([page_id.as_str()])).columns(["id"])).await?;
         if !views.iter().any(|view| view.str("id") == view_id.to_lowercase()) {
             return Err(not_found("View"));
         }
         if views.len() <= 1 {
             return Err(bad_request("A base must keep at least one view"));
         }
-        tx.execute(sql!("DELETE FROM base_views WHERE id = {}", &view_id)).await?;
+        tx.delete(Delete::from("base_views").key([view_id.as_str()])).await?;
         Ok(())
     })
     .await?;

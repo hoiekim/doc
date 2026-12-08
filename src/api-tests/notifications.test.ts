@@ -1,5 +1,6 @@
+import { Delete, Insert, Query, col, count, json, type JsonValue } from "@hoie/database-client";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { doc, startServer, until, type Client, type TestServer } from "./harness";
+import { doc, plain, select, selectOne, startServer, until, type Client, type TestServer } from "./harness";
 import {
   NO_SUCH_ID,
   anyId,
@@ -68,7 +69,17 @@ const notification = (kind: string, actor: any, page: any, comment: any) => ({
 const mailsAbout = (title: string) => t.outbox.filter((mail) => mail.subject.endsWith(title));
 const mailed = (title: string, count: number) => until(() => (mailsAbout(title).length >= count ? mailsAbout(title) : null));
 const emailedAt = async (pageId: string) =>
-  Object.fromEntries((await t.sql`SELECT u.name, n.kind, n.emailed_at FROM notifications n JOIN users u ON u.id = n.user_id WHERE n.page_id = ${pageId}`).map((r: any) => [`${r.name}:${r.kind}`, r.emailed_at !== null]));
+  Object.fromEntries(
+    (
+      await select(
+        Query.table("notifications")
+          .alias("n")
+          .filter(col("n.page_id").eq(pageId))
+          .join(Query.table("users").alias("u").key([col("n.user_id")]))
+          .columns(["u.name", "n.kind", "n.emailed_at"]),
+      )
+    ).map((r) => [`${r.name}:${r.kind}`, r.emailed_at !== null]),
+  );
 
 const html = (paragraphs: string[], url: string) =>
   `<!doctype html><html><body style="font-family:-apple-system,Segoe UI,Helvetica,Arial,sans-serif;font-size:14px;color:#222;line-height:1.5"><div style="max-width:560px;margin:0 auto;padding:24px">${paragraphs
@@ -122,7 +133,14 @@ describe("a new comment", () => {
     expect(await about(carol, page)).toEqual([notification("comment.created", bob.user, page, comment)]);
     // Not the author of the comment, nor those who cannot read the page, are deactivated, or only watch the space.
     for (const who of [bob, ex, gina, dave, owner]) expect(await about(who, page)).toEqual([]);
-    const rows = await t.sql`SELECT u.name FROM notifications n JOIN users u ON u.id = n.user_id WHERE n.page_id = ${page.id} ORDER BY u.name`;
+    const rows = await select(
+      Query.table("notifications")
+        .alias("n")
+        .filter(col("n.page_id").eq(page.id))
+        .join(Query.table("users").alias("u").key([col("n.user_id")]))
+        .orderBy(col("u.name"))
+        .columns(["u.name"]),
+    );
     expect(rows.map((r: any) => r.name)).toEqual(["alice", "carol"]);
 
     expect(await takeEvents(sockets.alice)).toEqual([{ t: "event", kind: "notification" }]);
@@ -163,7 +181,14 @@ describe("a new comment", () => {
     expect(await arrived(owner, page, 1)).toEqual([notification("comment.created", bob.user, page, comment)]);
     for (const who of [alice, carol, gina]) expect(await about(who, page)).toEqual([notification("comment.mention", bob.user, page, comment)]);
     for (const who of [bob, dave]) expect(await about(who, page)).toEqual([]);
-    const rows = await t.sql`SELECT u.name, n.kind, n.comment_id, n.actor_id, n.data FROM notifications n JOIN users u ON u.id = n.user_id WHERE n.page_id = ${page.id} ORDER BY u.name`;
+    const rows = await select(
+      Query.table("notifications")
+        .alias("n")
+        .filter(col("n.page_id").eq(page.id))
+        .join(Query.table("users").alias("u").key([col("n.user_id")]))
+        .orderBy(col("u.name"))
+        .columns(["u.name", "n.kind", "n.comment_id", "n.actor_id", "n.data"]),
+    );
     expect(rows).toEqual([
       { name: "Owner", kind: "comment.created", comment_id: comment.id, actor_id: bob.id, data: {} },
       { name: "alice", kind: "comment.mention", comment_id: comment.id, actor_id: bob.id, data: {} },
@@ -248,7 +273,7 @@ describe("editing, resolving and deleting comments", () => {
     expect((await mailed("Quiet changes", 2)).map((mail) => mail.to)).toEqual(["owner@example.com", "owner@example.com"]);
     data(await alice.client.post(`/comments/${first.id}/delete`));
     expect(await about(owner, page)).toEqual([notification("comment.created", alice.user, page, second)]);
-    const [{ n }] = await t.sql`SELECT count(*)::int AS n FROM notifications WHERE page_id = ${page.id}`;
+    const { n } = (await selectOne(Query.table("notifications").filter(col("page_id").eq(page.id)).select("n", count())))!;
     expect(n).toBe(1);
   });
 });
@@ -312,7 +337,13 @@ describe("notification emails", () => {
       notification("comment.mention", bob.user, page, second),
       notification("comment.reply", bob.user, page, reply),
     ]);
-    const stamps = await t.sql`SELECT kind, emailed_at IS NOT NULL AS emailed FROM notifications WHERE user_id = ${noComments.id} AND page_id = ${page.id} ORDER BY created_at`;
+    const stamps = await select(
+      Query.table("notifications")
+        .filter(col("user_id").eq(noComments.id).and(col("page_id").eq(page.id)))
+        .orderBy(col("created_at"))
+        .columns(["kind"])
+        .select("emailed", col("emailed_at").isNotNull()),
+    );
     expect(stamps).toEqual([
       { kind: "comment.created", emailed: false },
       { kind: "comment.mention", emailed: true },
@@ -370,12 +401,21 @@ describe("GET /notifications", () => {
   let hiddenPage: any;
   let trashedPage: any;
   const insert = async (row: { kind: string; actorId?: string | null; pageId?: string | null; commentId?: string | null; data?: unknown; at: string; readAt?: string | null }) => {
-    const [created] = await t.sql`
-      INSERT INTO notifications (user_id, kind, actor_id, page_id, comment_id, data, created_at, read_at)
-      VALUES (${lister.id}, ${row.kind}, ${row.actorId ?? null}, ${row.pageId ?? null}, ${row.commentId ?? null}, ${row.data ?? {}}::jsonb,
-        ${row.at}::timestamptz, ${row.readAt ?? null}::timestamptz)
-      RETURNING id`;
-    return created.id as string;
+    const created = (
+      await t.db.insert(
+        Insert.into("notifications")
+          .set("user_id", lister.id)
+          .set("kind", row.kind)
+          .set("actor_id", row.actorId ?? null)
+          .set("page_id", row.pageId ?? null)
+          .set("comment_id", row.commentId ?? null)
+          .set("data", json((row.data ?? {}) as JsonValue))
+          .set("created_at", new Date(row.at))
+          .set("read_at", row.readAt ? new Date(row.readAt) : null)
+          .returning(["id"]),
+      )
+    ).one();
+    return plain(created.get("id")) as string;
   };
   let ids: Record<string, string>;
 
@@ -440,14 +480,18 @@ describe("GET /notifications", () => {
 
   test("the default limit is 30, and notifications of the same moment are listed by id", async () => {
     const many = await person(t, owner, "many@example.com");
-    await t.sql`
-      INSERT INTO notifications (user_id, kind, created_at)
-      SELECT ${many.id}, 'page.updated', '2025-01-01T00:00:00Z'::timestamptz + make_interval(mins => n / 2) FROM generate_series(1, 32) AS n`;
+    let ins = Insert.into("notifications").columns(["user_id", "kind", "created_at"]);
+    for (let n = 1; n <= 32; n++) {
+      ins = ins.values([many.id, "page.updated", new Date(Date.parse("2025-01-01T00:00:00Z") + Math.floor(n / 2) * 60_000)]);
+    }
+    await t.db.insert(ins);
     const firstPage = await inbox(many);
     expect(firstPage).toHaveLength(30);
     const all = await inbox(many, "?limit=100");
     expect(all).toHaveLength(32);
-    const expected = (await t.sql`SELECT id FROM notifications WHERE user_id = ${many.id} ORDER BY created_at DESC, id`).map((r: any) => r.id);
+    const expected = (
+      await select(Query.table("notifications").filter(col("user_id").eq(many.id)).orderBy(col("created_at").desc()).orderBy(col("id")).columns(["id"]))
+    ).map((r) => r.id);
     expect(all.map((n) => n.id)).toEqual(expected);
     expect(firstPage.map((n) => n.id)).toEqual(expected.slice(0, 30));
     expect(data(await many.client.get("/notifications/unread-count"))).toEqual({ count: 32 });
@@ -464,7 +508,7 @@ describe("GET /notifications", () => {
     expect((await inbox(lister)).find((n) => n.id === id).actor).toEqual(userRef(temp.user));
     data(await owner.post("/members/delete", { userId: temp.id }));
     expect((await inbox(lister)).find((n) => n.id === id)).toEqual({ id, kind: "page.updated", actor: null, page: pageRef(page), comment: null, data: {}, createdAt: "2025-07-01T00:00:00.000Z", readAt: null });
-    await t.sql`DELETE FROM notifications WHERE id = ${id}`;
+    await t.db.delete(Delete.from("notifications").key([id]));
   });
 
   describe("reading (continues with the same notifications)", () => {
@@ -476,7 +520,7 @@ describe("GET /notifications", () => {
     });
 
     test("read marks the given notifications of the user as read, once", async () => {
-      const [othersId] = (await t.sql`SELECT id FROM notifications WHERE user_id <> ${lister.id} AND read_at IS NULL LIMIT 1`).map((r: any) => r.id);
+      const othersId = (await selectOne(Query.table("notifications").filter(col("user_id").ne(lister.id).and(col("read_at").isNull())).columns(["id"])))!.id;
       const res = await lister.client.post("/notifications/read", { ids: [ids.created, ids.created!.toUpperCase(), ids.reply, othersId, NO_SUCH_ID] });
       expect(res.status).toBe(200);
       expect(res.body).toEqual({ data: {} });
@@ -486,7 +530,7 @@ describe("GET /notifications", () => {
       expect(Date.parse(created.readAt)).toBeGreaterThan(Date.parse("2026-01-01T00:00:00Z"));
       // One that was read already keeps its time; someone else's is not touched.
       expect(after.find((n) => n.id === ids.reply).readAt).toBe("2025-06-05T00:00:00.000Z");
-      const [other] = await t.sql`SELECT read_at FROM notifications WHERE id = ${othersId}`;
+      const other = (await selectOne(Query.table("notifications").key([othersId]).columns(["read_at"])))!;
       expect(other.read_at).toBeNull();
       expect(data(await lister.client.get("/notifications/unread-count"))).toEqual({ count: 4 });
       expect((await inbox(lister, "?unread=1")).map((n) => n.id)).toEqual([ids.pageless, ids.trashed, ids.hidden, ids.mention]);
@@ -507,7 +551,9 @@ describe("GET /notifications", () => {
     });
 
     test("read-all marks everything of the user as read, and nothing of anyone else", async () => {
-      const [{ before }] = await t.sql`SELECT count(*)::int AS before FROM notifications WHERE user_id <> ${lister.id} AND read_at IS NULL`;
+      const { before } = (await selectOne(
+        Query.table("notifications").filter(col("user_id").ne(lister.id).and(col("read_at").isNull())).select("before", count()),
+      ))!;
       const res = await lister.client.post("/notifications/read-all");
       expect(res.status).toBe(200);
       expect(res.body).toEqual({ data: {} });
@@ -517,7 +563,9 @@ describe("GET /notifications", () => {
       expect(all).toHaveLength(7);
       expect(all.find((n) => n.id === ids.updated).readAt).toBe("2025-06-02T08:30:00.987Z");
       for (const n of all) expect(n.readAt).toEqual(anyTime());
-      const [{ after }] = await t.sql`SELECT count(*)::int AS after FROM notifications WHERE user_id <> ${lister.id} AND read_at IS NULL`;
+      const { after } = (await selectOne(
+        Query.table("notifications").filter(col("user_id").ne(lister.id).and(col("read_at").isNull())).select("after", count()),
+      ))!;
       expect(after).toBe(before);
       expect(before).toBeGreaterThan(0);
       // With nothing unread it is still fine.

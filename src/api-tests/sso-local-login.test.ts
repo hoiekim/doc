@@ -1,5 +1,6 @@
+import { Query, col } from "@hoie/database-client";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { startServer, type Client, type TestServer } from "./harness";
+import { select, selectOne, startServer, type Client, type TestServer } from "./harness";
 import { sessionRow, sha256Hex, signIn, startFakeProvider, type Person, type SignInOptions } from "./harness/oidc";
 
 /*
@@ -138,16 +139,16 @@ describe("2. single sign-on as the only way in", () => {
   });
 
   test("password sessions that already exist end at their next request, whatever it asks for", async () => {
-    const ownerSession = (await sessionRow(t.sql, kept.ownerPassword!))!;
+    const ownerSession = (await sessionRow(t.db, kept.ownerPassword!))!;
     const res = await kept.ownerPassword!.get("/me");
     expect(res.status).toBe(401);
     expect(res.body).toEqual(UNAUTHORIZED as never);
     // Ended, not merely refused.
-    expect(await t.sql`SELECT 1 FROM sessions WHERE id = ${ownerSession.id}`).toHaveLength(0);
+    expect(await select(Query.table("sessions").key([ownerSession.id]).columns(["id"]))).toHaveLength(0);
     // A public endpoint asked with the cookie ends the session too.
-    expect(await sessionRow(t.sql, kept.olgaPassword!)).toBeDefined();
+    expect(await sessionRow(t.db, kept.olgaPassword!)).toBeDefined();
     expect((await kept.olgaPassword!.get("/auth/config")).status).toBe(200);
-    expect(await sessionRow(t.sql, kept.olgaPassword!)).toBeUndefined();
+    expect(await sessionRow(t.db, kept.olgaPassword!)).toBeUndefined();
   });
 
   test("existing accounts sign in through the provider: the owner's is linked by its email", async () => {
@@ -184,7 +185,7 @@ describe("2. single sign-on as the only way in", () => {
     // Nothing was sent, and the reset link was not used up.
     await t.smtp.settle();
     expect(t.outbox).toEqual([]);
-    expect(await t.sql`SELECT 1 FROM user_tokens WHERE token_hash = ${sha256Hex(kept.quinnReset!)}`).toHaveLength(1);
+    expect(await select(Query.table("user_tokens").filter(col("token_hash").eq(sha256Hex(kept.quinnReset!))).columns(["id"]))).toHaveLength(1);
     // The setup question itself is still answered.
     expect((await anonymous.get("/setup")).body).toEqual({ data: { needsSetup: false } });
   });
@@ -219,7 +220,7 @@ describe("2. single sign-on as the only way in", () => {
     }
     await t.smtp.settle();
     expect(t.outbox).toEqual([]);
-    expect(await t.sql`SELECT 1 FROM users WHERE email = 'invited@example.com'`).toHaveLength(0);
+    expect(await select(Query.table("users").filter(col("email").eq("invited@example.com")).columns(["id"]))).toHaveLength(0);
   });
 
   test("who may invite is checked before the refusal", async () => {
@@ -259,7 +260,7 @@ describe("3. single sign-on with passwords kept (AUTH_LOCAL_LOGIN)", () => {
     const { client, res } = await passwordLogin("olga@example.com", "member-password");
     expect(res.status).toBe(200);
     olga = client;
-    const session = (await sessionRow(t.sql, client))!;
+    const session = (await sessionRow(t.db, client))!;
     expect(session).toMatchObject({ auth_sid: null, auth_refresh_token: null, auth_recheck_at: null });
     expect(await me(client)).toEqual(userShape({ id: ids["olga@example.com"], email: "olga@example.com", name: "olga", ssoManaged: false, ssoManagedEmail: false, hasPassword: true }));
     // Served request after request: nothing re-checks a password session.
@@ -290,7 +291,7 @@ describe("3. single sign-on with passwords kept (AUTH_LOCAL_LOGIN)", () => {
     await t.smtp.waitFor(1);
     await t.smtp.settle();
     expect(t.outbox.map((mail) => mail.to)).toEqual(["olga@example.com"]);
-    expect(await t.sql`SELECT 1 FROM user_tokens WHERE user_id = ${ids.owner!}`).toHaveLength(0);
+    expect(await select(Query.table("user_tokens").filter(col("user_id").eq(ids.owner!)).columns(["id"]))).toHaveLength(0);
   });
 
   test("a password session ends once its account is linked, and a reset link sent before that stops working", async () => {
@@ -301,9 +302,9 @@ describe("3. single sign-on with passwords kept (AUTH_LOCAL_LOGIN)", () => {
     const sso = await enter({ sub: "usr_quinn", username: "quinn", name: "Quinn" });
     expect(await me(sso.client)).toMatchObject({ id: ids["quinn@example.com"], ssoManaged: true, ssoManagedEmail: true, hasPassword: true });
     // The provider governs the account now: the password session no longer serves.
-    const session = (await sessionRow(t.sql, before.client))!;
+    const session = (await sessionRow(t.db, before.client))!;
     expect((await before.client.get("/me")).status).toBe(401);
-    expect(await t.sql`SELECT 1 FROM sessions WHERE id = ${session.id}`).toHaveLength(0);
+    expect(await select(Query.table("sessions").key([session.id]).columns(["id"]))).toHaveLength(0);
     expect((await sso.client.get("/me")).status).toBe(200);
 
     const anonymous = t.client();
@@ -312,7 +313,7 @@ describe("3. single sign-on with passwords kept (AUTH_LOCAL_LOGIN)", () => {
     expect(refused.body).toEqual({ error: { code: "invalid_input", message: "This reset link is invalid or has expired" } } as never);
     expect(anonymous.cookie).toBeNull();
     // Not used up: it works again once single sign-on is off (below).
-    expect(await t.sql`SELECT 1 FROM user_tokens WHERE token_hash = ${sha256Hex(kept.quinnReset!)}`).toHaveLength(1);
+    expect(await select(Query.table("user_tokens").filter(col("token_hash").eq(sha256Hex(kept.quinnReset!))).columns(["id"]))).toHaveLength(1);
     expect((await passwordLogin("quinn@example.com", "member-password")).res.status).toBe(401);
   });
 
@@ -338,7 +339,7 @@ describe("3. single sign-on with passwords kept (AUTH_LOCAL_LOGIN)", () => {
     const none = await kept.kimSso.post("/auth/change-password", { currentPassword: "anything", newPassword: "kim-password-1" });
     expect(none.status).toBe(400);
     expect(none.body).toEqual({ error: { code: "invalid_password", message: "Current password is incorrect" } } as never);
-    expect((await t.sql`SELECT password_hash FROM users WHERE auth_sub = 'usr_kim'`)[0].password_hash).toBeNull();
+    expect((await selectOne(Query.table("users").filter(col("auth_sub").eq("usr_kim")).columns(["password_hash"])))!.password_hash).toBeNull();
   });
 
   test("signing out of a password session answers as without single sign-on, and asks nothing of the provider", async () => {
@@ -504,14 +505,14 @@ describe("3. single sign-on with passwords kept (AUTH_LOCAL_LOGIN)", () => {
     });
 
     test("the role of a linked member cannot be changed here, their own included", async () => {
-      const [kimRow] = await t.sql`SELECT id FROM users WHERE auth_sub = 'usr_kim'`;
+      const kimRow = (await selectOne(Query.table("users").filter(col("auth_sub").eq("usr_kim")).columns(["id"])))!;
       for (const userId of [kimRow.id, ids.owner]) {
         const res = await kept.ownerSso!.post("/members/role", { userId, role: "admin" });
         expect(res.status).toBe(403);
         expect(res.body).toEqual({ error: { code: "sso_managed", message: "This member's role is managed by the identity provider" } } as never);
       }
-      expect((await t.sql`SELECT role FROM users WHERE auth_sub = 'usr_kim'`)[0].role).toBe("member");
-      expect((await t.sql`SELECT role FROM users WHERE id = ${ids.owner!}`)[0].role).toBe("owner");
+      expect((await selectOne(Query.table("users").filter(col("auth_sub").eq("usr_kim")).columns(["role"])))!.role).toBe("member");
+      expect((await selectOne(Query.table("users").key([ids.owner!]).columns(["role"])))!.role).toBe("owner");
     });
 
     test("the role of a member who is not linked is changed as before", async () => {
@@ -522,7 +523,7 @@ describe("3. single sign-on with passwords kept (AUTH_LOCAL_LOGIN)", () => {
     });
 
     test("the other checks of a role change come first", async () => {
-      const [kimRow] = await t.sql`SELECT id FROM users WHERE auth_sub = 'usr_kim'`;
+      const kimRow = (await selectOne(Query.table("users").filter(col("auth_sub").eq("usr_kim")).columns(["id"])))!;
       const invalid = await kept.ownerSso!.post("/members/role", { userId: kimRow.id, role: "king" });
       expect(invalid.status).toBe(400);
       const asMember = await kept.kimSso!.post("/members/role", { userId: ids["quinn@example.com"], role: "admin" });
@@ -550,14 +551,14 @@ describe("4. single sign-on turned off again", () => {
   });
 
   test("sessions the provider started end at their next request", async () => {
-    const session = (await sessionRow(t.sql, kept.ownerSso!))!;
+    const session = (await sessionRow(t.db, kept.ownerSso!))!;
     expect(session.auth_recheck_at).not.toBeNull();
     const res = await kept.ownerSso!.get("/me");
     expect(res.status).toBe(401);
     expect(res.body).toEqual(UNAUTHORIZED as never);
-    expect(await t.sql`SELECT 1 FROM sessions WHERE id = ${session.id}`).toHaveLength(0);
+    expect(await select(Query.table("sessions").key([session.id]).columns(["id"]))).toHaveLength(0);
     expect((await kept.kimSso!.get("/auth/config")).status).toBe(200);
-    expect(await sessionRow(t.sql, kept.kimSso!)).toBeUndefined();
+    expect(await sessionRow(t.db, kept.kimSso!)).toBeUndefined();
   });
 
   test("the password sessions that ended when single sign-on came stay ended", async () => {
@@ -579,7 +580,7 @@ describe("4. single sign-on turned off again", () => {
   });
 
   test("a linked person's name, email and role are the workspace's again", async () => {
-    const [kimRow] = await t.sql`SELECT id FROM users WHERE auth_sub = 'usr_kim'`;
+    const kimRow = (await selectOne(Query.table("users").filter(col("auth_sub").eq("usr_kim")).columns(["id"])))!;
     const role = await kept.ownerPassword!.post("/members/role", { userId: kimRow.id, role: "admin" });
     expect(role.status).toBe(200);
     expect(role.body.data.user.role).toBe("admin");

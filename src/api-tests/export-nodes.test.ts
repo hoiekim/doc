@@ -1,5 +1,6 @@
+import { Query } from "@hoie/database-client";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { startServer, type Client, type TestServer } from "./harness";
+import { selectOne, startServer, type Client, type TestServer } from "./harness";
 import { apiError } from "./harness/errors";
 
 /**
@@ -2096,7 +2097,7 @@ describe("the plain text kept for search (pages.text_content)", () => {
   const textOf = async (doc: unknown[]) => {
     const created = await owner.post("/pages", { spaceId, title: "T", content: { type: "doc", content: doc } });
     expect(created.status).toBe(200);
-    const [row] = await t.sql`SELECT text_content FROM pages WHERE id = ${created.body.data.page.id}`;
+    const row = (await selectOne(Query.table("pages").key([created.body.data.page.id]).columns(["text_content"]), t.db))!;
     return row.text_content as string;
   };
 

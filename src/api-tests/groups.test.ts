@@ -1,6 +1,7 @@
+import { Query, col, count } from "@hoie/database-client";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { connect, startServer, until, type Client, type Socket, type TestServer } from "./harness";
-import { NOT_ADMIN, UNAUTHORIZED, UUID, expectApiHeaders, expectBody, expectError, expectInvalid, rows, userShape } from "./harness/admin";
+import { connect, select, selectOne, startServer, until, type Client, type Socket, type TestServer } from "./harness";
+import { NOT_ADMIN, UNAUTHORIZED, UUID, expectApiHeaders, expectBody, expectError, expectInvalid, userShape } from "./harness/admin";
 
 /* Groups: the default group `Everyone` and the ones admins make. */
 
@@ -25,7 +26,7 @@ const newGroup = async (name = `Group ${++serial}`, description?: string | null)
 };
 
 /** Everyone is in the default group, so its size is the number of users. */
-const userCount = async (): Promise<number> => (await rows(t.sql`SELECT count(*)::int AS n FROM users`))[0].n;
+const userCount = async (): Promise<number> => (await selectOne(Query.table("users").select("n", count())))!.n;
 
 const group = async (id: string, client: Client = owner) => (await client.get("/groups")).body.data.find((g: any) => g.id === id);
 
@@ -73,7 +74,7 @@ describe("POST /groups", () => {
     expectBody(res, 200, { data: { group: { id: expect.stringMatching(UUID), name: "Designers", description: "People who draw", isDefault: false, memberCount: 0 } } });
     expectApiHeaders(res.headers);
     const id = res.body.data.group.id;
-    expect(await rows(t.sql`SELECT name, description, is_default, created_by FROM groups WHERE id = ${id}`)).toEqual([
+    expect(await select(Query.table("groups").key([id]).columns(["name", "description", "is_default", "created_by"]))).toEqual([
       { name: "Designers", description: "People who draw", is_default: false, created_by: adminUser.id },
     ]);
     expect(await group(id, member)).toEqual(res.body.data.group);
@@ -192,7 +193,7 @@ describe("POST /groups/:id/delete", () => {
     expectBody(res, 200, { data: {} });
     expectApiHeaders(res.headers);
     expect(await group(g.id)).toBeUndefined();
-    expect(await rows(t.sql`SELECT 1 AS n FROM group_members WHERE group_id = ${g.id}`)).toEqual([]);
+    expect(await select(Query.table("group_members").filter(col("group_id").eq(g.id)).columns(["user_id"]))).toEqual([]);
     expectError(await owner.get(`/groups/${g.id}/members`), 404, "not_found", "Group not found");
     expectError(await owner.post(`/groups/${g.id}/delete`), 404, "not_found", "Group not found");
     expect((await member.get("/me")).status).toBe(200);

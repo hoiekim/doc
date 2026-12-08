@@ -6,13 +6,13 @@ server calls (an SMTP server, an S3 store, an OpenID Connect provider, a Discord
 server code.
 
 ```sh
-TEST_DATABASE_URL=postgres://localhost:5432/doc_test bun run test:api   # builds the server first
-bun test src/api-tests/mail.test.ts                                     # one file, against target/release/doc-server
+TEST_DATABASE_URL=database://doc:doc@127.0.0.1:5454 bun run test:api   # builds the server first
+bun test src/api-tests/mail.test.ts                                   # one file, against target/release/doc-server
 ```
 
 Run `bun test` from the repository root: `bunfig.toml` there loads `harness/preload.ts`, which fails tests on
 the contract violations described below. `startServer` refuses to start a server without it. The database at
-`TEST_DATABASE_URL` is wiped: `startServer` drops and recreates its `public` schema.
+`TEST_DATABASE_URL` is wiped: `startServer` drops every table in it before starting the server.
 `API_TEST_BINARY` runs another build of the server; `API_TEST_SKIP_SLOW=1` leaves out the `*.slow.test.ts`
 files; `API_TEST_ECHO_LOGS=1` prints what the server logs.
 

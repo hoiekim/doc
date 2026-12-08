@@ -1,6 +1,7 @@
+import { Query } from "@hoie/database-client";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import type { Base, Row } from "client/common/bases";
-import { connect, startServer, type Client, type Message, type Socket, type TestServer } from "./harness";
+import { connect, selectOne, startServer, type Client, type Message, type Socket, type TestServer } from "./harness";
 import {
   addProperty,
   addRow,
@@ -63,10 +64,8 @@ afterAll(async () => {
 
 const newBase = (title = "Rows") => createBase(owner, spaceId, { title });
 const positions = async (baseId: string) => (await allRows(owner, baseId)).map((r) => r.position);
-const stored = async (rowId: string) => {
-  const [row] = await t.sql`SELECT cells, position, creator_id, last_editor_id, created_at, updated_at FROM base_rows WHERE id = ${rowId}`;
-  return row;
-};
+const stored = async (rowId: string) =>
+  (await selectOne(Query.table("base_rows").key([rowId]).columns(["cells", "position", "creator_id", "last_editor_id", "created_at", "updated_at"])))!;
 
 describe("POST /bases/:id/rows", () => {
   test("creates an empty row after the last one and answers with it", async () => {

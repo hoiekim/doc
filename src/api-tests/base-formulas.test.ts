@@ -1,3 +1,4 @@
+import { Update } from "@hoie/database-client";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { connect, startServer, type Client, type TestServer } from "./harness";
 import {
@@ -6,7 +7,6 @@ import {
   allRows,
   createBase,
   emptyBase,
-  expectError,
   expectInvalid,
   getBase,
   getRow,
@@ -428,7 +428,7 @@ describe("references to properties", () => {
     for (const [name, type] of [["N", "number"], ["T", "text"], ["C", "checkbox"], ["D", "date"]] as const) ids[name] = (await addProperty(owner, base.id, name, type)).id;
     const row = await addRow(owner, base.id);
     // Only a direct write can leave these behind.
-    await t.sql`UPDATE base_rows SET cells = ${{ [ids.N!]: "21", [ids.T!]: 5, [ids.C!]: "yes", [ids.D!]: 5 }}::jsonb WHERE id = ${row.id}`;
+    await t.db.update(Update.table("base_rows").key([row.id]).set("cells", { [ids.N!]: "21", [ids.T!]: 5, [ids.C!]: "yes", [ids.D!]: 5 }));
     const f = await addProperty(owner, base.id, "F", "formula", { source: 'JOIN("|", ISBLANK(prop("N")), ISBLANK(prop("T")), prop("C"), ISBLANK(prop("D")))' });
     expect((await getRow(owner, base.id, row.id)).cells[f.id]).toBe("true|true|false|true");
   });
@@ -1085,7 +1085,12 @@ describe("date functions", () => {
     await addProperty(owner, base.id, "Edited", "lastEditedAt");
     const note = await addProperty(owner, base.id, "Note", "text");
     const row = await addRow(owner, base.id);
-    await t.sql`UPDATE base_rows SET created_at = '2026-01-05T10:00:00.123Z', updated_at = '2026-01-06T11:30:00.456Z' WHERE id = ${row.id}`;
+    await t.db.update(
+      Update.table("base_rows")
+        .key([row.id])
+        .set("created_at", new Date("2026-01-05T10:00:00.123Z"))
+        .set("updated_at", new Date("2026-01-06T11:30:00.456Z")),
+    );
     const created = await addProperty(owner, base.id, "C", "formula", { source: 'prop("Created")' });
     const edited = await addProperty(owner, base.id, "E", "formula", { source: 'prop("Edited")' });
     const age = await addProperty(owner, base.id, "Age", "formula", { source: 'DATEDIFF(prop("Created"), prop("Edited"), "minutes") & " " & YEAR(prop("Created"))' });
@@ -1281,17 +1286,16 @@ describe("results the evaluator stumbles on", () => {
       ['TODATE("0001-01-01")', "1-01-01", "date"],
     ]));
 
-  test("a result with half an emoji cannot be stored: the formula cannot be added, or rows cannot", async () => {
+  test("a result with half an emoji is stored with U+FFFD", async () => {
     const withRow = await createBase(owner, spaceId, { title: "Half an emoji" });
-    // Accident: LEFT counts UTF-16 units, the cut leaves half a character, and the database refuses it.
-    const failed = await owner.post(`/bases/${withRow.id}/properties`, { name: "Half", type: "formula", options: { source: 'LEFT("😀", 1)' } });
-    expectError(failed, 500, "internal_error", "Something went wrong");
-    expect((await getBase(owner, withRow.id)).properties).toEqual(withRow.properties);
+    // LEFT counts UTF-16 units; the lone surrogate becomes U+FFFD when bound as JSON.
+    const prop = await addProperty(owner, withRow.id, "Half", "formula", { source: 'LEFT("😀", 1)' });
+    expect((await allRows(owner, withRow.id))[0]!.cells[prop.id]).toBe("\uFFFD");
     const withoutRows = await createBase(owner, spaceId, { title: "Half an emoji, no rows" });
     await emptyBase(owner, withoutRows.id);
-    await addProperty(owner, withoutRows.id, "Half", "formula", { source: 'LEFT("😀", 1)' });
-    expectError(await owner.post(`/bases/${withoutRows.id}/rows`, {}), 500, "internal_error", "Something went wrong");
-    expect(await allRows(owner, withoutRows.id)).toEqual([]);
+    const prop2 = await addProperty(owner, withoutRows.id, "Half", "formula", { source: 'LEFT("😀", 1)' });
+    const row = await addRow(owner, withoutRows.id, {});
+    expect(row.cells[prop2.id]).toBe("\uFFFD");
   });
 });
 
@@ -1511,8 +1515,8 @@ describe("formula properties", () => {
     const a = await addProperty(owner, base.id, "A", "formula", { source: "1" });
     const b = await addProperty(owner, base.id, "B", "formula", { source: 'prop("A") + 1' });
     // The API refuses to create a loop; stored formulas whose list of dependencies hides one can only be written directly.
-    await t.sql`UPDATE base_properties SET options = ${{ source: 'prop("B") + 1', resultType: "number", dependencies: [] }}::jsonb WHERE page_id = ${base.id} AND id = ${a.id}`;
-    await t.sql`UPDATE base_properties SET options = ${{ source: 'prop("A") + 1', resultType: "number", dependencies: [] }}::jsonb WHERE page_id = ${base.id} AND id = ${b.id}`;
+    await t.db.update(Update.table("base_properties").key([base.id, a.id]).set("options", { source: 'prop("B") + 1', resultType: "number", dependencies: [] }));
+    await t.db.update(Update.table("base_properties").key([base.id, b.id]).set("options", { source: 'prop("A") + 1', resultType: "number", dependencies: [] }));
     const loop = { error: "CYCLE", message: "Formulas reference each other in a loop" };
     expect((await addRow(owner, base.id)).cells).toEqual({ [a.id]: loop, [b.id]: loop });
   });

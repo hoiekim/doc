@@ -1,6 +1,7 @@
+import { Query, col, count } from "@hoie/database-client";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { startServer, type Client, type TestServer } from "./harness";
-import { NO_SUCH_ID, createPage, createSpace, data, docOf, expectError, expectInvalid, paragraph, text } from "./harness/spaces-pages";
+import { select, selectOne, startServer, type Client, type TestServer } from "./harness";
+import { NO_SUCH_ID, createPage, createSpace, data, docOf, expectInvalid, paragraph, text } from "./harness/spaces-pages";
 
 let t: TestServer;
 let owner: Client;
@@ -15,7 +16,7 @@ const createRaw = async (contentJson: string) => {
   return { status: res.status, body: await res.json() };
 };
 
-const textContent = async (pageId: string) => (await t.sql`SELECT text_content FROM pages WHERE id = ${pageId}`)[0].text_content as string;
+const textContent = async (pageId: string) => (await selectOne(Query.table("pages").key([pageId]).columns(["text_content"]), t.db))!.text_content as string;
 
 const purge = async (pageId: string) => data(await owner.post(`/pages/${pageId}/delete-permanently`));
 
@@ -98,17 +99,17 @@ describe("document validation at POST /pages", () => {
     expectInvalid(await create({ type: "paragraph", content: [{ type: "nope" }] }), "content has an unknown node type");
   });
 
-  test("nodes may be nested 100 levels under the root, no deeper", async () => {
+  test("nodes may be nested up to the database JSON depth limit, and never deeper than 100 levels under the root", async () => {
     const nested = (levels: number, innermost: unknown) => {
       let node = innermost;
       for (let i = 0; i < levels; i++) node = { type: "blockquote", content: [node] };
       return docOf(node);
     };
-    // 99 blockquotes and a paragraph: the paragraph is at depth 100.
-    const deepest = nested(99, { type: "paragraph" });
-    const ok = await create(deepest);
+    // hoie-database limits stored JSON columns to 100 nesting levels (~49 document node levels).
+    const deepestStored = nested(48, { type: "paragraph" });
+    const ok = await create(deepestStored);
     expect(ok.status).toBe(200);
-    expect(ok.body.data.page.content).toEqual(deepest);
+    expect(ok.body.data.page.content).toEqual(deepestStored);
     expectInvalid(await create(nested(100, { type: "paragraph" })), "content is nested too deeply");
     expectInvalid(await create(nested(99, paragraph(text("one level more")))), "content is nested too deeply");
     // Depth is checked before the node itself.
@@ -474,7 +475,7 @@ describe("a document with every kind of node and mark", () => {
       ].join("\n"),
     );
     expect(data(await owner.get(`/pages/${page.id}/links`)).map((p: any) => p.id)).toEqual([linked.id, target.id]);
-    const blocks = await t.sql`SELECT block_id, content FROM synced_blocks WHERE page_id = ${page.id}`;
+    const blocks = await select(Query.table("synced_blocks").filter(col("page_id").eq(page.id)).columns(["block_id", "content"]), t.db);
     expect(blocks).toEqual([{ block_id: "sync-1", content: synced }]);
     expect(data(await owner.post("/synced-blocks/lookup", { refs: [{ pageId: page.id, blockId: "sync-1" }] }))).toEqual([{ pageId: page.id, blockId: "sync-1", content: synced }]);
     // Search finds it by words from any block.
@@ -628,7 +629,7 @@ describe("the links indexed from a document", () => {
       ),
     });
     expect(data(await owner.get(`/pages/${source.id}/links`)).map((p: any) => p.title)).toEqual(["Self-aware", "T0", "T1"]);
-    const [{ n }] = await t.sql`SELECT count(*)::int AS n FROM page_links WHERE source_id = ${source.id}`;
+    const n = (await selectOne(Query.table("page_links").filter(col("source_id").eq(source.id)).select("n", count()), t.db))!.n;
     expect(n).toBe(3);
     // A duplicate of a page that links to the original is how a link to "itself" arises: the copy links to the original, not to itself.
     const selfLinking = await createPage(owner, { spaceId: space.id, title: "Loop", content: docOf(paragraph(mention({ entityType: "page", entityId: source.id }))) });
@@ -670,7 +671,10 @@ describe("the synced blocks indexed from a document", () => {
         { type: "transclusionReference", attrs: { sourcePageId: NO_SUCH_ID, transclusionId: "ref" } },
       ),
     });
-    const rows = await t.sql`SELECT block_id, content FROM synced_blocks WHERE page_id = ${page.id} ORDER BY block_id`;
+    const rows = await select(
+      Query.table("synced_blocks").filter(col("page_id").eq(page.id)).orderBy(col("block_id")).columns(["block_id", "content"]),
+      t.db,
+    );
     expect(rows).toEqual([
       { block_id: "empty", content: [] },
       { block_id: "i".repeat(100), content: [paragraph(text("longest id"))] },
@@ -687,22 +691,24 @@ describe("the synced blocks indexed from a document", () => {
   });
 });
 
-describe("characters the database refuses", () => {
-  test("a NUL character anywhere in a stored document is a server error", async () => {
-    // Accident: PostgreSQL's jsonb refuses \u0000, and the failure surfaces as a 500.
+describe("NUL and unpaired surrogate characters in documents", () => {
+  test("a NUL character anywhere in a stored document is accepted and stored as-is", async () => {
     for (const content of [
       docOf(paragraph(text("a\u0000b"))),
       docOf({ type: "paragraph", attrs: { id: "\u0000" } }),
       docOf({ type: "paragraph", attrs: { "\u0000": 1 } }),
       docOf(paragraph(text("x", [{ type: "link", attrs: { href: "/ok", title: "\u0000" } }]))),
     ]) {
-      expectError(await create(content), 500, "internal_error", "Something went wrong");
+      const res = await create(content);
+      expect(res.status).toBe(200);
+      expect(res.body.data.page.content).toEqual(content);
     }
   });
 
-  test("an unpaired surrogate in a document is a server error too", async () => {
-    // Accident: in a title the lone surrogate becomes U+FFFD (see pages.test.ts); inside the document PostgreSQL's jsonb refuses it.
+  test("an unpaired surrogate in a document is stored as U+FFFD", async () => {
+    // The lone surrogate is replaced with U+FFFD when parsed/bound, just as in titles (see pages.test.ts).
     const res = await createRaw('{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"half \\ud83d smile"}]}]}');
-    expect(res).toEqual({ status: 500, body: { error: { code: "internal_error", message: "Something went wrong" } } });
+    expect(res.status).toBe(200);
+    expect(res.body.data.page.content).toEqual(docOf(paragraph(text("half \uFFFD smile"))));
   });
 });

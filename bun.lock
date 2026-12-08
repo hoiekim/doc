@@ -5,6 +5,7 @@
     "": {
       "name": "doc",
       "devDependencies": {
+        "@hoie/database-client": "0.1.4",
         "@types/bun": "1.3.1",
         "@types/react": "19.2.2",
         "@types/react-dom": "19.2.2",
@@ -125,6 +126,8 @@
     "@eslint/object-schema": ["@eslint/object-schema@3.0.5", "", {}, "sha512-vqTaUEgxzm+YDSdElad6PiRoX4t8VGDjCtt05zn4nU810UIx/uNEV7/lZJ6KwFThKZOzOxzXy48da+No7HZaMw=="],
 
     "@eslint/plugin-kit": ["@eslint/plugin-kit@0.6.1", "", { "dependencies": { "@eslint/core": "^1.1.1", "levn": "^0.4.1" } }, "sha512-iH1B076HoAshH1mLpHMgwdGeTs0CYwL0SPMkGuSebZrwBp16v415e9NZXg2jtrqPVQjf6IANe2Vtlr5KswtcZQ=="],
+
+    "@hoie/database-client": ["@hoie/database-client@0.1.4", "", {}, "sha512-z9IDnCXcdUlFvGOmfuq9KSFgTJnlAr4nJHytSV0sUgoe+UDzyVeBKzx3NcZZplsmU7r3gQcxftiUJo/Pj74AbQ=="],
 
     "@humanfs/core": ["@humanfs/core@0.19.2", "", { "dependencies": { "@humanfs/types": "^0.15.0" } }, "sha512-UhXNm+CFMWcbChXywFwkmhqjs3PRCmcSa/hfBgLIb7oQ5HNb1wS0icWsGtSAUNgefHeI+eBrA8I1fxmbHsGdvA=="],
 

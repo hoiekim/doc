@@ -2,21 +2,22 @@
 
 use std::sync::OnceLock;
 
+use hoie_database_client::{call, coalesce, col, count, excluded, list_of, now, null, scalar, val, when, Delete, Func, Insert, KeyRange, Query, Update};
 use regex::Regex;
 use serde_json::{json, Map, Value};
 
 use crate::common::ids::is_uuid;
-use crate::db::{array, begin, db, Row};
+use crate::db::{self, begin, db, Row};
 use crate::files::{remove_image, save_image};
+use crate::handler;
 use crate::http::{bad_request, conflict, empty, forbidden_with, form_file, get, http_error, not_found, post, read_form, read_json, Ctx, Reply, Result, Route};
-use crate::permissions::{is_workspace_admin, require_space_manager, require_workspace_admin};
+use crate::permissions::{is_workspace_admin, readable_space_ids, require_space_manager, require_workspace_admin};
 use crate::realtime::hub::membership_changed;
 use crate::routes::groups::to_group_json;
 use crate::spaces::{find_space, space_query, to_space};
 use crate::storage;
 use crate::users::{to_user, UserRow};
 use crate::validate::{input, max, min_max, StringRule};
-use crate::{handler, sql};
 
 const ROLES: &[&str] = &["admin", "writer", "reader"];
 const SLUG_RULE: StringRule = min_max(2, 50);
@@ -40,17 +41,36 @@ async fn space_by_id(user_id: &str, id: &str) -> Result<Row> {
 
 /// User ids affected by a space membership row (the user, or every member of the group).
 async fn affected_users(space_member_ids: &[String]) -> Result<Vec<String>> {
-    let rows = db()
-        .query(sql!(
-            "SELECT sm.user_id FROM space_members sm WHERE sm.id = ANY({}::uuid[]) AND sm.user_id IS NOT NULL
-             UNION
-             SELECT gm.user_id FROM space_members sm JOIN group_members gm ON gm.group_id = sm.group_id
-             WHERE sm.id = ANY({}::uuid[])",
-            array(space_member_ids),
-            array(space_member_ids)
-        ))
+    if space_member_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let direct = db()
+        .query(
+            Query::table("space_members")
+                .alias("sm")
+                .keys(space_member_ids.iter().map(|id| [id.as_str()]))
+                .filter(col("sm.user_id").is_not_null())
+                .select("user_id", col("sm.user_id")),
+        )
         .await?;
-    Ok(rows.iter().map(|r| r.str("user_id")).collect())
+    let via_group = db()
+        .query(
+            Query::table("space_members")
+                .alias("sm")
+                .keys(space_member_ids.iter().map(|id| [id.as_str()]))
+                .filter(col("sm.group_id").is_not_null())
+                .join(Query::table("group_members").alias("gm").range(KeyRange::eq([col("sm.group_id")])))
+                .select("user_id", col("gm.user_id")),
+        )
+        .await?;
+    let mut users: Vec<String> = Vec::new();
+    for r in direct.iter().chain(via_group.iter()) {
+        let id = r.str("user_id");
+        if !users.contains(&id) {
+            users.push(id);
+        }
+    }
+    Ok(users)
 }
 
 async fn space_reply(user_id: &str, space_id: &str) -> Result<Reply> {
@@ -58,13 +78,21 @@ async fn space_reply(user_id: &str, space_id: &str) -> Result<Reply> {
 }
 
 async fn list(ctx: &mut Ctx) -> Result<Reply> {
-    let rows = db().query(sql!("SELECT * FROM ({}) s WHERE s.rank IS NOT NULL ORDER BY lower(s.name), s.id", space_query(&ctx.user().id))).await?;
+    let user_id = &ctx.user().id;
+    let rows = db()
+        .query(
+            space_query(user_id)
+                .filter(col("s.id").in_list(readable_space_ids(user_id)))
+                .order_by(col("s.name").lower())
+                .order_by(col("s.id")),
+        )
+        .await?;
     Ok(Value::Array(rows.iter().map(to_space).collect()).into())
 }
 
 async fn list_all(ctx: &mut Ctx) -> Result<Reply> {
     require_workspace_admin(ctx.user())?;
-    let rows = db().query(sql!("{} ORDER BY lower(s.name), s.id", space_query(&ctx.user().id))).await?;
+    let rows = db().query(space_query(&ctx.user().id).order_by(col("s.name").lower()).order_by(col("s.id"))).await?;
     Ok(Value::Array(rows.iter().map(to_space).collect()).into())
 }
 
@@ -76,17 +104,25 @@ async fn create(ctx: &mut Ctx) -> Result<Reply> {
     let user_id = ctx.user().id.clone();
     let created = begin(async |tx| -> Result<String> {
         let space = tx
-            .first(sql!(
-                "INSERT INTO spaces (name, slug, description, created_by) VALUES ({}, {}, {}, {})
-                 RETURNING id",
-                &name,
-                &slug,
-                description.clone(),
-                &user_id
-            ))
-            .await?;
+            .insert(
+                Insert::into("spaces")
+                    .set("name", db::text(&name))
+                    .set("slug", db::text(&slug))
+                    .set("description", db::opt_text(description.as_deref()))
+                    .set("created_by", user_id.as_str())
+                    .returning(["id"]),
+            )
+            .await?
+            .first();
         let id = space.map(|s| s.str("id")).unwrap_or_default();
-        tx.execute(sql!("INSERT INTO space_members (space_id, user_id, role, added_by) VALUES ({}, {}, 'admin', {})", &id, &user_id, &user_id)).await?;
+        tx.insert(
+            Insert::into("space_members")
+                .set("space_id", id.as_str())
+                .set("user_id", user_id.as_str())
+                .set("role", "admin")
+                .set("added_by", user_id.as_str()),
+        )
+        .await?;
         Ok(id)
     })
     .await;
@@ -126,24 +162,23 @@ async fn update(ctx: &mut Ctx) -> Result<Reply> {
     }
     let sharing_disabled = settings.get("sharingDisabled") == Some(&Value::Bool(true));
     let updated = begin(async |tx| -> Result<()> {
-        tx.execute(sql!(
-            "UPDATE spaces SET
-               name = COALESCE({}, name),
-               slug = COALESCE({}, slug),
-               description = CASE WHEN {} THEN {} ELSE description END,
-               settings = settings || {}::jsonb,
-               updated_at = now()
-             WHERE id = {}",
-            name.clone(),
-            slug.clone(),
-            description.is_given(),
-            description.clone().into_option(),
-            Value::Object(settings.clone()),
-            &space_id
-        ))
-        .await?;
+        let mut stmt = Update::table("spaces").key([space_id.as_str()]).set("updated_at", now());
+        if let Some(ref name) = name {
+            stmt = stmt.set("name", db::text(name));
+        }
+        if let Some(ref slug) = slug {
+            stmt = stmt.set("slug", db::text(slug));
+        }
+        if description.is_given() {
+            stmt = stmt.set("description", db::opt_text(description.clone().into_option().as_deref()));
+        }
+        if !settings.is_empty() {
+            stmt = stmt.set("settings", col("settings").json_merge(db::json(&Value::Object(settings.clone()))));
+        }
+        tx.update(stmt).await?;
         if sharing_disabled {
-            tx.execute(sql!("DELETE FROM shares WHERE page_id IN (SELECT id FROM pages WHERE space_id = {})", &space_id)).await?;
+            let space_pages = Query::table("pages").index("pages_tree_idx", KeyRange::eq([space_id.as_str()])).select("id", col("id"));
+            tx.delete(Delete::from("shares").filter(col("page_id").in_list(list_of(space_pages)))).await?;
         }
         Ok(())
     })
@@ -159,22 +194,27 @@ async fn delete(ctx: &mut Ctx) -> Result<Reply> {
     let user = ctx.user().clone();
     let space_id = space_by_id(&user.id, ctx.param("id")).await?.str("id");
     require_space_manager(&user, &space_id).await?;
-    let members: Vec<String> = db().query(sql!("SELECT id FROM space_members WHERE space_id = {}", &space_id)).await?.iter().map(|m| m.str("id")).collect();
+    let members: Vec<String> = db()
+        .query(Query::table("space_members").index("space_members_space_idx", KeyRange::eq([space_id.as_str()])).select("id", col("id")))
+        .await?
+        .iter()
+        .map(|m| m.str("id"))
+        .collect();
     let affected = affected_users(&members).await?;
-    let rows = db()
-        .query(sql!(
-            "WITH removed_files AS (
-               DELETE FROM files WHERE space_id = {} OR page_id IN (SELECT id FROM pages WHERE space_id = {})
-               RETURNING storage_key
-             ),
-             removed_space AS (DELETE FROM spaces WHERE id = {})
-             SELECT storage_key FROM removed_files",
-            &space_id,
-            &space_id,
-            &space_id
-        ))
-        .await?;
-    storage::remove_many(&rows.iter().map(|r| r.str("storage_key")).collect::<Vec<_>>()).await?;
+    let storage_keys = begin(async |tx| -> Result<Vec<String>> {
+        let space_pages = Query::table("pages").index("pages_tree_idx", KeyRange::eq([space_id.as_str()])).select("id", col("id"));
+        let removed_files = tx
+            .delete(
+                Delete::from("files")
+                    .filter(col("space_id").eq(space_id.as_str()).or(col("page_id").in_list(list_of(space_pages))))
+                    .returning(["storage_key"]),
+            )
+            .await?;
+        tx.delete(Delete::from("spaces").key([space_id.as_str()])).await?;
+        Ok(removed_files.rows.iter().map(|r| r.str("storage_key")).collect())
+    })
+    .await?;
+    storage::remove_many(&storage_keys).await?;
     membership_changed(affected);
     empty()
 }
@@ -186,7 +226,7 @@ async fn icon(ctx: &mut Ctx) -> Result<Reply> {
     require_space_manager(&user, &space_id).await?;
     let form = read_form(ctx, 11 * 1024 * 1024).await?;
     let name = save_image(&form_file(&form, "file")?, "space-icon", &user.id, Some(&space_id)).await?;
-    db().execute(sql!("UPDATE spaces SET icon = {}, updated_at = now() WHERE id = {}", &name, &space_id)).await?;
+    db().update(Update::table("spaces").key([space_id.as_str()]).set("icon", db::text(&name)).set("updated_at", now())).await?;
     remove_image(space.opt_str("icon").as_deref()).await?;
     space_reply(&user.id, &space_id).await
 }
@@ -196,7 +236,7 @@ async fn remove_icon(ctx: &mut Ctx) -> Result<Reply> {
     let space = space_by_id(&user.id, ctx.param("id")).await?;
     let space_id = space.str("id");
     require_space_manager(&user, &space_id).await?;
-    db().execute(sql!("UPDATE spaces SET icon = NULL, updated_at = now() WHERE id = {}", &space_id)).await?;
+    db().update(Update::table("spaces").key([space_id.as_str()]).set("icon", null()).set("updated_at", now())).await?;
     remove_image(space.opt_str("icon").as_deref()).await?;
     space_reply(&user.id, &space_id).await
 }
@@ -207,23 +247,77 @@ async fn members(ctx: &mut Ctx) -> Result<Reply> {
     if space.is_null("rank") && !is_workspace_admin(&user) {
         return Err(not_found("Space"));
     }
+    let user_json = when(
+        col("u.id").is_null(),
+        null(),
+        call(
+            Func::JsonObject,
+            [
+                val("id"),
+                col("u.id"),
+                val("email"),
+                col("u.email"),
+                val("name"),
+                col("u.name"),
+                val("avatar"),
+                col("u.avatar"),
+                val("role"),
+                col("u.role"),
+                val("locale"),
+                col("u.locale"),
+                val("timezone"),
+                col("u.timezone"),
+                val("preferences"),
+                val(db::json(&json!({}))),
+                val("created_at"),
+                col("u.created_at"),
+                val("last_login_at"),
+                col("u.last_login_at"),
+                val("deactivated_at"),
+                col("u.deactivated_at"),
+            ],
+        ),
+    );
+    let group_member_count = scalar(
+        Query::table("group_members")
+            .alias("gm")
+            .range(KeyRange::eq([col("g.id")]))
+            .select("n", count()),
+    );
+    let group_json = when(
+        col("g.id").is_null(),
+        null(),
+        call(
+            Func::JsonObject,
+            [
+                val("id"),
+                col("g.id"),
+                val("name"),
+                col("g.name"),
+                val("description"),
+                col("g.description"),
+                val("is_default"),
+                col("g.is_default"),
+                val("member_count"),
+                group_member_count,
+            ],
+        ),
+    );
     let rows = db()
-        .query(sql!(
-            "SELECT sm.id, sm.role,
-               CASE WHEN u.id IS NULL THEN NULL ELSE json_build_object(
-                 'id', u.id, 'email', u.email, 'name', u.name, 'avatar', u.avatar, 'role', u.role, 'locale', u.locale,
-                 'timezone', u.timezone, 'preferences', '{{}}'::json, 'created_at', u.created_at,
-                 'last_login_at', u.last_login_at, 'deactivated_at', u.deactivated_at) END AS \"user\",
-               CASE WHEN g.id IS NULL THEN NULL ELSE json_build_object(
-                 'id', g.id, 'name', g.name, 'description', g.description, 'is_default', g.is_default,
-                 'member_count', (SELECT count(*) FROM group_members gm WHERE gm.group_id = g.id)) END AS \"group\"
-             FROM space_members sm
-             LEFT JOIN users u ON u.id = sm.user_id
-             LEFT JOIN groups g ON g.id = sm.group_id
-             WHERE sm.space_id = {}
-             ORDER BY sm.group_id IS NULL, lower(coalesce(g.name, u.name)), sm.id",
-            space.str("id")
-        ))
+        .query(
+            Query::table("space_members")
+                .alias("sm")
+                .index("space_members_space_idx", KeyRange::eq([space.str("id")]))
+                .left_join(Query::table("users").alias("u").key([col("sm.user_id")]))
+                .left_join(Query::table("groups").alias("g").key([col("sm.group_id")]))
+                .select("id", col("sm.id"))
+                .select("role", col("sm.role"))
+                .select("user", user_json)
+                .select("group", group_json)
+                .order_by(col("sm.group_id").is_null())
+                .order_by(coalesce([col("g.name"), col("u.name")]).lower())
+                .order_by(col("sm.id")),
+        )
         .await?;
     let list: Vec<Value> = rows
         .iter()
@@ -256,35 +350,47 @@ async fn add_members(ctx: &mut Ctx) -> Result<Reply> {
     }
     begin(async |tx| -> Result<()> {
         if !user_ids.is_empty() {
-            tx.execute(sql!(
-                "INSERT INTO space_members (space_id, user_id, role, added_by)
-                 SELECT {}::uuid, id, {}::text, {}::uuid FROM users WHERE id = ANY({}::uuid[])
-                 ON CONFLICT (space_id, user_id) WHERE user_id IS NOT NULL DO UPDATE SET role = excluded.role",
-                &space_id,
-                &role,
-                &user.id,
-                array(&user_ids)
-            ))
+            let source = Query::table("users")
+                .keys(user_ids.iter().map(|id| [id.as_str()]))
+                .select("space_id", val(space_id.as_str()))
+                .select("user_id", col("id"))
+                .select("role", val(role.as_str()))
+                .select("added_by", val(user.id.as_str()));
+            tx.insert(
+                Insert::into("space_members")
+                    .columns(["space_id", "user_id", "role", "added_by"])
+                    .from_query(source)
+                    .on_conflict_update("space_members_user_key")
+                    .update("role", excluded("role")),
+            )
             .await?;
         }
         if !group_ids.is_empty() {
-            tx.execute(sql!(
-                "INSERT INTO space_members (space_id, group_id, role, added_by)
-                 SELECT {}::uuid, id, {}::text, {}::uuid FROM groups WHERE id = ANY({}::uuid[])
-                 ON CONFLICT (space_id, group_id) WHERE group_id IS NOT NULL DO UPDATE SET role = excluded.role",
-                &space_id,
-                &role,
-                &user.id,
-                array(&group_ids)
-            ))
+            let source = Query::table("groups")
+                .keys(group_ids.iter().map(|id| [id.as_str()]))
+                .select("space_id", val(space_id.as_str()))
+                .select("group_id", col("id"))
+                .select("role", val(role.as_str()))
+                .select("added_by", val(user.id.as_str()));
+            tx.insert(
+                Insert::into("space_members")
+                    .columns(["space_id", "group_id", "role", "added_by"])
+                    .from_query(source)
+                    .on_conflict_update("space_members_group_key")
+                    .update("role", excluded("role")),
+            )
             .await?;
         }
         Ok(())
     })
     .await?;
-    let group_users = db().query(sql!("SELECT user_id FROM group_members WHERE group_id = ANY({}::uuid[])", array(&group_ids))).await?;
     let mut changed = user_ids;
-    changed.extend(group_users.iter().map(|r| r.str("user_id")));
+    if !group_ids.is_empty() {
+        let group_users = db()
+            .query(Query::table("group_members").filter(col("group_id").in_list(db::uuids(&group_ids))).select("user_id", col("user_id")))
+            .await?;
+        changed.extend(group_users.iter().map(|r| r.str("user_id")));
+    }
     membership_changed(changed);
     empty()
 }
@@ -297,18 +403,25 @@ async fn member_role(ctx: &mut Ctx) -> Result<Reply> {
     let member_id = body.uuid("memberId")?;
     let Some(role) = body.one_of("role", ROLES)? else { return Err(bad_request("role is required")) };
     begin(async |tx| -> Result<()> {
-        let member = tx.first(sql!("SELECT id, role FROM space_members WHERE id = {} AND space_id = {} FOR UPDATE", &member_id, &space_id)).await?;
+        let member = tx
+            .first(Query::table("space_members").key([member_id.as_str()]).filter(col("space_id").eq(space_id.as_str())).columns(["id", "role"]))
+            .await?;
         let Some(member) = member else { return Err(not_found("Space member")) };
         if member.str("role") == "admin" && role != "admin" {
             let admins = tx
-                .first(sql!("SELECT count(*)::int AS admins FROM space_members WHERE space_id = {} AND role = 'admin'", &space_id))
+                .first(
+                    Query::table("space_members")
+                        .index("space_members_space_idx", KeyRange::eq([space_id.as_str()]))
+                        .filter(col("role").eq("admin"))
+                        .select("admins", count()),
+                )
                 .await?
                 .map_or(0, |r| r.i64("admins"));
             if admins <= 1 {
                 return Err(forbidden_with("The last space admin cannot be demoted"));
             }
         }
-        tx.execute(sql!("UPDATE space_members SET role = {} WHERE id = {}", &role, &member_id)).await?;
+        tx.update(Update::table("space_members").key([member_id.as_str()]).set("role", role.as_str())).await?;
         Ok(())
     })
     .await?;
@@ -323,18 +436,25 @@ async fn remove_member(ctx: &mut Ctx) -> Result<Reply> {
     let member_id = input(read_json(ctx).await?).uuid("memberId")?;
     let affected = affected_users(std::slice::from_ref(&member_id)).await?;
     begin(async |tx| -> Result<()> {
-        let member = tx.first(sql!("SELECT id, role FROM space_members WHERE id = {} AND space_id = {} FOR UPDATE", &member_id, &space_id)).await?;
+        let member = tx
+            .first(Query::table("space_members").key([member_id.as_str()]).filter(col("space_id").eq(space_id.as_str())).columns(["id", "role"]))
+            .await?;
         let Some(member) = member else { return Err(not_found("Space member")) };
         if member.str("role") == "admin" {
             let admins = tx
-                .first(sql!("SELECT count(*)::int AS admins FROM space_members WHERE space_id = {} AND role = 'admin'", &space_id))
+                .first(
+                    Query::table("space_members")
+                        .index("space_members_space_idx", KeyRange::eq([space_id.as_str()]))
+                        .filter(col("role").eq("admin"))
+                        .select("admins", count()),
+                )
                 .await?
                 .map_or(0, |r| r.i64("admins"));
             if admins <= 1 {
                 return Err(http_error(403, "forbidden", "The last space admin cannot be removed"));
             }
         }
-        tx.execute(sql!("DELETE FROM space_members WHERE id = {}", &member_id)).await?;
+        tx.delete(Delete::from("space_members").key([member_id.as_str()])).await?;
         Ok(())
     })
     .await?;

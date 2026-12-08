@@ -1,7 +1,11 @@
 //! Bases (database pages): properties, views, rows, and the filter and sort
-//! compiler that turns a view into SQL.
+//! compiler that turns a view into typed database expressions.
 
 use base64::Engine;
+use hoie_database_client::{
+    all, any, call, case, coalesce, col, exists, like_escape, list, list_of, null, scalar, val, when, Bound, Decimal, Expr, Func, Insert, KeyRange, Order,
+    Query, Type,
+};
 use serde_json::{json, Map, Value};
 
 use crate::auth::AuthUser;
@@ -12,12 +16,11 @@ use crate::common::bases::{
 use crate::common::ids::{is_uuid, short_id};
 use crate::common::jsdate::to_iso_string;
 use crate::common::positions::key_between;
-use crate::db::{array, db, micros_to_iso, Conn, Row, Sql};
+use crate::db::{self, db, micros_to_iso, Conn, Row};
 use crate::http::{bad_request, not_found, AppError, Result};
 use crate::jsutil::{js_json, js_number, js_string, js_trim, js_truthy_opt, number_to_string};
 use crate::pages::{require_page, PageAccess, PageOptions};
-use crate::permissions::{has_role, readable_space_ids};
-use crate::sql;
+use crate::permissions::has_role;
 use crate::users::user_refs;
 
 /// A `base_rows` row.
@@ -98,23 +101,27 @@ pub fn to_view(row: &Row) -> Value {
     })
 }
 
-pub fn row_columns() -> Sql {
-    Sql::raw("r.id, r.cells, r.position, r.creator_id, r.last_editor_id, r.created_at, r.updated_at")
-}
+pub const ROW_COLUMNS: &[&str] = &["id", "cells", "position", "creator_id", "last_editor_id", "created_at", "updated_at"];
 
 pub async fn load_properties(page_id: &str, conn: Conn<'_>) -> Result<Vec<Property>> {
     let rows = conn
-        .query(sql!(
-            "SELECT id, name, type, options, is_primary, position FROM base_properties
-             WHERE page_id = {} ORDER BY position, id",
-            page_id
-        ))
+        .query(
+            Query::table("base_properties")
+                .index("base_properties_order_idx", KeyRange::eq([page_id]))
+                .columns(["id", "name", "type", "options", "is_primary", "position"]),
+        )
         .await?;
     Ok(rows.iter().map(to_property).collect())
 }
 
 pub async fn load_views(page_id: &str, conn: Conn<'_>) -> Result<Vec<Value>> {
-    let rows = conn.query(sql!("SELECT id, name, type, config, position FROM base_views WHERE page_id = {} ORDER BY position, id", page_id)).await?;
+    let rows = conn
+        .query(
+            Query::table("base_views")
+                .index("base_views_page_idx", KeyRange::eq([page_id]))
+                .columns(["id", "name", "type", "config", "position"]),
+        )
+        .await?;
     Ok(rows.iter().map(to_view).collect())
 }
 
@@ -172,83 +179,125 @@ pub async fn seed_base(conn: Conn<'_>, page_id: &str, user_id: &str, template: &
     let mut position: Option<String> = None;
     for (id, name, type_, options, primary) in &props {
         let next = next_key(position.as_deref(), None)?;
-        conn.execute(sql!(
-            "INSERT INTO base_properties (page_id, id, name, type, options, is_primary, position)
-             VALUES ({}, {}, {}, {}, {}::jsonb, {}, {})",
-            page_id,
-            id,
-            *name,
-            *type_,
-            options,
-            *primary,
-            &next
-        ))
+        conn.insert(
+            Insert::into("base_properties")
+                .set("page_id", page_id)
+                .set("id", id.as_str())
+                .set("name", *name)
+                .set("type", *type_)
+                .set("options", db::json(options))
+                .set("is_primary", *primary)
+                .set("position", next.as_str()),
+        )
         .await?;
         position = Some(next);
     }
     let first = next_key(None, None)?;
     let second = next_key(Some(&first), None)?;
-    conn.execute(sql!("INSERT INTO base_rows (page_id, position, creator_id, last_editor_id) VALUES ({}, {}, {}, {})", page_id, &first, user_id, user_id))
-        .await?;
+    conn.insert(
+        Insert::into("base_rows")
+            .set("page_id", page_id)
+            .set("position", first.as_str())
+            .set("creator_id", user_id)
+            .set("last_editor_id", user_id),
+    )
+    .await?;
     // The kanban template opens on its board.
-    conn.execute(sql!(
-        "INSERT INTO base_views (page_id, name, type, position, creator_id)
-         VALUES ({}, 'Table', 'table', {}, {})",
-        page_id,
-        if kanban { &second } else { &first },
-        user_id
-    ))
+    conn.insert(
+        Insert::into("base_views")
+            .set("page_id", page_id)
+            .set("name", "Table")
+            .set("type", "table")
+            .set("position", if kanban { second.as_str() } else { first.as_str() })
+            .set("creator_id", user_id),
+    )
     .await?;
     if kanban {
         let status = props.last().map(|prop| prop.0.clone()).unwrap_or_default();
-        conn.execute(sql!(
-            "INSERT INTO base_views (page_id, name, type, config, position, creator_id)
-             VALUES ({}, 'Board', 'kanban', {}::jsonb, {}, {})",
-            page_id,
-            json!({ "groupByPropertyId": status }),
-            &first,
-            user_id
-        ))
+        conn.insert(
+            Insert::into("base_views")
+                .set("page_id", page_id)
+                .set("name", "Board")
+                .set("type", "kanban")
+                .set("config", db::json(&json!({ "groupByPropertyId": status })))
+                .set("position", first.as_str())
+                .set("creator_id", user_id),
+        )
         .await?;
     }
     Ok(())
 }
 
 // ---------------------------------------------------------------------------
-// Filters and sorts compile to SQL over a `base_rows` row aliased `r`.
+// Filters and sorts compile to expressions over a `base_rows` row aliased `r`.
 
-fn join(parts: Vec<Sql>, glue: &str) -> Sql {
-    let mut parts = parts.into_iter();
-    let Some(mut acc) = parts.next() else { return Sql::raw("true") };
-    for part in parts {
-        acc = sql!("{} {} {}", acc, Sql::raw(glue), part);
-    }
-    acc
+fn cell(prop: &Property) -> Expr {
+    col("r.cells").json([prop.id.as_str()])
 }
 
-fn cell(prop: &Property) -> Sql {
-    sql!("(r.cells -> {}::text)", &prop.id)
+fn cell_as_text(prop: &Property) -> Expr {
+    col("r.cells").json_text([prop.id.as_str()])
+}
+
+/// Typed reads of a cell value for filtering and sorting; anything that does
+/// not convert cleanly reads as NULL instead of failing the query.
+fn cell_number(prop: &Property) -> Expr {
+    cell(prop).try_cast(Type::Decimal(None))
+}
+
+fn cell_time(prop: &Property, tz_offset: i64) -> Expr {
+    when(
+        call(Func::JsonTypeof, [cell(prop)]).eq("string"),
+        call(Func::ParseTimestamp, [cell_as_text(prop), val(tz_offset * 60)]),
+        null(),
+    )
+}
+
+fn cell_flag(prop: &Property) -> Expr {
+    let v = cell(prop);
+    let t = call(Func::JsonTypeof, [v.clone()]);
+    let s = cell_as_text(prop).trim().lower();
+    case(
+        [
+            (t.clone().eq("boolean"), v.clone().try_cast(Type::Bool)),
+            (
+                t.clone().eq("string"),
+                case(
+                    [
+                        (s.clone().in_list(list([val("true"), val("yes"), val("on"), val("1")])), val(true)),
+                        (s.in_list(list([val("false"), val("no"), val("off"), val("0"), val("")])), val(false)),
+                    ],
+                    null(),
+                ),
+            ),
+            (t.eq("number"), v.try_cast(Type::Decimal(None)).ne(0)),
+        ],
+        null(),
+    )
+}
+
+/// Cells as a JSON array: lists stay lists, a single string becomes a one-item list.
+fn cell_list(prop: &Property) -> Expr {
+    let v = cell(prop);
+    let t = call(Func::JsonTypeof, [v.clone()]);
+    case([(t.clone().eq("array"), v.clone()), (t.eq("string"), call(Func::JsonArray, [v]))], null())
 }
 
 /// The comparable expression for a property, per its column kind; bare dates are local days at `tz_offset`.
-fn column_expr(prop: &Property, tz_offset: i64) -> Sql {
+fn column_expr(prop: &Property, tz_offset: i64) -> Expr {
     match prop.type_.as_str() {
-        "createdAt" => return Sql::raw("r.created_at"),
-        "lastEditedAt" => return Sql::raw("r.updated_at"),
-        "lastEditedBy" => return Sql::raw("coalesce(r.last_editor_id, r.creator_id)::text"),
+        "createdAt" => return col("r.created_at"),
+        "lastEditedAt" => return col("r.updated_at"),
+        "lastEditedBy" => return coalesce([col("r.last_editor_id"), col("r.creator_id")]).cast(Type::Text),
         _ => {}
     }
     match column_kind(prop) {
-        ColumnKind::Number => sql!("cell_number({})", cell(prop)),
-        ColumnKind::Time => sql!("cell_time({}, {}::int)", cell(prop), tz_offset),
-        ColumnKind::Flag => sql!("cell_flag({})", cell(prop)),
-        ColumnKind::List => sql!("cell_list({})", cell(prop)),
-        ColumnKind::Text => sql!("(r.cells ->> {}::text)", &prop.id),
+        ColumnKind::Number => cell_number(prop),
+        ColumnKind::Time => cell_time(prop, tz_offset),
+        ColumnKind::Flag => cell_flag(prop),
+        ColumnKind::List => cell_list(prop),
+        ColumnKind::Text => cell_as_text(prop),
     }
-}
-
-fn escape_like(s: &str) -> String {
-    crate::search::escape_like(s)
 }
 
 fn as_text(value: Option<&Value>) -> String {
@@ -279,19 +328,11 @@ fn is_true(value: Option<&Value>) -> bool {
     }
 }
 
-fn sql_false() -> Sql {
-    Sql::raw("false")
-}
-
-fn sql_true() -> Sql {
-    Sql::raw("true")
-}
-
-fn is_empty(prop: &Property, expr: &Sql) -> Sql {
+fn is_empty(prop: &Property, expr: &Expr) -> Expr {
     match column_kind(prop) {
-        ColumnKind::Text => sql!("({} IS NULL OR {} = '')", expr, expr),
-        ColumnKind::List => sql!("coalesce(jsonb_array_length({}), 0) = 0", expr),
-        _ => sql!("{} IS NULL", expr),
+        ColumnKind::Text => expr.clone().is_null().or(expr.clone().eq("")),
+        ColumnKind::List => coalesce([expr.clone().json_len(), val(0i64)]).eq(0i64),
+        _ => expr.clone().is_null(),
     }
 }
 
@@ -299,7 +340,7 @@ fn unsupported(op: &str, kind: ColumnKind) -> AppError {
     bad_request(format!("Operator {op} is not supported for {} properties", kind.as_str()))
 }
 
-fn compile_condition(prop: &Property, condition: &Value, now: f64, tz_offset: i64) -> Result<Sql> {
+fn compile_condition(prop: &Property, condition: &Value, now: f64, tz_offset: i64) -> Result<Expr> {
     let kind = column_kind(prop);
     let op = condition.get("op").and_then(Value::as_str).unwrap_or("");
     let value = condition.get("value");
@@ -311,45 +352,45 @@ fn compile_condition(prop: &Property, condition: &Value, now: f64, tz_offset: i6
         return Ok(is_empty(prop, &expr));
     }
     if op == "isNotEmpty" {
-        return Ok(sql!("NOT {}", is_empty(prop, &expr)));
+        return Ok(is_empty(prop, &expr).not());
     }
     match kind {
         ColumnKind::Text => {
             let v = as_text(value);
-            let like = |pattern: String| sql!("{} ILIKE {}", &expr, pattern);
+            let like = |pattern: String| expr.clone().ilike(db::text(&pattern));
             Ok(match op {
-                "eq" => sql!("{} = {}", &expr, v),
-                "neq" => sql!("{} IS DISTINCT FROM {}", &expr, v),
-                "contains" => like(format!("%{}%", escape_like(&v))),
-                "ncontains" => sql!("NOT coalesce({}, false)", like(format!("%{}%", escape_like(&v)))),
-                "startsWith" => like(format!("{}%", escape_like(&v))),
-                "endsWith" => like(format!("%{}", escape_like(&v))),
-                "gt" => sql!("{} > {}", &expr, v),
-                "gte" => sql!("{} >= {}", &expr, v),
-                "lt" => sql!("{} < {}", &expr, v),
-                "lte" => sql!("{} <= {}", &expr, v),
+                "eq" => expr.eq(db::text(&v)),
+                "neq" => expr.is_distinct_from(db::text(&v)),
+                "contains" => like(format!("%{}%", like_escape(&v))),
+                "ncontains" => coalesce([like(format!("%{}%", like_escape(&v))), val(false)]).not(),
+                "startsWith" => like(format!("{}%", like_escape(&v))),
+                "endsWith" => like(format!("%{}", like_escape(&v))),
+                "gt" => expr.gt(db::text(&v)),
+                "gte" => expr.ge(db::text(&v)),
+                "lt" => expr.lt(db::text(&v)),
+                "lte" => expr.le(db::text(&v)),
                 "any" => {
-                    let list = as_list(value);
-                    if list.is_empty() {
-                        sql_false()
+                    let items = as_list(value);
+                    if items.is_empty() {
+                        val(false)
                     } else {
-                        sql!("{} = ANY({}::text[])", &expr, array(&list))
+                        expr.in_list(db::texts(&items))
                     }
                 }
                 "none" => {
-                    let list = as_list(value);
-                    if list.is_empty() {
-                        sql_true()
+                    let items = as_list(value);
+                    if items.is_empty() {
+                        val(true)
                     } else {
-                        sql!("({} IS NULL OR NOT ({} = ANY({}::text[])))", &expr, &expr, array(&list))
+                        expr.clone().is_null().or(expr.in_list(db::texts(&items)).not())
                     }
                 }
                 "all" => {
-                    let list = as_list(value);
-                    match list.as_slice() {
-                        [] => sql_true(),
-                        [only] => sql!("{} = {}", &expr, only),
-                        _ => sql_false(),
+                    let items = as_list(value);
+                    match items.as_slice() {
+                        [] => val(true),
+                        [only] => expr.eq(db::text(only)),
+                        _ => val(false),
                     }
                 }
                 _ => return Err(unsupported(op, kind)),
@@ -363,68 +404,73 @@ fn compile_condition(prop: &Property, condition: &Value, now: f64, tz_offset: i6
                 Some(other) => js_number(other),
             };
             if !n.is_finite() {
-                return Ok(if op == "neq" { sql_true() } else { sql_false() });
+                return Ok(val(op == "neq"));
             }
-            let v = number_to_string(n);
+            let num: Expr = match number_to_string(n).parse::<Decimal>() {
+                Ok(d) => val(d),
+                Err(_) => val(n),
+            };
             Ok(match op {
-                "eq" => sql!("{} = {}::numeric", &expr, v),
-                "neq" => sql!("{} IS DISTINCT FROM {}::numeric", &expr, v),
-                "gt" => sql!("{} > {}::numeric", &expr, v),
-                "gte" => sql!("{} >= {}::numeric", &expr, v),
-                "lt" => sql!("{} < {}::numeric", &expr, v),
-                "lte" => sql!("{} <= {}::numeric", &expr, v),
+                "eq" => expr.eq(num),
+                "neq" => expr.is_distinct_from(num),
+                "gt" => expr.gt(num),
+                "gte" => expr.ge(num),
+                "lt" => expr.lt(num),
+                "lte" => expr.le(num),
                 _ => return Err(unsupported(op, kind)),
             })
         }
         ColumnKind::Flag => {
-            let matches = if is_true(value) { sql!("coalesce({}, false) = true", &expr) } else { sql!("coalesce({}, false) = false", &expr) };
-            Ok(if op == "eq" { matches } else { sql!("NOT ({})", matches) })
+            let matches = coalesce([expr, val(false)]).eq(is_true(value));
+            Ok(if op == "eq" { matches } else { matches.not() })
         }
         ColumnKind::Time => {
-            let Some((from, to)) = date_range(value, now, tz_offset as f64) else { return Ok(sql_false()) };
+            let Some((from, to)) = date_range(value, now, tz_offset as f64) else { return Ok(val(false)) };
             // `new Date(x).toISOString()` throws for a time out of range.
-            let start = to_iso_string(from).ok_or_else(|| AppError::other("Invalid time value"))?;
-            let end = to_iso_string(to).ok_or_else(|| AppError::other("Invalid time value"))?;
-            let within = sql!("({} >= {}::timestamptz AND {} < {}::timestamptz)", &expr, &start, &expr, &end);
+            let start_iso = to_iso_string(from).ok_or_else(|| AppError::other("Invalid time value"))?;
+            let end_iso = to_iso_string(to).ok_or_else(|| AppError::other("Invalid time value"))?;
+            let start = val(start_iso).cast(Type::Timestamp);
+            let end = val(end_iso).cast(Type::Timestamp);
+            let within = expr.clone().ge(start.clone()).and(expr.clone().lt(end.clone()));
             Ok(match op {
                 "eq" | "isWithin" => within,
-                "neq" => sql!("NOT coalesce({}, false)", within),
-                "before" | "lt" => sql!("{} < {}::timestamptz", &expr, &start),
-                "onOrBefore" | "lte" => sql!("{} < {}::timestamptz", &expr, &end),
-                "after" | "gt" => sql!("{} >= {}::timestamptz", &expr, &end),
-                "onOrAfter" | "gte" => sql!("{} >= {}::timestamptz", &expr, &start),
+                "neq" => coalesce([within, val(false)]).not(),
+                "before" | "lt" => expr.lt(start),
+                "onOrBefore" | "lte" => expr.lt(end),
+                "after" | "gt" => expr.ge(end),
+                "onOrAfter" | "gte" => expr.ge(start),
                 _ => return Err(unsupported(op, kind)),
             })
         }
         ColumnKind::List => {
-            let list = as_list(value);
-            let none = list.is_empty();
-            let first = list.first().cloned().unwrap_or_default();
+            let items = as_list(value);
+            let none = items.is_empty();
+            let first = items.first().cloned().unwrap_or_default();
             Ok(match op {
-                "eq" if none => sql_false(),
-                "eq" => sql!("coalesce({} ? {}, false)", &expr, first),
-                "neq" if none => sql_true(),
-                "neq" => sql!("NOT coalesce({} ? {}, false)", &expr, first),
-                "any" if none => sql_false(),
-                "any" => sql!("coalesce({} ?| {}::text[], false)", &expr, array(&list)),
-                "none" if none => sql_true(),
-                "none" => sql!("NOT coalesce({} ?| {}::text[], false)", &expr, array(&list)),
-                "all" if none => sql_true(),
-                "all" => sql!("coalesce({} ?& {}::text[], false)", &expr, array(&list)),
+                "eq" if none => val(false),
+                "eq" => coalesce([expr.json_has_key(db::text(&first)), val(false)]),
+                "neq" if none => val(true),
+                "neq" => coalesce([expr.json_has_key(db::text(&first)), val(false)]).not(),
+                "any" if none => val(false),
+                "any" => coalesce([expr.json_has_any(db::texts(&items)), val(false)]),
+                "none" if none => val(true),
+                "none" => coalesce([expr.json_has_any(db::texts(&items)), val(false)]).not(),
+                "all" if none => val(true),
+                "all" => coalesce([expr.json_has_all(db::texts(&items)), val(false)]),
                 "contains" => {
                     let v = as_text(value);
                     if v.is_empty() {
-                        sql_false()
+                        val(false)
                     } else {
-                        sql!("coalesce({}::text ILIKE {}, false)", &expr, format!("%{}%", escape_like(&v)))
+                        coalesce([expr.cast(Type::Text).ilike(db::text(&format!("%{}%", like_escape(&v)))), val(false)])
                     }
                 }
                 "ncontains" => {
                     let v = as_text(value);
                     if v.is_empty() {
-                        sql_true()
+                        val(true)
                     } else {
-                        sql!("NOT coalesce({}::text ILIKE {}, false)", &expr, format!("%{}%", escape_like(&v)))
+                        coalesce([expr.cast(Type::Text).ilike(db::text(&format!("%{}%", like_escape(&v)))), val(false)]).not()
                     }
                 }
                 _ => return Err(unsupported(op, kind)),
@@ -498,9 +544,9 @@ pub fn parse_sorts(value: Option<&Value>) -> Result<Option<Value>> {
     Ok(Some(Value::Array(sorts)))
 }
 
-pub fn compile_filter(props: &[Property], group: Option<&Value>, now: f64, tz_offset: i64) -> Result<Sql> {
-    fn walk(props: &[Property], group: &Value, now: f64, tz_offset: i64) -> Result<Option<Sql>> {
-        let mut parts: Vec<Sql> = Vec::new();
+pub fn compile_filter(props: &[Property], group: Option<&Value>, now: f64, tz_offset: i64) -> Result<Option<Expr>> {
+    fn walk(props: &[Property], group: &Value, now: f64, tz_offset: i64) -> Result<Option<Expr>> {
+        let mut parts: Vec<Expr> = Vec::new();
         for child in group.get("children").and_then(Value::as_array).into_iter().flatten() {
             if is_filter_group(child) {
                 if let Some(part) = walk(props, child, now, tz_offset)? {
@@ -517,12 +563,11 @@ pub fn compile_filter(props: &[Property], group: Option<&Value>, now: f64, tz_of
         if parts.is_empty() {
             return Ok(None);
         }
-        let glue = if group.get("op").and_then(Value::as_str) == Some("and") { "AND" } else { "OR" };
-        Ok(Some(sql!("({})", join(parts, glue))))
+        Ok(Some(if group.get("op").and_then(Value::as_str) == Some("and") { all(parts) } else { any(parts) }))
     }
     match group {
-        None => Ok(sql_true()),
-        Some(group) => Ok(walk(props, group, now, tz_offset)?.unwrap_or_else(sql_true)),
+        None => Ok(None),
+        Some(group) => walk(props, group, now, tz_offset),
     }
 }
 
@@ -551,32 +596,33 @@ fn choices_order(prop: &Property) -> Vec<String> {
 }
 
 /// What a property sorts by: choices by their option order, people by name, everything else by value.
-fn sort_expr(prop: &Property, tz_offset: i64) -> Sql {
+fn sort_expr(prop: &Property, tz_offset: i64) -> Expr {
     if prop.type_ == "select" || prop.type_ == "status" {
-        return sql!("array_position({}::text[], {})", array(&choices_order(prop)), column_expr(prop, tz_offset));
+        return call(Func::ListPosition, [val(db::texts(&choices_order(prop))), column_expr(prop, tz_offset)]);
     }
     if prop.type_ == "lastEditedBy" {
-        return Sql::raw("(SELECT lower(u.name) FROM users u WHERE u.id = coalesce(r.last_editor_id, r.creator_id))");
-    }
-    if prop.type_ == "person" && !js_truthy_opt(prop.options.get("allowMultiple")) {
-        let id = column_expr(prop, tz_offset);
-        return sql!(
-            "(SELECT lower(u.name) FROM users u WHERE u.id = CASE WHEN {} ~* '^[0-9a-f]{{8}}-[0-9a-f]{{4}}-[0-9a-f]{{4}}-[0-9a-f]{{4}}-[0-9a-f]{{12}}$' THEN ({})::uuid END)",
-            &id,
-            &id
+        return scalar(
+            Query::table("users")
+                .alias("u")
+                .key([coalesce([col("r.last_editor_id"), col("r.creator_id")])])
+                .select("name", col("u.name").lower()),
         );
     }
+    if prop.type_ == "person" && !js_truthy_opt(prop.options.get("allowMultiple")) {
+        let id = column_expr(prop, tz_offset).try_cast(Type::Uuid);
+        return scalar(Query::table("users").alias("u").key([id]).select("name", col("u.name").lower()));
+    }
     if column_kind(prop) == ColumnKind::List {
-        sql!("{}::text", column_expr(prop, tz_offset))
+        column_expr(prop, tz_offset).cast(Type::Text)
     } else {
         column_expr(prop, tz_offset)
     }
 }
 
-pub fn compile_sorts(props: &[Property], sorts: Option<&Value>, tz_offset: i64) -> Result<Option<Sql>> {
+pub fn compile_sorts(props: &[Property], sorts: Option<&Value>, tz_offset: i64) -> Result<Vec<Order>> {
     let items = sorts.and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[]);
     let mut seen: Vec<&str> = Vec::new();
-    let mut parts: Vec<Sql> = Vec::new();
+    let mut orders: Vec<Order> = Vec::new();
     for sort in items {
         let property_id = sort.get("propertyId").and_then(Value::as_str).unwrap_or("");
         if seen.contains(&property_id) {
@@ -586,18 +632,13 @@ pub fn compile_sorts(props: &[Property], sorts: Option<&Value>, tz_offset: i64) 
         let prop = props.iter().rev().find(|p| p.id == property_id);
         let Some(prop) = prop else { return Err(bad_request(format!("Sort references unknown property {property_id}"))) };
         let expr = sort_expr(prop, tz_offset);
-        parts.push(if sort.get("direction").and_then(Value::as_str) == Some("asc") {
-            sql!("{} ASC NULLS LAST", expr)
+        orders.push(if sort.get("direction").and_then(Value::as_str) == Some("asc") {
+            expr.asc().nulls_last()
         } else {
-            sql!("{} DESC NULLS LAST", expr)
+            expr.desc().nulls_last()
         });
     }
-    let mut parts = parts.into_iter();
-    let Some(mut acc) = parts.next() else { return Ok(None) };
-    for part in parts {
-        acc = sql!("{}, {}", acc, part);
-    }
-    Ok(Some(acc))
+    Ok(orders)
 }
 
 // ---------------------------------------------------------------------------
@@ -662,10 +703,11 @@ fn now_ms() -> f64 {
 /// expressions.
 pub async fn query_rows(page_id: &str, props: &[Property], q: &RowQuery) -> Result<(Vec<RowRecord>, Option<String>)> {
     let filter = compile_filter(props, q.filter.as_ref(), now_ms(), q.tz_offset)?;
-    let order = compile_sorts(props, q.sorts.as_ref(), q.tz_offset)?;
+    let orders = compile_sorts(props, q.sorts.as_ref(), q.tz_offset)?;
     let cursor = decode_cursor(q.cursor.as_deref());
     let limit = q.limit.max(0) as usize;
-    if let Some(order) = order {
+    let take = (q.limit + 1).max(0) as u64;
+    if !orders.is_empty() {
         let offset = match cursor.as_ref().and_then(|c| c.get("o")) {
             Some(Value::Number(n)) => {
                 let o = crate::jsutil::number_value(n);
@@ -677,44 +719,34 @@ pub async fn query_rows(page_id: &str, props: &[Property], q: &RowQuery) -> Resu
             }
             _ => 0.0,
         };
-        let rows = db()
-            .query(sql!(
-                "SELECT {} FROM base_rows r
-                 WHERE r.page_id = {} AND {}
-                 ORDER BY {}, r.position, r.id
-                 LIMIT {} OFFSET {}",
-                row_columns(),
-                page_id,
-                filter,
-                order,
-                q.limit + 1,
-                offset
-            ))
-            .await?;
+        let mut query = Query::table("base_rows")
+            .alias("r")
+            .index("base_rows_order_idx", KeyRange::eq([page_id]))
+            .columns(ROW_COLUMNS);
+        if let Some(filter) = filter {
+            query = query.filter(filter);
+        }
+        for order in orders {
+            query = query.order_by(order);
+        }
+        let skip = if offset.is_finite() && offset <= u64::MAX as f64 { offset as u64 } else { u64::MAX };
+        let rows = db().query(query.order_by(col("r.position").asc()).order_by(col("r.id").asc()).offset(skip).limit(take)).await?;
         let more = rows.len() > limit;
         let records: Vec<RowRecord> = rows.iter().take(limit).map(RowRecord::from_row).collect();
         let next = more.then(|| encode_cursor(&json!({ "o": crate::jsutil::number_json(offset + q.limit as f64) })));
         return Ok((records, next));
     }
-    let after = match cursor.as_ref().map(|c| (c.get("p"), c.get("i"))) {
+    let range = match cursor.as_ref().map(|c| (c.get("p"), c.get("i"))) {
         Some((Some(Value::String(position)), Some(Value::String(id)))) if is_uuid(id) => {
-            sql!("(r.position, r.id) > ({}::text COLLATE \"C\", {}::uuid)", position, id)
+            KeyRange::within([page_id], Bound::excluded([db::text(position), id.as_str().into()]), Bound::Unbounded)
         }
-        _ => sql_true(),
+        _ => KeyRange::eq([page_id]),
     };
-    let rows = db()
-        .query(sql!(
-            "SELECT {} FROM base_rows r
-             WHERE r.page_id = {} AND {} AND {}
-             ORDER BY r.position, r.id
-             LIMIT {}",
-            row_columns(),
-            page_id,
-            filter,
-            after,
-            q.limit + 1
-        ))
-        .await?;
+    let mut query = Query::table("base_rows").alias("r").index("base_rows_order_idx", range).columns(ROW_COLUMNS);
+    if let Some(filter) = filter {
+        query = query.filter(filter);
+    }
+    let rows = db().query(query.limit(take)).await?;
     let more = rows.len() > limit;
     let records: Vec<RowRecord> = rows.iter().take(limit).map(RowRecord::from_row).collect();
     let next = match records.last() {
@@ -741,19 +773,12 @@ impl AllRows {
         if self.done {
             return Ok(None);
         }
-        let condition = match &self.after {
-            Some((position, id)) => sql!("(r.position, r.id) > ({}::text COLLATE \"C\", {}::uuid)", position, id),
-            None => sql_true(),
+        let range = match &self.after {
+            Some((position, id)) => KeyRange::within([self.page_id.as_str()], Bound::excluded([position.as_str(), id.as_str()]), Bound::Unbounded),
+            None => KeyRange::eq([self.page_id.as_str()]),
         };
         let rows = conn
-            .query(sql!(
-                "SELECT {} FROM base_rows r WHERE r.page_id = {} AND {}
-                 ORDER BY r.position, r.id LIMIT {}",
-                row_columns(),
-                &self.page_id,
-                condition,
-                self.batch
-            ))
+            .query(Query::table("base_rows").index("base_rows_order_idx", range).columns(ROW_COLUMNS).limit(self.batch as u64))
             .await?;
         if rows.is_empty() {
             self.done = true;
@@ -791,13 +816,26 @@ pub async fn resolve_pages(user_id: &str, ids: &[String]) -> Result<Map<String, 
     if valid.is_empty() {
         return Ok(pages);
     }
+    let user_groups = Query::table("group_members").alias("gm").index("group_members_user_idx", KeyRange::eq([user_id])).columns(["group_id"]);
+    let can_read = exists(
+        Query::table("space_members")
+            .alias("sm")
+            .index("space_members_space_idx", KeyRange::eq([col("p.space_id")]))
+            .filter(col("sm.user_id").eq(user_id).or(col("sm.group_id").in_list(list_of(user_groups)))),
+    );
     let rows = db()
-        .query(sql!(
-            "SELECT p.id, p.slug_id, p.title, p.icon, s.slug AS space_slug FROM pages p JOIN spaces s ON s.id = p.space_id
-             WHERE p.id = ANY({}::uuid[]) AND p.deleted_at IS NULL AND p.space_id IN {}",
-            array(&valid),
-            readable_space_ids(user_id)
-        ))
+        .query(
+            Query::table("pages")
+                .alias("p")
+                .keys(valid.iter().map(|id| [id.as_str()]))
+                .join(Query::table("spaces").alias("s").key([col("p.space_id")]))
+                .filter(col("p.deleted_at").is_null().and(can_read))
+                .select("id", col("p.id"))
+                .select("slug_id", col("p.slug_id"))
+                .select("title", col("p.title"))
+                .select("icon", col("p.icon"))
+                .select("space_slug", col("s.slug")),
+        )
         .await?;
     for row in &rows {
         pages.insert(

@@ -1,8 +1,8 @@
+import { ColumnDef, Delete, Insert, TableDef, Type, Update, col, hours, now } from "@hoie/database-client";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { connect, doc, startServer, until, type Client, type TestServer } from "./harness";
 import { ISO, errorEntry } from "./harness/logs";
 import {
-  claimSleeping,
   createPage,
   hold,
   insertText,
@@ -11,9 +11,7 @@ import {
   leaseRows,
   sameSessionOn,
   sendSteps,
-  slowClaims,
   storedPage,
-  untilBlocked,
   untilLeading,
   type PageRef,
 } from "./harness/realtime";
@@ -52,7 +50,7 @@ afterAll(async () => {
 
 describe("two copies of the server, one after the other leading realtime", () => {
   test("the copy that started first holds the lease, and renews it", async () => {
-    const [lease, ...others] = await leaseRows(first.sql);
+    const [lease, ...others] = await leaseRows(first.db);
     expect(others).toEqual([]);
     expect(lease).toEqual({ id: 1, holder: expect.stringMatching(UUID), expires_at: expect.any(Date), remaining_ms: expect.any(Number) });
     // A lease runs ten seconds from when it was last renewed, every three seconds.
@@ -63,7 +61,7 @@ describe("two copies of the server, one after the other leading realtime", () =>
     expect(msgs(second)).toContain("server started");
 
     const renewed = await until(async () => {
-      const [now] = await leaseRows(first.sql);
+      const [now] = await leaseRows(first.db);
       return now && now.expires_at.getTime() > lease!.expires_at.getTime() ? now : null;
     }, 6000);
     expect(renewed.holder).toBe(lease!.holder);
@@ -74,15 +72,26 @@ describe("two copies of the server, one after the other leading realtime", () =>
   test("a renewal that fails is logged and tried again; the leader goes on leading while its lease runs", async () => {
     const editor = await connect(owner);
     const failures = () => first.logEntries().filter((e) => e.msg === "claiming the realtime lease failed");
-    await first.sql.unsafe(`CREATE FUNCTION refuse_claim() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'no lease today'; END $$`);
-    await first.sql.unsafe(`CREATE TRIGGER refuse_claim BEFORE INSERT OR UPDATE ON realtime_leader FOR EACH ROW EXECUTE FUNCTION refuse_claim()`);
+    const [before] = await leaseRows(first.db);
+    await first.db.dropTable("realtime_leader");
     try {
       await until(() => failures().length >= 1, 6000, "a renewal to fail");
     } finally {
-      await first.sql.unsafe(`DROP TRIGGER refuse_claim ON realtime_leader`);
-      await first.sql.unsafe(`DROP FUNCTION refuse_claim`);
+      await first.db.createTableIfNotExists(
+        new TableDef("realtime_leader")
+          .column(new ColumnDef("id", Type.Int).default(1))
+          .column(new ColumnDef("holder", Type.Text))
+          .column(new ColumnDef("expires_at", Type.Timestamp))
+          .primaryKey(["id"])
+          .check("realtime_leader_id_check", col("id").eq(1)),
+      );
+      if (before) {
+        await first.db.insert(
+          Insert.into("realtime_leader").set("id", 1).set("holder", before.holder).set("expires_at", before.expires_at).onConflictDoNothing(),
+        );
+      }
     }
-    expect(failures()[0]!.error).toContain("no lease today");
+    expect(failures()[0]!.error).toContain("realtime_leader");
     expect(errorEntry(failures()[0])).toEqual({ t: expect.stringMatching(ISO), level: "error", msg: "claiming the realtime lease failed" });
     // Its lease had seven seconds or more left: nothing changed for its sockets.
     editor.send({ t: "ping" });
@@ -121,7 +130,7 @@ describe("two copies of the server, one after the other leading realtime", () =>
     const invalid = await onSecond.post(`/pages/${page.id}/content`, { content: { type: "paragraph" } });
     expect(invalid.status).toBe(400);
     expect(invalid.body).toEqual({ error: { code: "invalid_input", message: "content must be a doc node" } } as never);
-    expect(await storedPage(first.sql, page.id)).toMatchObject({ doc_version: 0, content: doc("hello") });
+    expect(await storedPage(first.db, page.id)).toMatchObject({ doc_version: 0, content: doc("hello") });
 
     const taken = await owner.post(`/pages/${page.id}/content`, { content: doc("imported") });
     expect(taken.status).toBe(200);
@@ -129,33 +138,33 @@ describe("two copies of the server, one after the other leading realtime", () =>
   });
 
   test("a leader told to stop saves what it holds, gives up the lease, and the other copy takes over within about a second", async () => {
-    const [before] = await leaseRows(first.sql);
+    const [before] = await leaseRows(first.db);
     const editor = await connect(owner);
     await join(editor, page.id, 1, "a");
     expect((await sendSteps(editor, page.id, 1, [insertText(9, "!")])).version).toBe(2);
 
-    // The page's row is held, so the leader's last save has to wait. Until it is through, the lease is not given up.
-    const unlock = await hold(first.sql, `SELECT id FROM pages WHERE id = '${page.id}' FOR UPDATE`);
+    // The database's write lock is held, so the leader's last save has to wait. Until it is through, the lease is not given up.
+    const unlock = await hold(first.db);
     let exitCode: number;
     try {
       const stopping = first.stop("SIGTERM");
       expect(await editor.closed).toEqual({ code: 1001, reason: "server shutting down" });
-      await untilBlocked(first.sql);
+      await Bun.sleep(250);
       // The stopping copy takes no new sockets, and the other does not lead yet.
       expect(await leads(owner)).toBe(false);
       expect(await leads(onSecond)).toBe(false);
-      expect((await leaseRows(first.sql)).map((row) => row.holder)).toEqual([before!.holder]);
-      expect((await storedPage(first.sql, page.id))!.doc_version).toBe(1);
+      expect((await leaseRows(first.db)).map((row) => row.holder)).toEqual([before!.holder]);
+      expect((await storedPage(first.db, page.id))!.doc_version).toBe(1);
       await unlock();
       exitCode = await stopping;
     } finally {
       await unlock();
     }
     expect(exitCode).toBe(0);
-    expect(await storedPage(first.sql, page.id)).toMatchObject({ doc_version: 2, content: doc("imported!") });
+    expect(await storedPage(first.db, page.id)).toMatchObject({ doc_version: 2, content: doc("imported!") });
 
     expect(await untilLeading(onSecond, 4000)).toBeLessThan(3000);
-    const [after, ...others] = await leaseRows(second.sql);
+    const [after, ...others] = await leaseRows(second.db);
     expect(others).toEqual([]);
     expect(after!.holder).toMatch(UUID);
     expect(after!.holder).not.toBe(before!.holder);
@@ -175,7 +184,7 @@ describe("two copies of the server, one after the other leading realtime", () =>
   test("a leader whose lease is taken closes its sockets with 1013, and leads again once the lease is free", async () => {
     const editor = await connect(onSecond);
     await join(editor, page.id, 4);
-    await second.sql`UPDATE realtime_leader SET holder = 'someone else', expires_at = now() + interval '1 hour'`;
+    await second.db.update(Update.table("realtime_leader").set("holder", "someone else").set("expires_at", now().add(hours(1))));
     // The editor sends nothing: it is turned away at the next renewal, not at its next message.
     const closed = await Promise.race([editor.closed, Bun.sleep(6000).then(() => "still open")]);
     expect(closed).toEqual({ code: 1013, reason: "not the realtime leader" });
@@ -187,9 +196,9 @@ describe("two copies of the server, one after the other leading realtime", () =>
       { t: expect.any(String), level: "info", msg: "no longer leading realtime" },
     ]);
     // The row is left alone while someone else holds it.
-    expect((await leaseRows(second.sql)).map((row) => row.holder)).toEqual(["someone else"]);
+    expect((await leaseRows(second.db)).map((row) => row.holder)).toEqual(["someone else"]);
 
-    await second.sql`DELETE FROM realtime_leader`;
+    await second.db.delete(Delete.from("realtime_leader"));
     expect(await untilLeading(onSecond, 4000)).toBeLessThan(3000);
     expect(msgs(second).filter((m) => m === "leading realtime")).toHaveLength(2);
   }, 20_000);
@@ -198,30 +207,33 @@ describe("two copies of the server, one after the other leading realtime", () =>
     third = await startServer({ keepDatabase: true });
     const onThird = sameSessionOn(third, owner);
     expect(await leads(onThird)).toBe(false);
-    const [lease] = await leaseRows(second.sql);
+    const [lease] = await leaseRows(second.db);
     await second.stop("SIGKILL");
     // Nobody gave the lease up: it runs for what is left of its ten seconds.
-    expect((await leaseRows(third.sql)).map((row) => row.holder)).toEqual([lease!.holder]);
+    expect((await leaseRows(third.db)).map((row) => row.holder)).toEqual([lease!.holder]);
     expect(await leads(onThird)).toBe(false);
     const took = await untilLeading(onThird, 14_000);
     expect(took).toBeGreaterThan(4000);
     expect(took).toBeLessThan(12_500);
-    const [after] = await leaseRows(third.sql);
+    const [after] = await leaseRows(third.db);
     expect(after!.holder).not.toBe(lease!.holder);
     // It took the lease when the old one had expired, not before.
     expect(after!.expires_at.getTime() - lease!.expires_at.getTime()).toBeGreaterThan(9000);
-    expect(await storedPage(third.sql, page.id)).toMatchObject({ doc_version: 4, content: doc("on the second copy") });
+    expect(await storedPage(third.db, page.id)).toMatchObject({ doc_version: 4, content: doc("on the second copy") });
   }, 30_000);
 
   test("a renewal still running when the leader stops does not bring the lease back", async () => {
-    const restore = await slowClaims(third!.sql, 1);
+    // Hold the database write lock long enough for the leader's 3-second renewal to start and block on it.
+    const unlock = await hold(third!.db);
     try {
-      await until(() => claimSleeping(third!.sql), 6000, "a renewal to start");
-      expect(await third!.stop("SIGTERM")).toBe(0);
-      await until(async () => !(await claimSleeping(third!.sql)), 5000, "the renewal to end");
-      expect(await leaseRows(third!.sql)).toEqual([]);
+      await Bun.sleep(3500);
+      const stopping = third!.stop("SIGTERM");
+      await Bun.sleep(250);
+      await unlock();
+      expect(await stopping).toBe(0);
+      expect(await leaseRows(third!.db)).toEqual([]);
     } finally {
-      await restore();
+      await unlock();
     }
   }, 20_000);
 });

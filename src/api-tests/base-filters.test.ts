@@ -1,3 +1,4 @@
+import { Update, json, type JsonValue } from "@hoie/database-client";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { startServer, type Client, type TestServer } from "./harness";
 import { addProperty, addRow, and, createBase, emptyBase, expectError, expectInvalid, ok, or, queryRows } from "./harness/base-fixtures";
@@ -106,7 +107,7 @@ const buildMain = async (owner: Client, spaceId: string, ids: Record<string, str
  *   r6   null         null     null       null            null
  *   r7   (nothing)    ".5"     " TRUE "   (nothing)       (nothing)
  */
-const buildOdd = async (owner: Client, spaceId: string, sql: TestServer["sql"]): Promise<Fixture> => {
+const buildOdd = async (owner: Client, spaceId: string, db: TestServer["db"]): Promise<Fixture> => {
   const base = await createBase(owner, spaceId, { title: "Odd cells" });
   await emptyBase(owner, base.id);
   const p: Record<string, string> = { title: base.properties[0]!.id };
@@ -125,7 +126,7 @@ const buildOdd = async (owner: Client, spaceId: string, sql: TestServer["sql"]):
   for (const [label, cells] of Object.entries(rows)) {
     const row = await addRow(owner, base.id, { [p.title!]: label });
     const stored = { [p.title!]: label, ...Object.fromEntries(Object.entries(cells).map(([key, value]) => [p[key]!, value])) };
-    await sql`UPDATE base_rows SET cells = ${stored}::jsonb WHERE id = ${row.id}`;
+    await db.update(Update.table("base_rows").key([row.id]).set("cells", json(stored as JsonValue)));
   }
   return { baseId: base.id, props: p };
 };
@@ -142,7 +143,7 @@ beforeAll(async () => {
     pg2: ok(await owner.post("/pages", { spaceId, title: "Two" })).page.id,
   };
   main = await buildMain(owner, spaceId, ids);
-  odd = await buildOdd(owner, spaceId, t.sql);
+  odd = await buildOdd(owner, spaceId, t.db);
 });
 
 afterAll(async () => {
@@ -715,9 +716,22 @@ describe("created time, last edited time and last edited by", () => {
     for (const label of ["1", "2", "3"]) rows.push(await addRow(owner, base.id, { [p.title!]: label }));
     // Row 1: created by u1 on 10 January, last edited by u2 on 11 January. Row 2: created by u2 on 10 February at
     // 03:00 UTC and never edited by anyone else. Row 3: created just now; its creator and editor are gone.
-    await t.sql`UPDATE base_rows SET created_at = '2026-01-10T12:00:00Z', updated_at = '2026-01-11T12:00:00Z', last_editor_id = ${ids.u2!} WHERE id = ${rows[0]!.id}`;
-    await t.sql`UPDATE base_rows SET created_at = '2026-02-10T03:00:00Z', updated_at = '2026-02-10T03:00:00Z', creator_id = ${ids.u2!}, last_editor_id = NULL WHERE id = ${rows[1]!.id}`;
-    await t.sql`UPDATE base_rows SET creator_id = NULL, last_editor_id = NULL WHERE id = ${rows[2]!.id}`;
+    await t.db.update(
+      Update.table("base_rows")
+        .key([rows[0]!.id])
+        .set("created_at", new Date("2026-01-10T12:00:00Z"))
+        .set("updated_at", new Date("2026-01-11T12:00:00Z"))
+        .set("last_editor_id", ids.u2!),
+    );
+    await t.db.update(
+      Update.table("base_rows")
+        .key([rows[1]!.id])
+        .set("created_at", new Date("2026-02-10T03:00:00Z"))
+        .set("updated_at", new Date("2026-02-10T03:00:00Z"))
+        .set("creator_id", ids.u2!)
+        .set("last_editor_id", null),
+    );
+    await t.db.update(Update.table("base_rows").key([rows[2]!.id]).set("creator_id", null).set("last_editor_id", null));
     fixture = { baseId: base.id, props: p };
   });
 

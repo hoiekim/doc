@@ -1,4 +1,4 @@
-import { SQL } from "bun";
+import { Client as DbClient, Query, Timestamp, Uuid } from "@hoie/database-client";
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -11,34 +11,44 @@ const repoRoot = path.resolve(import.meta.dir, "..", "..", "..");
 /** The built server (`cargo build --release -p doc-server`). */
 const serverBinary = process.env.API_TEST_BINARY ?? path.join(repoRoot, "target", "release", "doc-server");
 
-export const databaseUrl = process.env.TEST_DATABASE_URL ?? "postgres:///doc_test?host=/tmp";
+export const databaseUrl = process.env.TEST_DATABASE_URL ?? "database://doc:doc@127.0.0.1:5454";
 
-/**
- * Bun.SQL does not understand libpq's `?host=/socket/dir` form, so it is
- * translated into an explicit socket path.
- */
-const connectionOptions = (url: string): SQL.Options => {
-  const parsed = new URL(url);
-  const host = parsed.searchParams.get("host");
-  if (host?.startsWith("/")) {
-    const port = parsed.port || "5432";
-    parsed.searchParams.delete("host");
-    const username = parsed.username || encodeURIComponent(process.env.USER ?? "postgres");
-    const auth = parsed.password ? `${username}:${parsed.password}` : username;
-    const query = parsed.searchParams.size ? `?${parsed.searchParams}` : "";
-    return {
-      url: `${parsed.protocol}//${auth}@localhost:${port}${parsed.pathname}${query}`,
-      path: `${host.replace(/\/+$/, "")}/.s.PGSQL.${port}`,
-      max: 3,
-    };
-  }
-  return { url, max: 3 };
+let db: DbClient | null = null;
+
+/** The suite's own client on the test database, for arranging and inspecting state. */
+export const database = (): DbClient => (db ??= DbClient.lazy(databaseUrl));
+
+/** A value read from the database as tests compare it: uuids as their text, timestamps as `Date`s. */
+export const plain = (value: unknown): any => {
+  if (value instanceof Uuid) return String(value);
+  if (value instanceof Timestamp) return value.toDate();
+  if (Array.isArray(value)) return value.map(plain);
+  return value;
 };
 
-let db: SQL | null = null;
+/** The rows a query returns, as plain objects (see {@link plain}). */
+export const select = async (query: Query, client: DbClient = database()): Promise<Record<string, any>[]> =>
+  (await client.query(query)).objects().map((row) => Object.fromEntries(Object.entries(row).map(([k, v]) => [k, plain(v)])));
 
-/** The suite's own connection to the test database, for arranging and inspecting state. */
-export const sql = (): SQL => (db ??= new SQL(connectionOptions(databaseUrl)));
+/** The first row a query returns as a plain object, or `undefined`. */
+export const selectOne = async (query: Query, client: DbClient = database()): Promise<Record<string, any> | undefined> =>
+  (await select(query.limit(1), client))[0];
+
+/**
+ * Empties the test database: drops every table, each after the tables whose
+ * foreign keys point at it. The server creates them again when it starts.
+ */
+export const resetDatabase = async (): Promise<void> => {
+  const client = database();
+  let tables = await client.describe();
+  while (tables.length) {
+    const pointedAt = new Set(tables.flatMap((t) => t.foreignKeys.filter((fk) => fk.refTable !== t.name).map((fk) => fk.refTable)));
+    const leaves = tables.filter((t) => !pointedAt.has(t.name));
+    if (!leaves.length) throw new Error(`cannot order the tables for dropping: ${tables.map((t) => t.name).join(", ")}`);
+    for (const t of leaves) await client.dropTable(t.name);
+    tables = tables.filter((t) => !leaves.includes(t));
+  }
+};
 
 /** Files of the built web app the servers serve outside `/api`. */
 export const STATIC_FILES: Record<string, string> = {
@@ -117,8 +127,8 @@ export interface TestServer {
   /** `http://localhost:<port>` */
   base: string;
   port: number;
-  /** The suite's connection to the server's database. */
-  sql: SQL;
+  /** The suite's client on the server's database. */
+  db: DbClient;
   smtp: FakeSmtp;
   /** Mail the server delivered, in order. */
   outbox: ReceivedMail[];
@@ -168,8 +178,8 @@ const collect = async (stream: ReadableStream<Uint8Array> | null | undefined, in
 };
 
 /**
- * Starts the server under test as its own process on an empty database (the
- * `public` schema is recreated; the server migrates it on start) and waits for
+ * Starts the server under test as its own process on an empty database (every
+ * table is dropped; the server creates them on start) and waits for
  * it to answer. Mail goes to a fake SMTP server; uploads to a temporary
  * directory; `APP_URL` is `http://doc.test`; client addresses come from
  * `X-Forwarded-For`.
@@ -179,10 +189,8 @@ export const startServer = async (options: StartOptions = {}): Promise<TestServe
     throw new Error("src/api-tests/harness/preload.ts is not loaded, so contract violations would go unnoticed: run bun test from the repository root, where bunfig.toml loads it");
   }
   const prepared = await prepare();
-  const connection = sql();
-  if (!options.keepDatabase) {
-    await connection.unsafe("DROP SCHEMA IF EXISTS public CASCADE; CREATE SCHEMA public;");
-  }
+  const connection = database();
+  if (!options.keepDatabase) await resetDatabase();
   const smtp = options.smtp ?? (await startFakeSmtp());
   const storageDir = mkdtempSync(path.join(tmpdir(), "doc-api-storage-"));
   const port = freePort();
@@ -230,7 +238,7 @@ export const startServer = async (options: StartOptions = {}): Promise<TestServe
   const server: TestServer = {
     base,
     port,
-    sql: connection,
+    db: connection,
     smtp,
     outbox: smtp.outbox,
     storageDir,

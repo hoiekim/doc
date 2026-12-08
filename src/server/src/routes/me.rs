@@ -2,18 +2,19 @@
 
 use std::sync::OnceLock;
 
+use hoie_database_client::{call, col, now, old, Func, KeyRange, Query, Update, Value as DbValue};
 use regex::Regex;
 use serde_json::{json, Map, Value};
 
 use crate::config::config;
-use crate::db::db;
+use crate::db::{db, json as db_json, opt_text, text};
 use crate::files::{remove_image, save_image};
+use crate::handler;
 use crate::http::{bad_request, conflict, form_file, get, http_error, post, read_form, read_json, AppError, Ctx, Reply, Result, Route};
 use crate::permissions::is_workspace_admin;
 use crate::spaces::{email_domains, get_workspace};
 use crate::users::{find_user_by_id, to_own_user, verify_password};
 use crate::validate::{input, max, normalize_email, StringRule, EMAIL_RULE, NAME_RULE};
-use crate::{handler, sql};
 
 const BOOLEAN_PREFERENCES: &[&str] =
     &["fullPageWidth", "editorToolbar", "notifyPageUpdates", "notifyPageMentions", "notifyCommentMentions", "notifyComments"];
@@ -111,7 +112,7 @@ async fn update(ctx: &mut Ctx) -> Result<Reply> {
     if let Some(given) = &email_input {
         let normalized = normalize_email(given)?;
         if normalized != user.email.to_lowercase() {
-            let row = db().first(sql!("SELECT password_hash FROM users WHERE id = {}", &user.id)).await?;
+            let row = db().first(Query::table("users").key([&user.id]).columns(["password_hash"])).await?;
             let password_hash = row.and_then(|r| r.opt_str("password_hash")).filter(|h| !h.is_empty());
             // Someone single sign-on created has no password to confirm the change
             // with; while it is on, the session the provider started stands in.
@@ -131,7 +132,14 @@ async fn update(ctx: &mut Ctx) -> Result<Reply> {
             if !domains.is_empty() && !is_workspace_admin(&user) && !domains.iter().any(|d| d == domain) {
                 return Err(bad_request(format!("Only {} addresses are allowed in this workspace", domains.join(", "))));
             }
-            let taken = db().first(sql!("SELECT 1 AS taken FROM users WHERE lower(email) = {} AND id <> {}", &normalized, &user.id)).await?;
+            let taken = db()
+                .first(
+                    Query::table("users")
+                        .index("users_email_key", KeyRange::eq([text(&normalized)]))
+                        .filter(col("id").ne(&user.id))
+                        .columns(["id"]),
+                )
+                .await?;
             if taken.is_some() {
                 return Err(conflict("email_taken", "That email is already in use"));
             }
@@ -139,26 +147,23 @@ async fn update(ctx: &mut Ctx) -> Result<Reply> {
         email = Some(normalized);
     }
 
-    db().execute(sql!(
-        "UPDATE users SET
-           name = COALESCE({}, name),
-           email = COALESCE({}, email),
-           locale = CASE WHEN {} THEN {} ELSE locale END,
-           timezone = CASE WHEN {} THEN {} ELSE timezone END,
-           preferences = CASE WHEN {} THEN jsonb_strip_nulls(preferences || {}::jsonb) ELSE preferences END,
-           updated_at = now()
-         WHERE id = {}",
-        name,
-        email,
-        locale.is_given(),
-        locale.into_option(),
-        timezone.is_given(),
-        timezone.into_option(),
-        preferences.is_some(),
-        Value::Object(preferences.unwrap_or_default()),
-        &user.id
-    ))
-    .await?;
+    let mut u = Update::table("users").key([&user.id]).set("updated_at", now());
+    if let Some(name) = name {
+        u = u.set("name", text(&name));
+    }
+    if let Some(email) = email {
+        u = u.set("email", text(&email));
+    }
+    if locale.is_given() {
+        u = u.set("locale", opt_text(locale.into_option().as_deref()));
+    }
+    if timezone.is_given() {
+        u = u.set("timezone", opt_text(timezone.into_option().as_deref()));
+    }
+    if let Some(preferences) = preferences {
+        u = u.set("preferences", call(Func::JsonStripNulls, [col("preferences").json_merge(db_json(&Value::Object(preferences)))]));
+    }
+    db().update(u).await?;
     own_user_reply(&user.id).await
 }
 
@@ -167,20 +172,22 @@ async fn avatar(ctx: &mut Ctx) -> Result<Reply> {
     let user_id = ctx.user().id.clone();
     let name = save_image(&form_file(&form, "file")?, "avatar", &user_id, None).await?;
     let previous = db()
-        .first(sql!(
-            "UPDATE users u SET avatar = {}, updated_at = now() FROM users old
-             WHERE u.id = {} AND old.id = u.id RETURNING old.avatar",
-            &name,
-            &user_id
-        ))
-        .await?;
+        .update(
+            Update::table("users")
+                .key([&user_id])
+                .set("avatar", text(&name))
+                .set("updated_at", now())
+                .returning_expr("avatar", old("avatar")),
+        )
+        .await?
+        .first();
     remove_image(previous.and_then(|r| r.opt_str("avatar")).as_deref()).await?;
     own_user_reply(&user_id).await
 }
 
 async fn remove_avatar(ctx: &mut Ctx) -> Result<Reply> {
     let user = ctx.user().clone();
-    db().execute(sql!("UPDATE users SET avatar = NULL, updated_at = now() WHERE id = {}", &user.id)).await?;
+    db().update(Update::table("users").key([&user.id]).set("avatar", DbValue::Null).set("updated_at", now())).await?;
     remove_image(user.avatar.as_deref()).await?;
     own_user_reply(&user.id).await
 }

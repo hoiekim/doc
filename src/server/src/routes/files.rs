@@ -1,12 +1,14 @@
 //! `/files/*` and `/images/:name`: uploading and serving files and images.
 
+use hoie_database_client::{col, now, old, Insert, Query, Update};
 use http_body::Body as _;
 use serde_json::json;
 
 use crate::common::ids::{is_uuid, uuid};
 use crate::config::config;
-use crate::db::db;
+use crate::db::{self, db};
 use crate::files::{is_image_name, mime_for, serve_object, ServeOptions};
+use crate::handler;
 use crate::http::{bad_request, declared_length, http_error, not_found, post, public_get, unauthorized, AppError, Ctx, Reply, Result, Route};
 use crate::jsutil::{encode_uri_component, js_trim};
 use crate::pages::{require_page, PageOptions};
@@ -14,7 +16,6 @@ use crate::permissions::space_role;
 use crate::shares::share_allows_page;
 use crate::storage::{self, file_storage_key, safe_file_name, PutError};
 use crate::validate::{max, Input};
-use crate::{handler, sql};
 
 fn file_url(id: &str, name: &str) -> String {
     format!("/api/files/{id}/{}", encode_uri_component(name))
@@ -60,12 +61,12 @@ async fn upload(ctx: &mut Ctx) -> Result<Reply> {
             return Err(not_found("File"));
         }
         let existing = db()
-            .first(sql!(
-                "SELECT id, name, storage_key FROM files
-                 WHERE id = {} AND purpose = 'page' AND space_id = {}",
-                &replace_id,
-                &space_id
-            ))
+            .first(
+                Query::table("files")
+                    .key([replace_id.as_str()])
+                    .filter(col("purpose").eq("page").and(col("space_id").eq(space_id.as_str())))
+                    .columns(["id", "name", "storage_key"]),
+            )
             .await?;
         let Some(existing) = existing else { return Err(not_found("File")) };
         let (id, name) = (existing.str("id"), existing.str("name"));
@@ -73,22 +74,21 @@ async fn upload(ctx: &mut Ctx) -> Result<Reply> {
         // Write beside the old object so a failed upload leaves the file intact.
         let key = file_storage_key(&uuid(), &name);
         let size = store(ctx, &key, limit).await?;
-        // The locked read returns the key current at swap time, so concurrent
+        // `old("storage_key")` returns the key current at swap time, so concurrent
         // replacements each remove the object they superseded.
         let swapped = db()
-            .query(sql!(
-                "UPDATE files f SET size = {}, mime = {}, storage_key = {}, updated_at = now()
-                 FROM (SELECT id, storage_key FROM files WHERE id = {} FOR UPDATE) prev
-                 WHERE f.id = prev.id
-                 RETURNING prev.storage_key AS old_key",
-                size,
-                &mime,
-                &key,
-                &id
-            ))
+            .update(
+                Update::table("files")
+                    .key([id.as_str()])
+                    .set("size", size as i64)
+                    .set("mime", db::text(&mime))
+                    .set("storage_key", db::text(&key))
+                    .set("updated_at", now())
+                    .returning_expr("old_key", old("storage_key")),
+            )
             .await;
         let swapped = match swapped {
-            Ok(rows) => rows,
+            Ok(written) => written,
             Err(error) => {
                 let _ = storage::remove(&key).await;
                 return Err(error.into());
@@ -108,18 +108,18 @@ async fn upload(ctx: &mut Ctx) -> Result<Reply> {
     let key = file_storage_key(&id, &name);
     let size = store(ctx, &key, limit).await?;
     let inserted = db()
-        .execute(sql!(
-            "INSERT INTO files (id, purpose, page_id, space_id, uploader_id, name, mime, size, storage_key)
-             VALUES ({}, 'page', {}, {}, {}, {}, {}, {}, {})",
-            &id,
-            &access.id(),
-            &space_id,
-            &user.id,
-            &name,
-            &mime,
-            size,
-            &key
-        ))
+        .insert(
+            Insert::into("files")
+                .set("id", id.as_str())
+                .set("purpose", "page")
+                .set("page_id", access.id())
+                .set("space_id", space_id.as_str())
+                .set("uploader_id", user.id.as_str())
+                .set("name", db::text(&name))
+                .set("mime", db::text(&mime))
+                .set("size", size as i64)
+                .set("storage_key", db::text(&key)),
+        )
         .await;
     if let Err(error) = inserted {
         let _ = storage::remove(&key).await;
@@ -134,11 +134,12 @@ async fn download(ctx: &mut Ctx) -> Result<Reply> {
         return Err(not_found("File"));
     }
     let file = db()
-        .first(sql!(
-            "SELECT id, page_id, space_id, name, mime, size, storage_key, updated_at FROM files
-             WHERE id = {} AND purpose = 'page'",
-            &id
-        ))
+        .first(
+            Query::table("files")
+                .key([id.as_str()])
+                .filter(col("purpose").eq("page"))
+                .columns(["id", "page_id", "space_id", "name", "mime", "size", "storage_key", "updated_at"]),
+        )
         .await?;
     let Some(file) = file else { return Err(not_found("File")) };
     match ctx.query_param("share").filter(|key| !key.is_empty()) {

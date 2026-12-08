@@ -1,7 +1,8 @@
+import { Query, Update, col } from "@hoie/database-client";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { existsSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import path from "node:path";
-import { startServer, type Client, type TestServer } from "./harness";
+import { selectOne, startServer, type Client, type TestServer } from "./harness";
 import { apiError } from "./harness/errors";
 
 /**
@@ -50,11 +51,12 @@ const fetchImage = async (name: string, init: RequestInit = {}, client: Client =
   return { status: res.status, headers: res.headers, bytes };
 };
 
-const imageRow = async (name: string) => {
-  const [row] = await t.sql`
-    SELECT purpose, page_id, space_id, uploader_id, name, mime, size::int AS size, storage_key FROM files WHERE name = ${name}`;
-  return row ?? null;
-};
+const imageRow = async (name: string): Promise<any> =>
+  (await selectOne(
+    Query.table("files")
+      .filter(col("name").eq(name))
+      .columns(["purpose", "page_id", "space_id", "uploader_id", "name", "mime", "size", "storage_key"]),
+  )) ?? null;
 
 beforeAll(async () => {
   t = await startServer();
@@ -394,13 +396,13 @@ describe("GET /images/:name", () => {
 
   test("the type comes from the extension in the name", async () => {
     // The stored row plays no part: an object put under another extension is served as that type.
-    const [row] = await t.sql`SELECT mime FROM files WHERE name = ${png}`;
+    const row = (await selectOne(Query.table("files").filter(col("name").eq(png)).columns(["mime"])))!;
     expect(row.mime).toBe("image/png");
-    await t.sql`UPDATE files SET mime = 'image/gif' WHERE name = ${png}`;
+    await t.db.update(Update.table("files").filter(col("name").eq(png)).set("mime", "image/gif"));
     try {
       expect((await fetchImage(png)).headers.get("content-type")).toBe("image/png");
     } finally {
-      await t.sql`UPDATE files SET mime = 'image/png' WHERE name = ${png}`;
+      await t.db.update(Update.table("files").filter(col("name").eq(png)).set("mime", "image/png"));
     }
   });
 

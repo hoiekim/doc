@@ -1,7 +1,8 @@
+import { Query, Update, col, count, days, minutes, now } from "@hoie/database-client";
 import { afterAll, describe, expect, test } from "bun:test";
 import { existsSync } from "node:fs";
 import path from "node:path";
-import { startServer, until, type TestServer } from "./harness";
+import { select, selectOne, startServer, until, type TestServer } from "./harness";
 import { createPage, createSpace, data } from "./harness/spaces-pages";
 
 /**
@@ -23,11 +24,11 @@ describe.skipIf(process.env.API_TEST_SKIP_SLOW === "1")("trash retention", () =>
       servers.push(first);
       const { owner } = await first.setupOwner();
       const space = await createSpace(owner, "Retention", "retention");
-      const trashedDaysAgo = async (title: string, days: number) => {
+      const trashedDaysAgo = async (title: string, ageDays: number) => {
         const page = await createPage(owner, { spaceId: space.id, title });
         const file = data(await owner.uploadFile(new File([title], "file.txt", { type: "text/plain" }), page.id));
         data(await owner.post(`/pages/${page.id}/delete`));
-        await first.sql`UPDATE pages SET deleted_at = now() - make_interval(days => ${days}, mins => 5) WHERE id = ${page.id}`;
+        await first.db.update(Update.table("pages").key([page.id]).set("deleted_at", now().sub(days(ageDays).add(minutes(5)))));
         return { page, file };
       };
       const old = await createPage(owner, { spaceId: space.id, title: "31 days" });
@@ -36,15 +37,16 @@ describe.skipIf(process.env.API_TEST_SKIP_SLOW === "1")("trash retention", () =>
       const oldFile = data(await owner.uploadFile(new File(["old"], "old.txt", { type: "text/plain" }), oldChild.id));
       data(await owner.post(`/pages/${lateChild.id}/delete`));
       data(await owner.post(`/pages/${old.id}/delete`));
-      await first.sql`UPDATE pages SET deleted_at = now() - interval '31 days' WHERE id IN (${old.id}, ${oldChild.id})`;
-      await first.sql`UPDATE pages SET deleted_at = now() - interval '1 day' WHERE id = ${lateChild.id}`;
+      await first.db.update(Update.rows(Query.table("pages").keys([[old.id], [oldChild.id]])).set("deleted_at", now().sub(days(31))));
+      await first.db.update(Update.table("pages").key([lateChild.id]).set("deleted_at", now().sub(days(1))));
       const d29 = await trashedDaysAgo("29 days", 29);
       const d8 = await trashedDaysAgo("8 days", 8);
       const d6 = await trashedDaysAgo("6 days", 6);
       const live = await createPage(owner, { spaceId: space.id, title: "Never trashed" });
       const liveOld = await createPage(owner, { spaceId: space.id, title: "Old but never trashed" });
-      await first.sql`UPDATE pages SET created_at = now() - interval '400 days', updated_at = now() - interval '400 days' WHERE id = ${liveOld.id}`;
-      const remaining = async () => (await first.sql`SELECT title FROM pages WHERE space_id = ${space.id} ORDER BY title`).map((r: any) => r.title);
+      await first.db.update(Update.table("pages").key([liveOld.id]).set("created_at", now().sub(days(400))).set("updated_at", now().sub(days(400))));
+      const remaining = async () =>
+        (await select(Query.table("pages").filter(col("space_id").eq(space.id)).orderBy(col("title")).columns(["title"]), first.db)).map((r) => r.title);
       const onDisk = (file: any) => existsSync(path.join(first.storageDir, "files", file.id, file.name));
       expect(await remaining()).toHaveLength(8);
 
@@ -57,7 +59,7 @@ describe.skipIf(process.env.API_TEST_SKIP_SLOW === "1")("trash retention", () =>
       expect(await remaining()).toEqual(["29 days", "6 days", "8 days", "Never trashed", "Old but never trashed"]);
       // What is under a purged page goes with it, however recently it was trashed itself; so do the files.
       expect(onDisk(oldFile)).toBe(false);
-      const [{ files }] = await first.sql`SELECT count(*)::int AS files FROM files WHERE id = ${oldFile.id}`;
+      const files = (await selectOne(Query.table("files").key([oldFile.id]).select("files", count()), first.db))!.files;
       expect(files).toBe(0);
       expect([onDisk(d29.file), onDisk(d8.file), onDisk(d6.file)]).toEqual([true, true, true]);
       expect(data(await owner.get(`/spaces/${space.id}/trash`)).map((p: any) => p.title).sort()).toEqual(["29 days", "6 days", "8 days"]);
