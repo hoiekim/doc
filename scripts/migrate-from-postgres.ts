@@ -289,6 +289,15 @@ interface TableSpec {
     idCol: string;
     refCol: string;
   };
+  /**
+   * Keyset-paginate reads from Postgres by UUID primary key so large tables
+   * (e.g. `pages`, `page_versions`) never buffer all rows in memory at once.
+   */
+  paginate?: {
+    idCol: string;
+    pageSize: number;
+    batchSize: number;
+  };
 }
 
 function tsExpr(colName: string): string {
@@ -485,6 +494,7 @@ const TABLE_SPECS: readonly TableSpec[] = [
     ],
     selectSql: `SELECT id::text AS id, slug_id, space_id::text AS space_id, parent_id::text AS parent_id, position, title, icon, cover, content::text AS content, text_content, doc_version, creator_id::text AS creator_id, last_editor_id::text AS last_editor_id, contributor_ids, ${tsExpr("created_at")}, ${tsExpr("updated_at")}, ${tsExpr("deleted_at")}, deleted_by::text AS deleted_by, is_base FROM pages`,
     selfRef: { idCol: "id", refCol: "parent_id" },
+    paginate: { idCol: "id", pageSize: 200, batchSize: 25 },
     mapRow: (r) => [
       toUuid(r.id),
       String(r.slug_id),
@@ -511,6 +521,7 @@ const TABLE_SPECS: readonly TableSpec[] = [
     name: "page_versions",
     columns: ["id", "page_id", "title", "icon", "content", "editor_id", "contributor_ids", "created_at"],
     selectSql: `SELECT id::text AS id, page_id::text AS page_id, title, icon, content::text AS content, editor_id::text AS editor_id, contributor_ids, ${tsExpr("created_at")} FROM page_versions`,
+    paginate: { idCol: "id", pageSize: 100, batchSize: 10 },
     mapRow: (r) => [
       toUuid(r.id),
       toUuid(r.page_id),
@@ -540,6 +551,7 @@ const TABLE_SPECS: readonly TableSpec[] = [
     ],
     selectSql: `SELECT id::text AS id, page_id::text AS page_id, parent_id::text AS parent_id, author_id::text AS author_id, body::text AS body, quote, anchored, ${tsExpr("created_at")}, ${tsExpr("updated_at")}, ${tsExpr("edited_at")}, ${tsExpr("resolved_at")}, resolved_by::text AS resolved_by FROM comments`,
     selfRef: { idCol: "id", refCol: "parent_id" },
+    paginate: { idCol: "id", pageSize: 200, batchSize: 25 },
     mapRow: (r) => [
       toUuid(r.id),
       toUuid(r.page_id),
@@ -571,6 +583,7 @@ const TABLE_SPECS: readonly TableSpec[] = [
       "updated_at",
     ],
     selectSql: `SELECT id::text AS id, purpose, page_id::text AS page_id, space_id::text AS space_id, uploader_id::text AS uploader_id, name, mime, size, storage_key, ${tsExpr("created_at")}, ${tsExpr("updated_at")} FROM files`,
+    paginate: { idCol: "id", pageSize: 200, batchSize: 50 },
     mapRow: (r) => [
       toUuid(r.id),
       String(r.purpose),
@@ -652,6 +665,7 @@ const TABLE_SPECS: readonly TableSpec[] = [
     name: "notifications",
     columns: ["id", "user_id", "kind", "actor_id", "page_id", "comment_id", "data", "created_at", "read_at", "emailed_at"],
     selectSql: `SELECT id::text AS id, user_id::text AS user_id, kind, actor_id::text AS actor_id, page_id::text AS page_id, comment_id::text AS comment_id, data::text AS data, ${tsExpr("created_at")}, ${tsExpr("read_at")}, ${tsExpr("emailed_at")} FROM notifications`,
+    paginate: { idCol: "id", pageSize: 200, batchSize: 50 },
     mapRow: (r) => [
       toUuid(r.id),
       toUuid(r.user_id),
@@ -685,6 +699,7 @@ const TABLE_SPECS: readonly TableSpec[] = [
     name: "base_rows",
     columns: ["id", "page_id", "cells", "position", "creator_id", "last_editor_id", "created_at", "updated_at"],
     selectSql: `SELECT id::text AS id, page_id::text AS page_id, cells::text AS cells, position, creator_id::text AS creator_id, last_editor_id::text AS last_editor_id, ${tsExpr("created_at")}, ${tsExpr("updated_at")} FROM base_rows`,
+    paginate: { idCol: "id", pageSize: 200, batchSize: 25 },
     mapRow: (r) => [
       toUuid(r.id),
       toUuid(r.page_id),
@@ -724,15 +739,18 @@ export interface PgQuerySource {
   unsafe(query: string): Promise<unknown>;
 }
 
-async function copyTable(pg: PgQuerySource, target: Db, spec: TableSpec): Promise<{ read: number; inserted: number }> {
-  const rows = (await pg.unsafe(spec.selectSql)) as PgRow[];
-  const selfRefIdx = spec.selfRef ? spec.columns.indexOf(spec.selfRef.refCol) : -1;
-  const selfIdIdx = spec.selfRef ? spec.columns.indexOf(spec.selfRef.idCol) : -1;
-  const deferredUpdates: { id: Value; ref: Value }[] = [];
-
+async function insertSlice(
+  target: Db,
+  spec: TableSpec,
+  rows: PgRow[],
+  batchSize: number,
+  selfIdIdx: number,
+  selfRefIdx: number,
+  deferredUpdates: { id: Value; ref: Value }[],
+): Promise<number> {
   let inserted = 0;
-  for (let start = 0; start < rows.length; start += BATCH_SIZE) {
-    const slice = rows.slice(start, start + BATCH_SIZE);
+  for (let start = 0; start < rows.length; start += batchSize) {
+    const slice = rows.slice(start, start + batchSize);
     let stmt = Insert.into(spec.name).columns(spec.columns).onConflictDoNothing();
     for (const row of slice) {
       const mapped = spec.mapRow(row);
@@ -745,6 +763,48 @@ async function copyTable(pg: PgQuerySource, target: Db, spec: TableSpec): Promis
     const res = await target.insert(stmt);
     inserted += res.affected;
   }
+  return inserted;
+}
+
+async function copyTable(
+  pg: PgQuerySource,
+  target: Db,
+  spec: TableSpec,
+  io: Output,
+): Promise<{ read: number; inserted: number }> {
+  const selfRefIdx = spec.selfRef ? spec.columns.indexOf(spec.selfRef.refCol) : -1;
+  const selfIdIdx = spec.selfRef ? spec.columns.indexOf(spec.selfRef.idCol) : -1;
+  const deferredUpdates: { id: Value; ref: Value }[] = [];
+
+  let read = 0;
+  let inserted = 0;
+
+  if (spec.paginate) {
+    const { idCol, pageSize, batchSize } = spec.paginate;
+    let cursor: string | null = null;
+    let nextReport = 500;
+    for (;;) {
+      const qualifiedId = `${spec.name}.${idCol}`;
+      const sql =
+        cursor === null
+          ? `${spec.selectSql} ORDER BY ${qualifiedId} ASC LIMIT ${pageSize}`
+          : `${spec.selectSql} WHERE ${qualifiedId} > '${cursor}'::uuid ORDER BY ${qualifiedId} ASC LIMIT ${pageSize}`;
+      const rows = (await pg.unsafe(sql)) as PgRow[];
+      if (rows.length === 0) break;
+      read += rows.length;
+      inserted += await insertSlice(target, spec, rows, batchSize, selfIdIdx, selfRefIdx, deferredUpdates);
+      cursor = toUuid(rows[rows.length - 1]![idCol]).toString();
+      if (read >= nextReport) {
+        io.out(`  ${spec.name}: read=${read} inserted=${inserted}...`);
+        nextReport += 500;
+      }
+      if (rows.length < pageSize) break;
+    }
+  } else {
+    const rows = (await pg.unsafe(spec.selectSql)) as PgRow[];
+    read = rows.length;
+    inserted = await insertSlice(target, spec, rows, BATCH_SIZE, selfIdIdx, selfRefIdx, deferredUpdates);
+  }
 
   if (spec.selfRef && deferredUpdates.length > 0) {
     for (const { id, ref } of deferredUpdates) {
@@ -752,7 +812,7 @@ async function copyTable(pg: PgQuerySource, target: Db, spec: TableSpec): Promis
     }
   }
 
-  return { read: rows.length, inserted };
+  return { read, inserted };
 }
 
 export async function migrateFromPostgres(
@@ -761,7 +821,7 @@ export async function migrateFromPostgres(
   io: Output = { out: (l) => console.log(l), err: (l) => console.error(l) },
 ): Promise<RowCountVerification> {
   for (const spec of TABLE_SPECS) {
-    const { read, inserted } = await copyTable(pg, target, spec);
+    const { read, inserted } = await copyTable(pg, target, spec, io);
     io.out(`copied ${spec.name}: read=${read} inserted=${inserted}`);
   }
 
