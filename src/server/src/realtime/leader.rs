@@ -15,6 +15,7 @@ use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use hoie_database_client::{col, excluded, now, seconds_f64, Delete, Insert, PRIMARY};
+use serde_json::json;
 
 use crate::common::ids::uuid;
 use crate::db::{db, DbError};
@@ -29,6 +30,7 @@ struct State {
     lead_until: Option<Instant>,
     running: bool,
     leading: bool,
+    consecutive_failures: u32,
     /// Bumped whenever the pending lapse check is replaced or cancelled.
     lapse: u64,
     /// Bumped by `stop_leading`, so a loop from an earlier start stops.
@@ -110,14 +112,29 @@ async fn claim() -> Result<(), DbError> {
         .await?;
     let mut s = state();
     s.lead_until = if !written.rows.is_empty() && s.running { Some(asked + LEASE) } else { None };
+    s.consecutive_failures = 0;
     Ok(())
+}
+
+/// Records a failed claim attempt and returns whether to log it at `error` (which alarms).
+/// A single failed renewal while the active lease still holds logs at `warn` so a brief
+/// database restart does not page; a second consecutive failure, or any failure without an
+/// active lease, logs at `error`.
+fn note_claim_failure(state: &mut State, now: Instant) -> bool {
+    state.consecutive_failures = state.consecutive_failures.saturating_add(1);
+    let still_leads = state.lead_until.is_some_and(|until| now < until);
+    state.consecutive_failures >= 2 || !still_leads
 }
 
 async fn tick() {
     {
         let _claiming = claiming().lock().await;
         if let Err(error) = claim().await {
-            logger::error("claiming the realtime lease failed", &error);
+            if note_claim_failure(&mut state(), Instant::now()) {
+                logger::error("claiming the realtime lease failed", &error);
+            } else {
+                logger::warn("claiming the realtime lease failed", json!({ "error": error.to_string() }));
+            }
         }
     }
     check();
@@ -128,6 +145,7 @@ pub async fn start_leading() {
     let generation = {
         let mut s = state();
         s.running = true;
+        s.consecutive_failures = 0;
         s.generation += 1;
         s.generation
     };
@@ -153,6 +171,7 @@ pub fn stop_leading() {
     s.running = false;
     s.lead_until = None;
     s.leading = false;
+    s.consecutive_failures = 0;
     s.lapse += 1;
     s.generation += 1;
 }
@@ -161,4 +180,42 @@ pub async fn release_lease() -> Result<(), DbError> {
     let _claiming = claiming().lock().await;
     db().delete(Delete::from("realtime_leader").key([1]).filter(col("holder").eq(holder()))).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn single_failure_while_leading_warns_and_second_escalates() {
+        let now = Instant::now();
+        let mut s = State { lead_until: Some(now + LEASE), ..State::default() };
+        assert!(!note_claim_failure(&mut s, now + RENEW));
+        assert_eq!(s.consecutive_failures, 1);
+        assert!(note_claim_failure(&mut s, now + RENEW * 2));
+        assert_eq!(s.consecutive_failures, 2);
+        assert!(note_claim_failure(&mut s, now + RENEW * 3));
+        assert_eq!(s.consecutive_failures, 3);
+    }
+
+    #[test]
+    fn failure_without_active_lease_escalates_immediately() {
+        let now = Instant::now();
+        let mut no_lease = State::default();
+        assert!(note_claim_failure(&mut no_lease, now));
+
+        let mut expired = State { lead_until: Some(now), ..State::default() };
+        assert!(note_claim_failure(&mut expired, now));
+    }
+
+    #[test]
+    fn reset_after_recovery_warns_on_next_single_failure() {
+        let now = Instant::now();
+        let mut s = State { lead_until: Some(now + LEASE), ..State::default() };
+        assert!(!note_claim_failure(&mut s, now + RENEW));
+        s.consecutive_failures = 0;
+        s.lead_until = Some(now + RENEW * 2 + LEASE);
+        assert!(!note_claim_failure(&mut s, now + RENEW * 3));
+        assert_eq!(s.consecutive_failures, 1);
+    }
 }
