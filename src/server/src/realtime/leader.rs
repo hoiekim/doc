@@ -15,6 +15,7 @@ use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use hoie_database_client::{col, excluded, now, seconds_f64, Delete, Insert, PRIMARY};
+use serde_json::json;
 
 use crate::common::ids::uuid;
 use crate::db::{db, DbError};
@@ -24,11 +25,31 @@ const LEASE: Duration = Duration::from_millis(10_000);
 const RENEW: Duration = Duration::from_millis(3_000);
 const POLL: Duration = Duration::from_millis(1_000);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FailureLevel {
+    Warn,
+    Error,
+}
+
+fn classify_claim_failure(
+    consecutive_failures: u32,
+    lead_until: Option<Instant>,
+    now: Instant,
+) -> FailureLevel {
+    if consecutive_failures == 1 && lead_until.is_some_and(|until| now < until) {
+        FailureLevel::Warn
+    } else {
+        FailureLevel::Error
+    }
+}
+
 #[derive(Default)]
 struct State {
     lead_until: Option<Instant>,
     running: bool,
     leading: bool,
+    /// Consecutive failed lease claims since the last success or start.
+    consecutive_failures: u32,
     /// Bumped whenever the pending lapse check is replaced or cancelled.
     lapse: u64,
     /// Bumped by `stop_leading`, so a loop from an earlier start stops.
@@ -110,6 +131,7 @@ async fn claim() -> Result<(), DbError> {
         .await?;
     let mut s = state();
     s.lead_until = if !written.rows.is_empty() && s.running { Some(asked + LEASE) } else { None };
+    s.consecutive_failures = 0;
     Ok(())
 }
 
@@ -117,7 +139,18 @@ async fn tick() {
     {
         let _claiming = claiming().lock().await;
         if let Err(error) = claim().await {
-            logger::error("claiming the realtime lease failed", &error);
+            let level = {
+                let mut s = state();
+                s.consecutive_failures = s.consecutive_failures.saturating_add(1);
+                classify_claim_failure(s.consecutive_failures, s.lead_until, Instant::now())
+            };
+            match level {
+                FailureLevel::Warn => logger::warn(
+                    "claiming the realtime lease failed",
+                    json!({ "error": error.to_string() }),
+                ),
+                FailureLevel::Error => logger::error("claiming the realtime lease failed", &error),
+            }
         }
     }
     check();
@@ -128,6 +161,7 @@ pub async fn start_leading() {
     let generation = {
         let mut s = state();
         s.running = true;
+        s.consecutive_failures = 0;
         s.generation += 1;
         s.generation
     };
@@ -153,6 +187,7 @@ pub fn stop_leading() {
     s.running = false;
     s.lead_until = None;
     s.leading = false;
+    s.consecutive_failures = 0;
     s.lapse += 1;
     s.generation += 1;
 }
@@ -161,4 +196,43 @@ pub async fn release_lease() -> Result<(), DbError> {
     let _claiming = claiming().lock().await;
     db().delete(Delete::from("realtime_leader").key([1]).filter(col("holder").eq(holder()))).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn first_failure_while_lease_holds_warns() {
+        let now = Instant::now();
+        assert_eq!(
+            classify_claim_failure(1, Some(now + Duration::from_secs(7)), now),
+            FailureLevel::Warn
+        );
+    }
+
+    #[test]
+    fn second_consecutive_failure_while_lease_holds_errors() {
+        let now = Instant::now();
+        assert_eq!(
+            classify_claim_failure(2, Some(now + Duration::from_secs(4)), now),
+            FailureLevel::Error
+        );
+    }
+
+    #[test]
+    fn first_failure_after_lease_lapses_errors() {
+        let now = Instant::now();
+        assert_eq!(classify_claim_failure(1, Some(now), now), FailureLevel::Error);
+        assert_eq!(
+            classify_claim_failure(1, now.checked_sub(Duration::from_secs(1)), now),
+            FailureLevel::Error
+        );
+    }
+
+    #[test]
+    fn first_failure_when_not_leading_errors() {
+        let now = Instant::now();
+        assert_eq!(classify_claim_failure(1, None, now), FailureLevel::Error);
+    }
 }
