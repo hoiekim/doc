@@ -69,14 +69,10 @@ describe("two copies of the server, one after the other leading realtime", () =>
     expect(renewed.remaining_ms).toBeGreaterThan(9000);
   }, 15_000);
 
-  test("a renewal that fails is logged and tried again; the leader goes on leading while its lease runs", async () => {
+  test("one failed renewal warns while the lease holds, a second escalates to error, and recovery resets it", async () => {
     const editor = await connect(owner);
-    const failures = () => first.logEntries().filter((e) => e.msg === "claiming the realtime lease failed");
-    const [before] = await leaseRows(first.db);
-    await first.db.dropTable("realtime_leader");
-    try {
-      await until(() => failures().length >= 1, 6000, "a renewal to fail");
-    } finally {
+    const failures = (server: TestServer) => server.logEntries().filter((e) => e.msg === "claiming the realtime lease failed");
+    const restoreLease = async (saved: Awaited<ReturnType<typeof leaseRows>>[number] | undefined) => {
       await first.db.createTableIfNotExists(
         new TableDef("realtime_leader")
           .column(new ColumnDef("id", Type.Int).default(1))
@@ -85,21 +81,62 @@ describe("two copies of the server, one after the other leading realtime", () =>
           .primaryKey(["id"])
           .check("realtime_leader_id_check", col("id").eq(1)),
       );
-      if (before) {
+      if (saved) {
         await first.db.insert(
-          Insert.into("realtime_leader").set("id", 1).set("holder", before.holder).set("expires_at", before.expires_at).onConflictDoNothing(),
+          Insert.into("realtime_leader").set("id", 1).set("holder", saved.holder).set("expires_at", saved.expires_at).onConflictDoNothing(),
         );
       }
+    };
+
+    // Start right after a fresh renewal so two 3-second ticks fit inside the 10-second lease.
+    const [initial] = await leaseRows(first.db);
+    const before =
+      initial && initial.remaining_ms > 8500
+        ? initial
+        : await until(async () => {
+            const [row] = await leaseRows(first.db);
+            return row && (!initial || row.expires_at.getTime() > initial.expires_at.getTime()) ? row : null;
+          }, 6000);
+    await first.db.dropTable("realtime_leader");
+    try {
+      await until(() => failures(first).length >= 2 && failures(second).length >= 1, 9000, "two leader renewals and a standby poll to fail");
+    } finally {
+      await restoreLease(before);
     }
-    expect(failures()[0]!.error).toContain("realtime_leader");
-    expect(errorEntry(failures()[0])).toEqual({ t: expect.stringMatching(ISO), level: "error", msg: "claiming the realtime lease failed" });
-    // Its lease had seven seconds or more left: nothing changed for its sockets.
+    const firstFailures = failures(first);
+    expect(firstFailures[0]!.error).toContain("realtime_leader");
+    expect(errorEntry(firstFailures[0])).toEqual({ t: expect.stringMatching(ISO), level: "warn", msg: "claiming the realtime lease failed" });
+    expect(firstFailures[1]!.error).toContain("realtime_leader");
+    expect(errorEntry(firstFailures[1])).toEqual({ t: expect.stringMatching(ISO), level: "error", msg: "claiming the realtime lease failed" });
+    // The standby holds no lease, so its very first failure escalates to error.
+    const secondFailures = failures(second);
+    expect(secondFailures[0]!.error).toContain("realtime_leader");
+    expect(errorEntry(secondFailures[0])).toEqual({ t: expect.stringMatching(ISO), level: "error", msg: "claiming the realtime lease failed" });
+    // The leader kept its lease through both ticks: nothing changed for its sockets.
     editor.send({ t: "ping" });
     expect(await editor.nextOf("pong")).toEqual({ t: "pong" });
     expect(msgs(first)).not.toContain("no longer leading realtime");
     expect(msgs(second)).not.toContain("leading realtime");
+
+    // A successful renewal resets the failure counter, so the next single failure warns again.
+    const recovered = await until(async () => {
+      const [row] = await leaseRows(first.db);
+      return row && row.expires_at.getTime() > before.expires_at.getTime() ? row : null;
+    }, 6000);
+    const priorCount = failures(first).length;
+    await first.db.dropTable("realtime_leader");
+    try {
+      await until(() => failures(first).length >= priorCount + 1, 6000, "a renewal after recovery to fail");
+    } finally {
+      await restoreLease(recovered);
+    }
+    expect(errorEntry(failures(first)[priorCount])).toEqual({
+      t: expect.stringMatching(ISO),
+      level: "warn",
+      msg: "claiming the realtime lease failed",
+    });
     await editor.close();
-  }, 15_000);
+  }, 30_000);
 
   test("the other copy closes sockets with 1013 as soon as they open", async () => {
     expect(await leads(owner)).toBe(true);
