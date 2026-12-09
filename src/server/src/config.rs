@@ -74,6 +74,14 @@ pub struct SsoConfig {
     pub link_users: Option<String>,
 }
 
+/// The monitor's event API, which alarms are pushed to before the webhook (`alarm.rs`).
+#[derive(Debug, Clone)]
+pub struct MonitorEvents {
+    pub url: String,
+    /// This app's token for it, sent as `Authorization: Bearer`.
+    pub token: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct Config {
     pub port: u16,
@@ -91,6 +99,8 @@ pub struct Config {
     pub log_requests: bool,
     /// Discord webhook that error log lines are posted to (`alarm.rs`), or `None` to post none.
     pub alarm_webhook: Option<String>,
+    /// `None` unless both `MONITOR_EVENTS_URL` and `MONITOR_EVENTS_TOKEN` are set. Checked at start by `alarm::monitor_problems`.
+    pub monitor_events: Option<MonitorEvents>,
     /// `None` when `AUTH_ISSUER` is unset.
     pub sso: Option<SsoConfig>,
     /// Password sign-in, setup, invitations and resets: always without SSO, and with it only when `AUTH_LOCAL_LOGIN` is on.
@@ -144,6 +154,7 @@ impl Config {
             },
             log_requests: env("LOG_REQUESTS").as_deref() != Some("0"),
             alarm_webhook: env("DISCORD_ALARM_WEBHOOK"),
+            monitor_events: env("MONITOR_EVENTS_URL").zip(env("MONITOR_EVENTS_TOKEN")).map(|(url, token)| MonitorEvents { url, token }),
             local_login: sso.as_ref().is_none_or(|s| s.local_login),
             sso,
         }

@@ -76,7 +76,8 @@ pub fn parse_link_users(value: Option<&str>) -> LinkUsers {
     LinkUsers { links, problems }
 }
 
-fn url_problem(name: &str, value: Option<&str>, rule: fn(&Url) -> bool, requirement: &str) -> Vec<String> {
+/// The problem with the setting `name`, when it is set to anything but a URL that `rule` accepts, without a query or fragment.
+pub fn url_problem(name: &str, value: Option<&str>, rule: fn(&Url) -> bool, requirement: &str) -> Vec<String> {
     let Some(value) = value else { return Vec::new() };
     if let Ok(url) = Url::parse(value) {
         let plain = url.query().is_none_or(str::is_empty) && url.fragment().is_none_or(str::is_empty);
@@ -91,7 +92,7 @@ fn is_loopback(url: &Url) -> bool {
     matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))
 }
 
-fn is_http(url: &Url) -> bool {
+pub fn is_http(url: &Url) -> bool {
     url.scheme() == "http" || url.scheme() == "https"
 }
 

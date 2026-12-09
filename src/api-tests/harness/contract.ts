@@ -3,17 +3,17 @@ import { check, type Answer } from "./header-policy";
 /**
  * Contract violations: answers of the server that break its header policy (header-policy.ts), and
  * requests it sends to a fake of an outside service that the real service would refuse (oidc.ts, s3.ts,
- * smtp.ts, tls-smtp.ts, webhook.ts). Each is collected here as it happens, and `preload.ts` (loaded for
- * every test file by `bunfig.toml`) fails the test that leaves any behind, in a global `afterEach`: a
- * violation fails its test even when the server coped with the fake's error answer, or the test
- * swallowed the error the client threw.
+ * smtp.ts, tls-smtp.ts, webhook.ts, monitor.ts). Each is collected here as it happens, and `preload.ts`
+ * (loaded for every test file by `bunfig.toml`) fails the test that leaves any behind, in a global
+ * `afterEach`: a violation fails its test even when the server coped with the fake's error answer, or the
+ * test swallowed the error the client threw.
  *
  * A test that is about such a request says so beforehand with `expectViolation` (each fake has one): the
  * expected violations are not reported, and one that does not happen fails the test instead.
  */
 
 export interface Violation {
-  /** What noticed it: `header-policy`, or the fake (`oidc`, `s3`, `smtp`, `webhook`). */
+  /** What noticed it: `header-policy`, or the fake (`oidc`, `s3`, `smtp`, `webhook`, `monitor`). */
   source: string;
   /** The fake's name for the rule that was broken (`code_verifier`, `content-length`…); empty for the header policy. */
   rule: string;
