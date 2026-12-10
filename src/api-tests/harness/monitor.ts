@@ -23,17 +23,19 @@ export interface MonitorPush {
  * - `json`: a body that is not JSON: 400.
  * - `event`: a list that is empty or holds more than 50 events, or an event the monitor refuses: `kind`
  *   missing or not 1-64 of `[a-z0-9_.-]` starting with a letter or digit; `severity` not `info`,
- *   `warning` or `error`; `title` missing or blank; `detail` or `key` not a string; `notify` not a
- *   boolean; `id` not 1-128 bytes; `fields` not an object of at most 20 entries, each named with 1-64
- *   characters (UTF-16 units) and holding a string, number, boolean or null: 400, the field named.
+ *   `warning` or `error`; `title` missing or blank; `detail` or `key` not a string; `threshold` not a
+ *   threshold the monitor reads (`readsThreshold`); `id` not 1-128 bytes; `fields` not an object of at
+ *   most 20 entries, each named with 1-64 characters (UTF-16 units) and holding a string, number, boolean
+ *   or null: 400, the field named. An event with `notify`, which the monitor no longer reads, refuses the
+ *   push with its own 400 (`NOTIFY_GONE`), read after the title and named like any field in a list.
  *
  * Text over its length (`title` 200, `detail` 4000, a field's string 500) is cut by the monitor, not
  * refused. A broken rule is answered that way and reported as a contract violation (contract.ts).
  *
  * A push over the source's limits (its rate, or what it may store a day) is an ordinary answer, set with
- * `status`: the monitor answers 503 with `Retry-After` when the push holds an event that notifies (an
- * `error` one does, unless it says otherwise), telling the source to post its alarms itself, and 429 with
- * `Retry-After` when none does.
+ * `status`: the monitor answers 503 with `Retry-After` when the push holds an event it alarms on every time
+ * (`threshold` exactly `">0"`, or an `error` one without a threshold), telling the source to post its
+ * alarms itself, and 429 with `Retry-After` when none is.
  */
 export type MonitorRule = "route" | "authorization" | "size" | "json" | "event";
 
@@ -70,17 +72,41 @@ const BLANK = /^[\s﻿]*$/;
 
 const answer = (status: number, body: Record<string, unknown>, headers: Record<string, string> = {}) => Response.json(body, { status, headers });
 
+/** The monitor's answer to a push with an event that has `notify`, whatever its value. */
+const NOTIFY_GONE = 'notify is no longer read: send threshold ">0" to alarm on every event';
+
+const THRESHOLD = /^>(\d{1,7})(?:\/(\d{1,7})([smhd]))?$/;
+const SECONDS = { s: 1, m: 60, h: 3600, d: 86_400 } as const;
+
+/**
+ * Whether the monitor reads this `threshold`: `">0"`, alarming on every event, or `">N/<window>"`, alarming
+ * once more than N events of the source and `key` came within the window, N 0 to 100,000 and the window a
+ * whole number of `s`, `m`, `h` or `d` from 1s to 7d. `">N"` with N over 0 needs a window.
+ */
+const readsThreshold = (threshold: string): boolean => {
+  const match = THRESHOLD.exec(threshold);
+  if (!match) return false;
+  const [, count, length, unit] = match;
+  if (Number(count) > 100_000) return false;
+  if (length === undefined) return Number(count) === 0;
+  const seconds = Number(length) * SECONDS[unit as keyof typeof SECONDS];
+  return seconds >= 1 && seconds <= 7 * SECONDS.d;
+};
+
 /** Why the monitor refuses this event, or null when it takes it. */
 const eventProblem = (event: any): string | null => {
   if (!event || typeof event !== "object" || Array.isArray(event)) return "an event is a JSON object";
   const optionalString = (name: string) => event[name] === undefined || event[name] === null || typeof event[name] === "string";
-  for (const name of ["kind", "severity", "title", "detail", "key", "id"]) if (!optionalString(name)) return `${name} must be a string`;
+  for (const name of ["kind", "severity", "title", "detail", "key", "threshold", "id"]) if (!optionalString(name)) return `${name} must be a string`;
   if (event.kind == null) return "kind is required";
   if (!KIND.test(event.kind)) return "kind must be 1-64 of a-z, 0-9, _ . - starting with a letter or digit";
   if (event.severity == null) return "severity is required";
   if (!["info", "warning", "error"].includes(event.severity)) return "severity must be info, warning or error";
   if (event.title == null || BLANK.test(event.title)) return "title is required";
-  if (event.notify != null && typeof event.notify !== "boolean") return "notify must be true or false";
+  if (Object.hasOwn(event, "notify")) return NOTIFY_GONE;
+  if (event.threshold != null && !readsThreshold(event.threshold)) {
+    return 'threshold must be ">0", or ">N/<window>" with N at most 100000 and a window of 1s to 7d';
+  }
   if (event.id != null) {
     const bytes = Buffer.byteLength(event.id);
     if (bytes < 1 || bytes > 128) return "id must be 1-128 bytes";

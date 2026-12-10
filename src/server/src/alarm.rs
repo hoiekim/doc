@@ -141,6 +141,9 @@ async fn post(webhook: &str, body: String) -> Result<(), String> {
 
 /// The kind of the event an error log line becomes.
 const EVENT_KIND: &str = "log.error";
+/// The `threshold` with which the monitor alarms on every event, within its cooldown for the event's key:
+/// every error line's event has it.
+const EVERY_EVENT: &str = ">0";
 /// What the monitor takes in one push: a list of at most 50 events in at most 64 KiB.
 const PUSH_EVENTS_MAX: usize = 50;
 const PUSH_BYTES_MAX: usize = 64 * 1024;
@@ -169,10 +172,11 @@ pub fn monitor_problems() -> Vec<String> {
     url_problem("MONITOR_EVENTS_URL", url, is_http, "an http or https URL, without a query or fragment")
 }
 
-/// The event an error log line becomes. Its message is the title, and the key the monitor's alarm
-/// cooldown groups by: messages are fixed text, and what varies is in the fields. The fields are the
-/// event's fields; one an event's field can't hold (nested, a string over 500 UTF-16 units, past the
-/// twentieth) goes in the detail as a `name: value` line instead, nested values as JSON.
+/// The event an error log line becomes, alarmed on every time (`EVERY_EVENT`). Its message is the title,
+/// and the key the monitor's alarm cooldown groups by: messages are fixed text, and what varies is in the
+/// fields. The fields are the event's fields; one an event's field can't hold (nested, a string over 500
+/// UTF-16 units, past the twentieth) goes in the detail as a `name: value` line instead, nested values as
+/// JSON.
 pub fn alarm_event(id: &str, message: &str, fields: &Map<String, Value>) -> Value {
     let mut kept = Map::new();
     let mut rest = Vec::new();
@@ -191,7 +195,7 @@ pub fn alarm_event(id: &str, message: &str, fields: &Map<String, Value>) -> Valu
             rest.push(field_line(name, value));
         }
     }
-    let mut event = json!({ "id": id, "kind": EVENT_KIND, "severity": "error", "title": message, "key": message, "fields": kept });
+    let mut event = json!({ "id": id, "kind": EVENT_KIND, "severity": "error", "threshold": EVERY_EVENT, "title": message, "key": message, "fields": kept });
     if !rest.is_empty() {
         event["detail"] = Value::String(cut(&rest.join("\n"), DETAIL_MAX));
     }
@@ -216,8 +220,9 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// monitor counts what it gets and keeps Discord quiet itself. One task at a time pushes what waits, in
 /// lists. What the monitor can't take goes to the webhook, through `admit_alarm`, which keeps a flood of
 /// refusals (the monitor's 503 when the app is over its limits) to ten posts a minute. The monitor answers
-/// a 429 only to a push with no event that notifies, and its `Retry-After` can be hours away: until then
-/// nothing is pushed, an alarm that notifies goes to the webhook, and any other is dropped.
+/// a 429 only to a push with no event whose threshold is `EVERY_EVENT`, and its `Retry-After` can be hours
+/// away: until it has passed, or for ten minutes when it is further off (`hold_for`), nothing is pushed, an
+/// alarm whose event has that threshold goes to the webhook, and any other is dropped.
 struct Outbox {
     monitor: MonitorEvents,
     webhook: Option<String>,
@@ -255,8 +260,8 @@ impl Queue {
 #[derive(Debug, PartialEq)]
 struct Pending {
     message: String,
-    /// Whether the monitor posts the event to Discord itself (`notify`).
-    notifies: bool,
+    /// The event's `threshold`. With `EVERY_EVENT`, the monitor alarms on each such event itself.
+    threshold: &'static str,
     /// The event, as JSON.
     event: String,
     /// The webhook message, as JSON, when there is a webhook.
@@ -264,6 +269,11 @@ struct Pending {
 }
 
 impl Pending {
+    /// Whether the monitor alarms on every such event (`EVERY_EVENT`): when it can't take one, the webhook has to.
+    fn alarms_on_every_event(&self) -> bool {
+        self.threshold == EVERY_EVENT
+    }
+
     fn size(&self) -> usize {
         self.message.len() + self.event.len() + self.webhook_body.as_ref().map_or(0, String::len)
     }
@@ -273,7 +283,7 @@ impl Pending {
 enum Admitted {
     /// Queued; `start` when no task is pushing, so one has to.
     Queued { start: bool },
-    /// The queue is full, or a hold is on and the alarm notifies: the alarm, back, for the webhook.
+    /// The queue is full, or a hold is on and the alarm's threshold is `EVERY_EVENT`: the alarm, back, for the webhook.
     FallBack(Pending),
     /// Dropped during a hold; the number to log, if it is time to.
     Dropped(Option<u64>),
@@ -298,8 +308,8 @@ impl Outbox {
     fn send(self: &Arc<Self>, runtime: &Handle, message: &str, fields: &Map<String, Value>, at: DateTime<Utc>) {
         let pending = Pending {
             message: message.to_string(),
-            // An `error` event notifies unless it says otherwise.
-            notifies: true,
+            // As `alarm_event` sends it.
+            threshold: EVERY_EVENT,
             event: js_json(&alarm_event(&uuid(), message, fields)),
             webhook_body: self.webhook.as_ref().map(|_| js_json(&alarm_body(message, fields, at))),
         };
@@ -318,7 +328,7 @@ impl Outbox {
     fn admit(&self, pending: Pending, now: Instant) -> Admitted {
         let mut queue = lock(&self.queue);
         if queue.held_until.is_some_and(|until| now < until) {
-            if pending.notifies {
+            if pending.alarms_on_every_event() {
                 return Admitted::FallBack(pending);
             }
             return Admitted::Dropped(queue.drop_alarms(1, now));
@@ -358,16 +368,17 @@ impl Outbox {
         batch
     }
 
-    /// Starts a hold after a 429. Of the refused alarms and those waiting, the ones that notify come back,
-    /// for the webhook, and the others are dropped: with the number to log, if it is time to.
+    /// Starts a hold after a 429. Of the refused alarms and those waiting, the ones whose threshold is
+    /// `EVERY_EVENT` come back, for the webhook, and the others are dropped: with the number to log, if it is
+    /// time to.
     fn hold(&self, wait: Duration, refused: Vec<Pending>, now: Instant) -> (Vec<Pending>, Option<u64>) {
         let mut queue = lock(&self.queue);
         queue.held_until = Some(now + wait);
         queue.bytes = 0;
         let waiting = std::mem::take(&mut queue.waiting);
-        let (notifying, dropped): (Vec<Pending>, Vec<Pending>) = refused.into_iter().chain(waiting).partition(|pending| pending.notifies);
+        let (back, dropped): (Vec<Pending>, Vec<Pending>) = refused.into_iter().chain(waiting).partition(Pending::alarms_on_every_event);
         let count = if dropped.is_empty() { None } else { queue.drop_alarms(dropped.len(), now) };
-        (notifying, count)
+        (back, count)
     }
 
     /// Whether to log a failed push: not when one was logged in the last minute.
@@ -558,6 +569,7 @@ mod tests {
                 "id": "id-1",
                 "kind": "log.error",
                 "severity": "error",
+                "threshold": ">0",
                 "title": "saving page content failed",
                 "key": "saving page content failed",
                 "fields": { "pageId": "p1", "attempt": 2, "retried": true, "userId": null, "short": "😀".repeat(250), "error": "boom" },
@@ -574,7 +586,10 @@ mod tests {
         stack.insert("stack".into(), json!("s".repeat(5000)));
         let detail = alarm_event("id-3", "client error", &stack)["detail"].as_str().unwrap().to_string();
         assert_eq!(detail, format!("stack: {}…", "s".repeat(3992)));
-        assert_eq!(alarm_event("id-4", "m", &Map::new()), json!({ "id": "id-4", "kind": "log.error", "severity": "error", "title": "m", "key": "m", "fields": {} }));
+        assert_eq!(
+            alarm_event("id-4", "m", &Map::new()),
+            json!({ "id": "id-4", "kind": "log.error", "severity": "error", "threshold": ">0", "title": "m", "key": "m", "fields": {} })
+        );
     }
 
     fn outbox(queue_bytes_max: usize) -> Outbox {
@@ -582,12 +597,12 @@ mod tests {
     }
 
     fn pending(event_bytes: usize) -> Pending {
-        Pending { message: "m".into(), notifies: true, event: "e".repeat(event_bytes), webhook_body: Some("w".repeat(9)) }
+        Pending { message: "m".into(), threshold: EVERY_EVENT, event: "e".repeat(event_bytes), webhook_body: Some("w".repeat(9)) }
     }
 
-    /// An alarm whose event does not notify, as an `info` or `warning` one would not.
+    /// An alarm whose event the monitor alarms on only once more than 20 of its key came within an hour.
     fn quiet(event_bytes: usize) -> Pending {
-        Pending { notifies: false, ..pending(event_bytes) }
+        Pending { threshold: ">20/1h", ..pending(event_bytes) }
     }
 
     #[test]
@@ -630,7 +645,7 @@ mod tests {
     }
 
     #[test]
-    fn during_a_hold_alarms_that_notify_go_to_the_webhook_and_the_others_are_dropped_and_counted() {
+    fn during_a_hold_alarms_on_every_event_go_to_the_webhook_and_the_others_are_dropped_and_counted() {
         let outbox = outbox(10 * 1024);
         let now = Instant::now();
         outbox.admit(pending(10), now);
@@ -638,7 +653,7 @@ mod tests {
         let refused = outbox.take_batch();
         outbox.admit(quiet(11), now);
         outbox.admit(pending(11), now);
-        // Of the refused two and the two waiting, those that notify come back; the others are dropped.
+        // Of the refused two and the two waiting, those whose threshold is `>0` come back; the others are dropped.
         assert_eq!(outbox.hold(Duration::from_secs(2), refused, now), (vec![pending(10), pending(11)], Some(2)));
         assert!(outbox.take_batch().is_empty());
         assert_eq!(outbox.admit(pending(12), now + Duration::from_millis(1999)), Admitted::FallBack(pending(12)));
