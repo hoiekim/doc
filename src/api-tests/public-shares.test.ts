@@ -1,6 +1,6 @@
 import { Delete, Insert, Update, col } from "@hoie/database-client";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { startServer, type Client, type TestServer } from "./harness";
+import { startServer, untilAfter, type Client, type TestServer } from "./harness";
 import { apiError } from "./harness/errors";
 
 /**
@@ -179,6 +179,7 @@ describe("GET /public/shares/:key", () => {
   test("changes to the page show at once, including a rename in the share's URL", async () => {
     const page = await newPage("First title", { content: docOf(paragraph(text("v1"))) });
     const shared = await share(page.id);
+    await untilAfter(page.updatedAt);
     await owner.post(`/pages/${page.id}/update`, { title: "Second title", icon: "🆕" });
     const res = await visitor().get(`/public/shares/${shared.key}`);
     expect(res.body.data.page).toMatchObject({ title: "Second title", icon: "🆕" });

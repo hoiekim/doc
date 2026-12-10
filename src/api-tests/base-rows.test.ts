@@ -1,7 +1,7 @@
 import { Query } from "@hoie/database-client";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import type { Base, Row } from "client/common/bases";
-import { connect, selectOne, startServer, type Client, type Message, type Socket, type TestServer } from "./harness";
+import { connect, selectOne, startServer, untilAfter, type Client, type Message, type Socket, type TestServer } from "./harness";
 import {
   addProperty,
   addRow,
@@ -408,6 +408,7 @@ describe("POST /bases/:id/rows/:rowId/update", () => {
     const base = await newBase();
     const [title, text1, text2] = base.properties;
     const row = await addRow(owner, base.id, { [title!.id]: "One", [text1!.id]: "Two", [text2!.id]: "Three" });
+    await untilAfter(row.updatedAt);
     const res = await writer.post(`/bases/${base.id}/rows/${row.id}/update`, { cells: { [title!.id]: "Uno", [text1!.id]: null } });
     expect(res.status).toBe(200);
     expect(res.body).toEqual({
@@ -436,6 +437,7 @@ describe("POST /bases/:id/rows/:rowId/update", () => {
     const tags = await addProperty(owner, base.id, "Tags", "multiSelect", { choices: [{ id: "a", name: "A" }, { id: "b", name: "B" }] });
     const row = await addRow(owner, base.id, { [title!.id]: "Same", [amount.id]: 5, [tags.id]: ["a", "b"] }, { position: "b7" });
     const before = await stored(row.id);
+    await untilAfter(row.updatedAt);
     const same = [
       {},
       { cells: {} },
@@ -462,6 +464,7 @@ describe("POST /bases/:id/rows/:rowId/update", () => {
   test("position moves the row; it is trimmed and validated like on creation", async () => {
     const base = await newBase();
     const row = await addRow(owner, base.id, { [base.properties[0]!.id]: "Mover" });
+    await untilAfter(row.updatedAt);
     const moved = ok(await writer.post(`/bases/${base.id}/rows/${row.id}/update`, { position: " Zz " }));
     expect(moved).toEqual({ ...row, position: "Zz", lastEditorId: writerId, updatedAt: expect.stringMatching(ISO) });
     expect(Date.parse(moved.updatedAt)).toBeGreaterThan(Date.parse(row.updatedAt));

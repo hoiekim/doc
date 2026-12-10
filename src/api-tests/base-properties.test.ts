@@ -1,7 +1,7 @@
 import { Query } from "@hoie/database-client";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import type { Base, Property } from "client/common/bases";
-import { connect, selectOne, startServer, type Client, type Socket, type TestServer } from "./harness";
+import { connect, selectOne, startServer, untilAfter, type Client, type Socket, type TestServer } from "./harness";
 import {
   addProperty,
   addRow,
@@ -344,6 +344,7 @@ describe("POST /bases/:id/properties/:propertyId/update", () => {
     expect((await getBase(owner, base.id)).properties.map((p) => p.name)).toEqual(["Title", "Share", "Text 1", "Text 2"]);
     // An empty update changes nothing but is still an update.
     const before = (await selectOne(Query.table("base_properties").key([base.id, amount.id]).columns(["updated_at"])))!;
+    await untilAfter(before.updated_at);
     expect(ok(await update(base.id, amount.id, {}))).toEqual(moved);
     expect(ok(await owner.request("POST", `/bases/${base.id}/properties/${amount.id}/update`))).toEqual(moved);
     const after = (await selectOne(Query.table("base_properties").key([base.id, amount.id]).columns(["updated_at"])))!;
@@ -925,6 +926,7 @@ describe("POST /bases/:id/properties/:propertyId/delete", () => {
     const untouched = await addView(owner, base.id, { name: "Untouched", config: { groupByPropertyId: s, datePropertyId: s, sorts: [{ propertyId: s, direction: "asc" }] } });
     const stamp = async (id: string) => (await selectOne(Query.table("base_views").key([id]).columns(["updated_at"])))!.updated_at.getTime();
     const before = [await stamp(view.id), await stamp(untouched.id)];
+    await untilAfter(Math.max(...before));
     ok(await remove(base.id, g));
     const views = (await getBase(owner, base.id)).views;
     expect(views.find((v) => v.id === view.id)!.config).toEqual({

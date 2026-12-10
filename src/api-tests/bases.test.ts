@@ -1,7 +1,7 @@
 import { Query, Update, col, count } from "@hoie/database-client";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import type { Base, Row } from "client/common/bases";
-import { connect, doc, select, selectOne, startServer, type Client, type TestServer } from "./harness";
+import { connect, doc, select, selectOne, startServer, untilAfter, type Client, type TestServer } from "./harness";
 import {
   addProperty,
   addRow,
@@ -379,6 +379,7 @@ describe("POST /pages/:id/convert-to-base", () => {
 
   test("turns a page into a base seeded from the table template and answers with the base", async () => {
     const page = await newPage("Later a base", doc("kept"));
+    await untilAfter(page.updatedAt);
     const res = await writer.post(`/pages/${page.id}/convert-to-base`, {});
     expect(res.status).toBe(200);
     expect(res.body.data).toEqual({

@@ -345,3 +345,17 @@ export const until = async <T>(check: () => T | Promise<T>, timeoutMs = 5000, wh
     await Bun.sleep(25);
   }
 };
+
+/**
+ * Waits until the clock has passed `time`, a timestamp the server or the
+ * database wrote. Timestamps have millisecond resolution, so two writes in the
+ * same millisecond get the same one: a test that expects a write to be stamped
+ * later than an earlier one waits for this first. Throws if `time` is more than
+ * `timeoutMs` ahead of the clock.
+ */
+export const untilAfter = async (time: string | number | Date, timeoutMs = 1000): Promise<void> => {
+  const ms = new Date(time).getTime();
+  if (Number.isNaN(ms)) throw new Error(`not a time: ${String(time)}`);
+  if (ms - Date.now() > timeoutMs) throw new Error(`${new Date(ms).toISOString()} is more than ${timeoutMs} ms ahead of the clock`);
+  while (Date.now() <= ms) await Bun.sleep(1);
+};
