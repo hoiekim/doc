@@ -1,6 +1,6 @@
 import { ColumnDef, IndexDef, Insert, Query, TableDef, Type, Update, col, count, hours, minutes, now, seconds, type Expr } from "@hoie/database-client";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { connect, doc, select, selectOne, startServer, until, type Client, type Socket, type TestServer } from "./harness";
+import { connect, doc, select, selectOne, startServer, until, untilAfter, type Client, type Socket, type TestServer } from "./harness";
 import { ISO, errorEntry } from "./harness/logs";
 import {
   ERRORS,
@@ -227,6 +227,7 @@ describe("what a save stores", () => {
     const target = await page(doc("hello"), { title: unique("Stored") });
     const before = (await storedPage(t.db, target.id))!;
     expect(before).toMatchObject({ doc_version: 0, last_editor_id: ownerId, contributor_ids: [ownerId], text_content: "hello" });
+    await untilAfter(before.updated_at);
 
     const a = await open(writer);
     const b = await open(owner);
@@ -359,6 +360,7 @@ describe("what a save stores", () => {
     ]);
 
     // Typing into one block updates that row only.
+    await untilAfter(first[0]!.updated_at);
     await edit(owner, target, 1, [insertText(12, "!")]);
     const second = await blocksOf();
     expect(second.map((r: any) => [r.block_id, r.content])).toEqual([
@@ -1021,6 +1023,7 @@ describe("POST /pages/:id/content", () => {
   test("replaces the document, bumps the version by one and returns the page", async () => {
     const target = await page(doc("hello"), { title: "Replaced", icon: "📄" });
     const before = (await storedPage(t.db, target.id))!;
+    await untilAfter(before.updated_at);
     const res = await writer.post(`/pages/${target.id}/content`, { content: rich, ignored: true });
     expect(res.status).toBe(200);
     expect(res.headers.get("content-type")).toBe("application/json;charset=utf-8");

@@ -1,6 +1,6 @@
 import { Query, col, count } from "@hoie/database-client";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { selectOne, startServer, type Client, type TestServer } from "./harness";
+import { selectOne, startServer, untilAfter, type Client, type TestServer } from "./harness";
 import { addProperty, addRow, createBase, expectError, expectInvalid, getRow, ok, updateRow } from "./harness/base-fixtures";
 
 /**
@@ -748,6 +748,7 @@ describe("file cells", () => {
     const row = await addRow(owner, base.id, { [files.id]: full });
     // Accident: the stored object's keys come back from the database in another order than the one the
     // comparison builds, so identical files look different and the row counts as edited.
+    await untilAfter(row.updatedAt);
     const again = await updateRow(owner, base.id, row.id, { [files.id]: full });
     expect(again.cells).toEqual(row.cells);
     expect(Date.parse(again.updatedAt)).toBeGreaterThan(Date.parse(row.updatedAt));

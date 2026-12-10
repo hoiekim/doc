@@ -2,7 +2,7 @@ import { Query, col, count } from "@hoie/database-client";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
-import { select, selectOne, startServer, type ApiResponse, type Client, type TestServer } from "./harness";
+import { select, selectOne, startServer, untilAfter, type ApiResponse, type Client, type TestServer } from "./harness";
 import { rawRequest } from "./harness/raw-http";
 import { apiError } from "./harness/errors";
 
@@ -692,6 +692,7 @@ describe("POST /files?replaceId: replacing a file's content", () => {
     const file = await original();
     expect(file.mime).toBe("application/vnd.jgraph.mxfile");
     const before = await fileRow(file.id);
+    await untilAfter(before.updated_at);
     const res = await upload(owner, { pageId, replaceId: file.id, name: "ignored.png" }, "version two, longer", "text/xml; charset=utf-8");
     expect(res.status).toBe(200);
     // `name` is not looked at when replacing.

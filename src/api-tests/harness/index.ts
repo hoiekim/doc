@@ -9,6 +9,6 @@
  */
 export { Client, uniqueIp, type ApiResponse, type ClientOptions } from "./client";
 export { checkedFetch, guardResponse, HeaderPolicyError, type GuardOptions } from "./contract";
-export { database, databaseUrl, doc, plain, resetDatabase, select, selectOne, startServer, STATIC_FILES, until, type StartOptions, type TestServer } from "./server";
+export { database, databaseUrl, doc, plain, resetDatabase, select, selectOne, startServer, STATIC_FILES, until, untilAfter, type StartOptions, type TestServer } from "./server";
 export { startFakeSmtp, type FakeSmtp, type FakeSmtpOptions, type ReceivedMail } from "./smtp";
 export { connect, type ConnectOptions, type Message, type Socket } from "./ws";

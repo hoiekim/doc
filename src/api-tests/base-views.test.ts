@@ -1,7 +1,7 @@
 import { Query, col } from "@hoie/database-client";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import type { Base } from "client/common/bases";
-import { connect, select, selectOne, startServer, type Client, type Socket, type TestServer } from "./harness";
+import { connect, select, selectOne, startServer, untilAfter, type Client, type Socket, type TestServer } from "./harness";
 import { addView, createBase, expectError, expectInvalid, getBase, nextBaseEvent, ok, UUID } from "./harness/base-fixtures";
 
 let t: TestServer;
@@ -196,6 +196,7 @@ describe("POST /bases/:id/views/:viewId/update", () => {
     expect((await getBase(owner, base.id)).views.map((v) => v.name)).toEqual(["Renamed", "Table"]);
     // A blank name keeps the current one; an empty update changes nothing but the time of the update.
     const before = (await selectOne(Query.table("base_views").key([view.id]).columns(["updated_at", "creator_id"])))!;
+    await untilAfter(before.updated_at);
     expect(ok(await update(base.id, view.id, { name: "  " })).name).toBe("Renamed");
     expect(ok(await update(base.id, view.id, {}))).toEqual({ ...view, name: "Renamed", type: "calendar", position: "Zz" });
     const after = (await selectOne(Query.table("base_views").key([view.id]).columns(["updated_at", "creator_id"])))!;

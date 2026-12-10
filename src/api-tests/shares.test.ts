@@ -1,6 +1,6 @@
 import { Insert, Query, Update, col, count, now } from "@hoie/database-client";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { selectOne, startServer, type Client, type TestServer } from "./harness";
+import { selectOne, startServer, untilAfter, type Client, type TestServer } from "./harness";
 import { apiError } from "./harness/errors";
 
 /**
@@ -161,6 +161,7 @@ describe("POST /pages/:id/share: updating a share", () => {
   test("posting again keeps the share and changes only the flags that are given", async () => {
     const page = await newPage("Flags");
     const created = (await owner.post(`/pages/${page.id}/share`, {})).body.data.share;
+    await untilAfter(created.createdAt);
     const flags = async (body: unknown) => {
       const res = await owner.post(`/pages/${page.id}/share`, body);
       expect(res.status).toBe(200);
