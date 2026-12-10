@@ -27,7 +27,7 @@ export interface MonitorPush {
  *   threshold the monitor reads (`readsThreshold`); `id` not 1-128 bytes; `fields` not an object of at
  *   most 20 entries, each named with 1-64 characters (UTF-16 units) and holding a string, number, boolean
  *   or null: 400, the field named. An event with `notify`, which the monitor no longer reads, refuses the
- *   push with its own 400 (`NOTIFY_GONE`).
+ *   push with its own 400 (`NOTIFY_GONE`), read after the title and named like any field in a list.
  *
  * Text over its length (`title` 200, `detail` 4000, a field's string 500) is cut by the monitor, not
  * refused. A broken rule is answered that way and reported as a contract violation (contract.ts).
@@ -103,6 +103,7 @@ const eventProblem = (event: any): string | null => {
   if (event.severity == null) return "severity is required";
   if (!["info", "warning", "error"].includes(event.severity)) return "severity must be info, warning or error";
   if (event.title == null || BLANK.test(event.title)) return "title is required";
+  if (Object.hasOwn(event, "notify")) return NOTIFY_GONE;
   if (event.threshold != null && !readsThreshold(event.threshold)) {
     return 'threshold must be ">0", or ">N/<window>" with N at most 100000 and a window of 1s to 7d';
   }
@@ -156,8 +157,6 @@ export const startFakeMonitor = (token = "monitor-token"): FakeMonitor => {
       const list = Array.isArray(body) ? body : [body];
       if (!list.length) return refuse("event", "an empty list", answer(400, { error: "the list holds no event" }));
       if (list.length > 50) return refuse("event", `${list.length} events`, answer(400, { error: "a push holds at most 50 events" }));
-      const withNotify = list.findIndex((event) => event && typeof event === "object" && Object.hasOwn(event, "notify"));
-      if (withNotify !== -1) return refuse("event", `event ${withNotify}: notify`, answer(400, { error: NOTIFY_GONE }));
       for (const [i, event] of list.entries()) {
         const problem = eventProblem(event);
         if (problem) {

@@ -411,8 +411,19 @@ describe("the monitor", () => {
     const refused = (event: Record<string, unknown>, error: string) => ({ ...event, status: 400, body: { error } });
     const notifyGone = 'notify is no longer read: send threshold ">0" to alarm on every event';
     const unread = [">5", "0", ">", " >0", ">-1/1h", ">1/1.5h", ">1/1w", ">12345678/1h", ">100001/1h", ">1/0s", ">1/8d", ">1/169h"];
-    events.expectViolation("event", 3 + unread.length);
+    events.expectViolation("event", 5 + unread.length);
     expect(await push({ notify: true })).toEqual(refused({ notify: true }, notifyGone));
+    // In a list, the event is named, as for any field the monitor refuses; it reads `notify` after the title.
+    const pushList = async (second: Record<string, unknown>) => {
+      const res = await fetch(events.url, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${events.token}`, "Content-Type": "application/json" },
+        body: JSON.stringify([{ kind: "log.error", severity: "error", title: "boom" }, { kind: "log.error", severity: "error", ...second }]),
+      });
+      return [res.status, await res.json()];
+    };
+    expect(await pushList({ title: "boom", notify: true })).toEqual([400, { error: `event 1: ${notifyGone}` }]);
+    expect(await pushList({ notify: true })).toEqual([400, { error: "event 1: title is required" }]);
     expect(await push({ notify: false, threshold: ">0" })).toEqual(refused({ notify: false, threshold: ">0" }, notifyGone));
     expect(await push({ threshold: 0 })).toEqual(refused({ threshold: 0 }, "threshold must be a string"));
     for (const threshold of unread) {
