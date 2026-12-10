@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use doc_server::alarm::monitor_problems;
 use doc_server::app::{handle, App};
 use doc_server::auth::purge_expired_sessions;
 use doc_server::config::config;
@@ -67,7 +68,8 @@ async fn healthy() -> bool {
 }
 
 async fn run() -> Result<(), AppError> {
-    let problems = sso_problems();
+    let mut problems = sso_problems();
+    problems.extend(monitor_problems());
     if !problems.is_empty() {
         logger::error_fields("invalid configuration, not starting", json!({ "problems": problems }));
         std::process::exit(1);

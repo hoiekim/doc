@@ -28,8 +28,8 @@ Two sets of tests hold it to that behaviour:
 
 - **The API suite, `src/api-tests`** (Bun test files). It starts the server as a process of its own on an empty
   database and talks to it only as a client would: HTTP, WebSocket, the database, the files on disk, and
-  stand-ins for an SMTP server, an S3 store, an OpenID Connect provider and a Discord webhook that refuse what
-  the real services refuse. Nothing in it imports server code and expected values are literals. Every answer is
+  stand-ins for an SMTP server, an S3 store, an OpenID Connect provider, a Discord webhook and the monitor's
+  event API that refuse what the real services refuse. Nothing in it imports server code and expected values are literals. Every answer is
   also held to the server's header policy (`src/api-tests/harness/header-policy.ts`), so a header the server
   drops or starts sending fails a test; `src/api-tests/README.md` explains the checks:
 
