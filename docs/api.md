@@ -273,8 +273,9 @@ twentieth) goes in the event's `detail` instead, as a `key: value` line. Lines a
 each push with a 5-second timeout; one that can't be delivered or gets a 5xx is tried once more a second later,
 with the same ids. That includes the `503` the monitor answers when the app is over its limits and the push
 holds an event that notifies, as every error line's does; its `Retry-After` is not waited for. A `429`, which
-the monitor answers only when no event of the push notifies, holds pushing off until its `Retry-After` has
-passed, which can be hours: meanwhile a line goes to the webhook, as do those the `429` refused. A push that
+the monitor answers only when no event of the push notifies, holds pushing off for its `Retry-After` in seconds,
+at least 1 and at most 10 minutes, or for a minute without a number of seconds: meanwhile a line goes to the
+webhook, as do those the `429` refused. A push that
 fails is logged as a warning, `pushing alarms to the monitor failed`, at most once a minute, and its lines go to
 the webhook as below; so does a line that finds 1 MiB of alarms still waiting for the monitor.
 

@@ -20,6 +20,7 @@ import { startFakeWebhook, type FakeWebhook } from "./harness/webhook";
 const servers: TestServer[] = [];
 const hooks: FakeWebhook[] = [];
 const monitors: FakeMonitor[] = [];
+const stops: (() => Promise<void>)[] = [];
 let owner: Client;
 let ownerId: string;
 
@@ -35,6 +36,7 @@ afterEach(async () => {
   await Promise.all(servers.splice(0).map((server) => server.close()));
   await Promise.all(hooks.splice(0).map((hook) => hook.stop()));
   await Promise.all(monitors.splice(0).map((monitor) => monitor.stop()));
+  await Promise.all(stops.splice(0).map((stop) => stop()));
 });
 
 const start = async (env: Record<string, string | undefined> = {}) => {
@@ -53,6 +55,24 @@ const monitor = () => {
   const events = startFakeMonitor();
   monitors.push(events);
   return events;
+};
+
+/** A monitor that can't be reached: it closes each connection at once, and counts them. */
+const hangingUp = () => {
+  let connections = 0;
+  const listener = Bun.listen({
+    hostname: "127.0.0.1",
+    port: 0,
+    socket: {
+      open(socket) {
+        connections++;
+        socket.end();
+      },
+      data() {},
+    },
+  });
+  stops.push(async () => listener.stop(true));
+  return { url: `http://127.0.0.1:${listener.port}/events`, connections: () => connections };
 };
 
 /** The settings that push alarms to `events`. */
@@ -262,9 +282,11 @@ describe("the monitor", () => {
 
   test("a monitor that can't be reached: after one retry the webhook gets the alarm, and the failure is a warning", async () => {
     const hook = webhook();
-    const t = await start({ DISCORD_ALARM_WEBHOOK: hook.url, MONITOR_EVENTS_URL: "http://127.0.0.1:1/events", MONITOR_EVENTS_TOKEN: "monitor-token" });
+    const unreachable = hangingUp();
+    const t = await start({ DISCORD_ALARM_WEBHOOK: hook.url, MONITOR_EVENTS_URL: unreachable.url, MONITOR_EVENTS_TOKEN: "monitor-token" });
     expect((await sameSessionOn(t, owner).post("/client-error", { message: "boom" })).status).toBe(200);
     expect(await hook.waitFor(1)).toEqual([clientErrorPost("boom")]);
+    expect(unreachable.connections()).toBe(2);
     expect(warnings(t).map(errorEntry)).toEqual([{ t: expect.stringMatching(ISO), level: "warn", msg: "pushing alarms to the monitor failed" }]);
     expect(errorLines(t)).toHaveLength(1);
     expect(t.logs.join("\n")).not.toContain("monitor-token");
