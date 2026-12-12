@@ -227,11 +227,15 @@ describe("the monitor", () => {
 
   const warnings = (t: TestServer) => t.logEntries().filter((entry) => entry.level === "warn");
 
-  /** The event of a `client error` line with these fields. */
+  /**
+   * The event of a `client error` line with these fields: alarmed on every time, and with no `notify`, which
+   * the monitor refuses (`toEqual` fails on a key this does not list).
+   */
   const clientErrorEvent = (fields: Record<string, unknown>) => ({
     id: expect.stringMatching(UUID),
     kind: "log.error",
     severity: "error",
+    threshold: ">0",
     title: "client error",
     key: "client error",
     fields: { ...fields, userId: ownerId },
@@ -349,10 +353,10 @@ describe("the monitor", () => {
     }
   }, 15_000);
 
-  test("after a 429 nothing is pushed until its Retry-After has passed, and alarms, which all notify, go to the webhook meanwhile", async () => {
+  test("after a 429 nothing is pushed until its Retry-After has passed, and alarms, all with threshold >0, go to the webhook meanwhile", async () => {
     const hook = webhook();
     const events = monitor();
-    // The monitor answers 429 only to a push with no event that notifies (an older one to any push over the limit).
+    // The monitor answers 429 only to a push with no event whose threshold is ">0" (an older one to any push over the limit).
     events.status = 429;
     events.retryAfter = "2";
     // Nothing listens on port 1, so an invitation mail fails and logs an error.
@@ -393,6 +397,42 @@ describe("the monitor", () => {
     }
     expect(events.pushes).toEqual([]);
   }, 15_000);
+
+  test("the fake monitor refuses an event with notify, or with a threshold the monitor does not read", async () => {
+    const events = monitor();
+    const push = async (event: Record<string, unknown>): Promise<Record<string, unknown>> => {
+      const res = await fetch(events.url, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${events.token}`, "Content-Type": "application/json" },
+        body: JSON.stringify([{ kind: "log.error", severity: "error", title: "boom", ...event }]),
+      });
+      return { ...event, status: res.status, body: await res.json() };
+    };
+    const refused = (event: Record<string, unknown>, error: string) => ({ ...event, status: 400, body: { error } });
+    const notifyGone = 'notify is no longer read: send threshold ">0" to alarm on every event';
+    const unread = [">5", "0", ">", " >0", ">-1/1h", ">1/1.5h", ">1/1w", ">12345678/1h", ">100001/1h", ">1/0s", ">1/8d", ">1/169h"];
+    events.expectViolation("event", 5 + unread.length);
+    expect(await push({ notify: true })).toEqual(refused({ notify: true }, notifyGone));
+    // In a list, the event is named, as for any field the monitor refuses; it reads `notify` after the title.
+    const pushList = async (second: Record<string, unknown>) => {
+      const res = await fetch(events.url, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${events.token}`, "Content-Type": "application/json" },
+        body: JSON.stringify([{ kind: "log.error", severity: "error", title: "boom" }, { kind: "log.error", severity: "error", ...second }]),
+      });
+      return [res.status, await res.json()];
+    };
+    expect(await pushList({ title: "boom", notify: true })).toEqual([400, { error: `event 1: ${notifyGone}` }]);
+    expect(await pushList({ notify: true })).toEqual([400, { error: "event 1: title is required" }]);
+    expect(await push({ notify: false, threshold: ">0" })).toEqual(refused({ notify: false, threshold: ">0" }, notifyGone));
+    expect(await push({ threshold: 0 })).toEqual(refused({ threshold: 0 }, "threshold must be a string"));
+    for (const threshold of unread) {
+      expect(await push({ threshold })).toEqual(refused({ threshold }, 'threshold must be ">0", or ">N/<window>" with N at most 100000 and a window of 1s to 7d'));
+    }
+    const read = [">0", ">0/1h", ">20/1h", ">100000/7d", ">1/1s", ">1/604800s", ">1/10080m", ">1/168h"];
+    for (const threshold of read) expect(await push({ threshold })).toEqual({ threshold, status: 202, body: { accepted: 1, duplicates: 0 } });
+    expect(events.events.map((event) => event.threshold)).toEqual(read);
+  });
 
   test("the server refuses to start with a MONITOR_EVENTS_URL that is not an http or https URL", async () => {
     const server = await startServer({ env: { MONITOR_EVENTS_URL: "monitor.example.com/events", MONITOR_EVENTS_TOKEN: "monitor-token" }, keepDatabase: true, expectExit: true });
