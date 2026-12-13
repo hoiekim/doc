@@ -160,7 +160,7 @@ Every user belongs to the default group.
 | GET | `/pages/:page` | | `{ page, space, breadcrumbs: [treeItem], canEdit }` with `content` and `docVersion` |
 | POST | `/pages` (writer) | `{ spaceId, parentId?, title?, icon?, content?, afterId? }` | `{ page }`; placed after `afterId` or last among siblings. |
 | POST | `/pages/:id/update` (writer) | `{ title?, icon?, cover? }` | `{ page }` |
-| POST | `/pages/:id/content` (writer) | `{ content, append? }` | `{ page }`; replaces the whole document (an import), or with `append: true` adds `content`'s blocks at its end, in place of a page that holds one empty paragraph. Open editors receive it as a step. `400` when it does not fit the document format or is too large, `503` on a copy of the server that does not run realtime. |
+| POST | `/pages/:id/content` (writer) | `{ content, append? }` | `{ page }`; replaces the whole document (an import), or with `append: true` adds `content`'s blocks at its end, before the page's footnotes, or in place of a page that holds one empty paragraph; `400` when both the page and `content` have footnotes. Open editors receive it as a step. `400` when it does not fit the document format or is too large, `503` on a copy of the server that does not run realtime. |
 | POST | `/pages/:id/move` (writer) | `{ parentId: id|null, afterId: id|null }` | `{ page }`; `afterId: null` = first. Rejects moving under itself or a descendant. |
 | POST | `/pages/:id/move-to-space` (writer in both) | `{ spaceId }` | `{ page }`; moves the subtree, becomes a root page at the end. |
 | POST | `/pages/:id/duplicate` (writer) | `{ spaceId? }` | `{ page }`; copies the subtree (titles get `Copy of `), copies files, strips comment marks. |
@@ -349,8 +349,10 @@ lists `create_page` (`POST /pages`), `update_page` (`POST /pages/:id/content` fo
 `POST /pages/:id/update` for its title), `append_to_page` (`POST /pages/:id/content` with `append`), `add_comment`
 (`POST /comments`) and `resolve_comment` (`POST /comments/:id/resolve`). Text comes as Markdown, at most 500,000
 characters, converted as a paste into the editor converts it; Markdown nested more than 64 levels deep, too complex
-to convert, or making more than 20,000 nodes and marks (a long page makes a few thousand) is refused, and so is a
-call while other Markdown is being converted and three more wait. `update_page`
+to convert, making more than 3,000 nodes and marks (a long page makes a few thousand; longer text is written in
+parts, the rest with `append_to_page`) or copying more than 8 MB of lines for blocks inside blocks is refused.
+Writes run one at a time, and a write while three more wait is refused as busy. `append_to_page` puts its text before the
+page's footnotes, and refuses text with footnotes of its own on a page that has them. `update_page`
 checks a title before it sends anything, so a refused title leaves the text as it was. Nothing deletes or moves pages. What a route refuses comes back as a tool result with
 `isError`.
 

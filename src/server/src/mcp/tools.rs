@@ -24,7 +24,7 @@ use crate::common::editor::doc_schema::schema;
 use crate::common::editor::markdown_parse::markdown_to_doc;
 use crate::http::{AppError, Body, Ctx, Reply, Result, Router};
 use crate::routes::pages::TITLE_RULE;
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, SemaphorePermit};
 use crate::validate::input;
 
 /// The longest page text `read_page` returns, in characters.
@@ -37,8 +37,8 @@ const MAX_ROUTE_BYTES: usize = (MAX_PAGE_CHARS + 1) * 4;
 /// at most 1 MiB anyway (`server::MESSAGE_LIMIT`).
 const MAX_MARKDOWN_CHARS: usize = 500_000;
 
-/// The result while other Markdown is being converted and more waits.
-const BUSY: &str = "Other Markdown is being converted. Try again in a moment.";
+/// The result while another write runs and more wait.
+const BUSY: &str = "Other changes are being written. Try again in a moment.";
 
 fn router() -> &'static Router {
     static ROUTER: OnceLock<Router> = OnceLock::new();
@@ -443,26 +443,31 @@ fn tidy(node: &mut Value) {
     *content = kept;
 }
 
-/// The document Markdown converts to, or why it can't be one.
-async fn markdown_doc(markdown: String) -> Result<std::result::Result<Value, String>> {
-    // One conversion at a time, and a few waiting: each may hold up to about
-    // 40 MB (`tests/markdown_memory.rs`), and the server's memory is small.
-    // A call past those is refused rather than held with its input.
-    static WAITING: Semaphore = Semaphore::const_new(4);
-    static CONVERTING: Semaphore = Semaphore::const_new(1);
-    markdown_doc_in_turn(&WAITING, &CONVERTING, markdown).await
+/// A write tool's turn: a place among the few that may wait, then the one
+/// turn to write, both held until the tool has its answer.
+struct Turn<'a> {
+    _place: SemaphorePermit<'a>,
+    _turn: SemaphorePermit<'a>,
 }
 
-/// `markdown_doc`, holding a place among `waiting` and then a turn of
-/// `converting` while it converts.
-async fn markdown_doc_in_turn(waiting: &Semaphore, converting: &Semaphore, markdown: String) -> Result<std::result::Result<Value, String>> {
+/// A turn of `writing`, waiting with a place of `waiting`; `None` when every
+/// place is taken. A write holds its converted document and the route's
+/// copies of it, tens of megabytes at the limits, and the server's memory is
+/// small: writes take turns, and a call past the few waiting is refused
+/// rather than held with its input.
+async fn take_turn<'a>(waiting: &'a Semaphore, writing: &'a Semaphore) -> Result<Option<Turn<'a>>> {
+    let Ok(place) = waiting.try_acquire() else {
+        return Ok(None);
+    };
+    let turn = writing.acquire().await.map_err(AppError::other)?;
+    Ok(Some(Turn { _place: place, _turn: turn }))
+}
+
+/// The document Markdown converts to, or why it can't be one.
+async fn markdown_doc(markdown: String) -> Result<std::result::Result<Value, String>> {
     if markdown.chars().count() > MAX_MARKDOWN_CHARS {
         return Ok(Err(format!("markdown is longer than {MAX_MARKDOWN_CHARS} characters.")));
     }
-    let Ok(_place) = waiting.try_acquire() else {
-        return Ok(Err(BUSY.into()));
-    };
-    let _turn = converting.acquire().await.map_err(AppError::other)?;
     let converted = tokio::task::spawn_blocking(move || {
         markdown_to_doc(&markdown).map(|mut doc| {
             tidy(&mut doc);
@@ -518,6 +523,12 @@ async fn write(user: &AuthUser, name: &str, args: &Args<'_>) -> Result<std::resu
             }
         };
     }
+    // One write at a time, with three waiting (`take_turn`).
+    static WAITING: Semaphore = Semaphore::const_new(4);
+    static WRITING: Semaphore = Semaphore::const_new(1);
+    let Some(_turn) = take_turn(&WAITING, &WRITING).await? else {
+        return Ok(Err(error_result(BUSY)));
+    };
     Ok(Ok(match name {
         "create_page" => {
             let space_id = arg!(args.required("spaceId"));
@@ -810,17 +821,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn conversions_take_turns_and_too_many_waiting_are_refused() {
-        let (waiting, converting) = (Semaphore::new(2), Semaphore::new(1));
-        let turn = converting.acquire().await.unwrap();
-        // One waits for the turn; with it, every place is taken.
-        let first = markdown_doc_in_turn(&waiting, &converting, "first".into());
-        tokio::pin!(first);
-        assert!(futures_util::poll!(first.as_mut()).is_pending());
-        let _other = waiting.try_acquire().unwrap();
-        assert_eq!(markdown_doc_in_turn(&waiting, &converting, "second".into()).await.unwrap(), Err(BUSY.into()));
-        drop(turn);
-        assert_eq!(first.await.unwrap().unwrap()["content"][0]["content"][0]["text"], json!("first"));
+    async fn writes_take_turns_and_too_many_waiting_are_refused() {
+        let (waiting, writing) = (Semaphore::new(2), Semaphore::new(1));
+        let first = take_turn(&waiting, &writing).await.unwrap().unwrap();
+        // The second waits for the first's turn; with it, every place is taken.
+        let second = take_turn(&waiting, &writing);
+        tokio::pin!(second);
+        assert!(futures_util::poll!(second.as_mut()).is_pending());
+        assert!(take_turn(&waiting, &writing).await.unwrap().is_none());
+        drop(first);
+        let second = second.await.unwrap().unwrap();
+        // A turn is held until it is dropped: a place is free, the turn is not.
+        let third = take_turn(&waiting, &writing);
+        tokio::pin!(third);
+        assert!(futures_util::poll!(third.as_mut()).is_pending());
+        drop(second);
+        assert!(third.await.unwrap().is_some());
     }
 
     #[test]

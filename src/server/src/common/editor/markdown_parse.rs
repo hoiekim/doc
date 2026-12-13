@@ -57,18 +57,21 @@ pub const MAX_DEPTH: usize = 64;
 pub const MAX_WORK: u64 = 50_000_000;
 
 /// Nodes and marks the parser may build in all. Each costs one to two
-/// kilobytes as JSON values; with `MAX_COPIED`, this keeps a conversion
-/// under about 40 MB (`tests/markdown_memory.rs` measures the worst inputs).
-/// A long page, with every paragraph and run of formatting counted, makes a
-/// few thousand.
-pub const MAX_OUTPUT: u64 = 20_000;
+/// kilobytes as JSON values here, and several more once the page's routes
+/// and live editing session take the document in; at this limit a whole
+/// write, conversion and route together, peaks around 25 MB of the server's
+/// memory (`tests/markdown_memory.rs` measures conversion,
+/// `src/api-tests/mcp-write-memory.test.ts` a running server). A long page,
+/// every paragraph and run of formatting counted, makes a few thousand;
+/// longer text is written in parts.
+pub const MAX_OUTPUT: u64 = 3_000;
 
 /// Bytes of lines the parser may hold for blocks inside blocks, in all. Each
 /// block that holds others (a quote, a callout, `<details>`, a list item, a
 /// footnote) parses a copy of its lines, kept while its inner blocks are
 /// parsed, so a body nested many levels deep is held once for every level.
 /// A line also costs its `String`, counted as 32 bytes.
-pub const MAX_COPIED: u64 = 16_000_000;
+pub const MAX_COPIED: u64 = 8_000_000;
 const LINE_COST: usize = 32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -556,6 +559,7 @@ impl Parser {
                 // while deeper levels are.
                 let (summary, open, inner_lines) = {
                     let joined = body.join("\n");
+                    drop(body);
                     let summary = js_re!(r"<summary>([\s\S]*?)<\/summary>", true)
                         .captures(&joined)
                         .and_then(|m| group(&m, 1).map(str::to_string))
@@ -1441,9 +1445,9 @@ mod tests {
         assert_eq!(markdown_to_doc(&"a\n\n".repeat(30_000)), Err(ParseError::TooLarge));
         assert_eq!(markdown_to_doc(&"**a** ".repeat(30_000)), Err(ParseError::TooLarge));
         // A long page is far inside the limit.
-        let page = "## Notes\n\nSome **bold** and *italic* text with a [link](https://example.com).\n\n- one\n- two\n\n".repeat(500);
+        let page = "## Notes\n\nSome **bold** and *italic* text with a [link](https://example.com).\n\n- one\n- two\n\n".repeat(120);
         assert!(markdown_to_doc(&page).is_ok());
-        let table = "| a | b | c |\n| - | - | - |\n".to_string() + &"| x | y | z |\n".repeat(1_000);
+        let table = "| a | b | c |\n| - | - | - |\n".to_string() + &"| x | y | z |\n".repeat(200);
         assert!(markdown_to_doc(&table).is_ok());
     }
 

@@ -34,7 +34,7 @@ unsafe impl GlobalAlloc for Counting {
 static ALLOCATOR: Counting = Counting;
 
 /// The most one conversion may hold at once, beyond its input.
-const CEILING: usize = 48 * 1024 * 1024;
+const CEILING: usize = 24 * 1024 * 1024;
 
 /// Bytes allocated at the peak of converting `input`, beyond what was held
 /// before, and the outcome.
@@ -59,11 +59,11 @@ fn conversion_stays_under_its_memory_ceiling() {
         ("callouts around many paragraphs", nested(":::note", ":::", 60, &paragraphs)),
         ("quotes around a long text", format!("{}x\n", "> ".repeat(60)).repeat(4_000)),
         ("list items around a long text", (0..60).map(|level| format!("{}- item\n", "  ".repeat(level))).collect::<String>() + &format!("{}{}", " ".repeat(120), "text\n").repeat(3_000)),
-        ("paragraphs up to the limit", "a\n\n".repeat(9_900)),
+        ("paragraphs up to the limit", "a\n\n".repeat(1_450)),
         ("a row standing for empty cells", "a".to_string() + &"|".repeat(700) + "\n-\n" + &"|\n".repeat(400)),
         ("a footnote listed twice", format!("[^a]\n\n[^a]: {}", "**b** ".repeat(9_000))),
-        ("a smaller footnote listed twice", format!("[^a]\n\n[^a]: {}", "**b** ".repeat(3_000))),
-        ("details around paragraphs up to the limit", nested("<details>", "</details>", 8, &"a\n\n".repeat(9_800))),
+        ("a smaller footnote listed twice", format!("[^a]\n\n[^a]: {}", "**b** ".repeat(450))),
+        ("details around paragraphs up to the limit", nested("<details>", "</details>", 8, &"a\n\n".repeat(1_450))),
     ];
     for (name, input) in cases {
         assert!(input.chars().count() <= 500_000, "{name}: {} characters", input.chars().count());

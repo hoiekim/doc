@@ -287,6 +287,7 @@ async fn replace_content(ctx: &mut Ctx) -> Result<Reply> {
         Ok(false) => Err(not_found("Page")),
         Err(ReplaceError::TooLarge) => Err(bad_request("content is too large")),
         Err(ReplaceError::Invalid) => Err(bad_request("Content does not fit the document format")),
+        Err(ReplaceError::FootnotesOnBoth) => Err(bad_request("Content with footnotes cannot be appended to a page that has footnotes")),
         Err(ReplaceError::Other(error)) => Err(error),
     }
 }

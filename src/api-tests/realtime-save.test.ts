@@ -1,4 +1,5 @@
 import { ColumnDef, IndexDef, Insert, Query, TableDef, Type, Update, col, count, hours, minutes, now, seconds, type Expr } from "@hoie/database-client";
+import { markdownToDoc } from "client/common/editor/markdown";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { connect, doc, select, selectOne, startServer, until, untilAfter, type Client, type Socket, type TestServer } from "./harness";
 import { ISO, errorEntry } from "./harness/logs";
@@ -1212,6 +1213,26 @@ describe("POST /pages/:id/content", () => {
     expect(refused.status).toBe(400);
     expect(refused.body).toEqual({ error: { code: "invalid_input", message: "append must be a boolean" } } as never);
     expect((await storedPage(t.db, target.id))!.content).toEqual(doc("only"));
+  });
+
+  test("with append, the content goes before the page's footnotes, and content with footnotes of its own is refused", async () => {
+    // A page keeps one list of footnotes, at its end.
+    const noted = markdownToDoc("Claim[^1]\n\n[^1]: Source.");
+    const [claim, footnotes] = noted.content!;
+    const target = await page(noted);
+    const res = await owner.post(`/pages/${target.id}/content`, { content: doc("more"), append: true });
+    expect(res.status).toBe(200);
+    expect(res.body.data.page.content).toEqual({ type: "doc", content: [claim, ...doc("more").content, footnotes] });
+
+    const refused = await owner.post(`/pages/${target.id}/content`, { content: markdownToDoc("Also[^2]\n\n[^2]: Other."), append: true });
+    expect(refused.status).toBe(400);
+    expect(refused.body).toEqual({
+      error: { code: "invalid_input", message: "Content with footnotes cannot be appended to a page that has footnotes" },
+    } as never);
+    expect((await storedPage(t.db, target.id))!.content).toEqual({ type: "doc", content: [claim, ...doc("more").content, footnotes] });
+    // Replacing is not appending: the new content's footnotes take the old ones' place.
+    const replaced = await owner.post(`/pages/${target.id}/content`, { content: markdownToDoc("Also[^2]\n\n[^2]: Other.") });
+    expect(replaced.status).toBe(200);
   });
 
   test("content that is a document but does not fit the schema is refused", async () => {

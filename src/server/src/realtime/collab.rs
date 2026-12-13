@@ -17,7 +17,7 @@ use crate::common::editor::doc_schema::empty_doc;
 use crate::common::editor::model::children;
 use crate::common::editor::sanitize::sanitize_step;
 use crate::common::editor::steps::is_step;
-use crate::common::editor::tokens::{content_size, nodes_to_items};
+use crate::common::editor::tokens::{content_size, node_size, nodes_to_items};
 use crate::common::ids::is_uuid;
 use crate::http::{AppError, Result};
 use crate::jsutil::{is_integer, js_json, js_number, number_json, utf16_len};
@@ -590,6 +590,9 @@ pub async fn disconnect(ws: &SocketRef) -> Result<()> {
 pub enum ReplaceError {
     TooLarge,
     Invalid,
+    /// Appended content with footnotes, on a page that has footnotes: a page
+    /// holds one list of them, and the two would be numbered alike.
+    FootnotesOnBoth,
     Other(AppError),
 }
 
@@ -604,8 +607,9 @@ impl From<AppError> for ReplaceError {
 pub enum Placement {
     /// In place of everything the page holds.
     Replace,
-    /// After everything the page holds; in place of it when the page holds
-    /// only one empty paragraph, as a new page does.
+    /// After everything the page holds, before its footnotes if it has
+    /// them; in place of it when the page holds only one empty paragraph, as
+    /// a new page does.
     Append,
 }
 
@@ -614,12 +618,27 @@ fn is_blank(doc: &Value) -> bool {
     matches!(children(doc), [only] if only.get("type").and_then(Value::as_str) == Some("paragraph") && children(only).is_empty())
 }
 
-/// The range a placement replaces in a document of `doc`.
-fn placement_range(doc: &Value, placement: Placement) -> (usize, usize) {
+fn is_footnotes(node: &Value) -> bool {
+    node.get("type").and_then(Value::as_str) == Some("footnotes")
+}
+
+/// The range a placement of `content` replaces in a document of `doc`.
+/// Footnotes end a document (`block+ footnotes?`), so content is appended
+/// before the page's own.
+fn placement_range(doc: &Value, content: &Value, placement: Placement) -> std::result::Result<(usize, usize), ReplaceError> {
     let size = content_size(doc);
-    match placement {
-        Placement::Append if !is_blank(doc) => (size, size),
-        _ => (0, size),
+    if placement == Placement::Replace || is_blank(doc) {
+        return Ok((0, size));
+    }
+    match children(doc).last() {
+        Some(footnotes) if is_footnotes(footnotes) => {
+            if children(content).iter().any(is_footnotes) {
+                return Err(ReplaceError::FootnotesOnBoth);
+            }
+            let at = size - node_size(footnotes);
+            Ok((at, at))
+        }
+        _ => Ok((size, size)),
     }
 }
 
@@ -633,7 +652,7 @@ async fn replace_in(
 ) -> std::result::Result<(), ReplaceError> {
     let epoch = {
         let mut st = session.state();
-        let (from, to) = placement_range(&st.authority.doc, placement);
+        let (from, to) = placement_range(&st.authority.doc, content, placement)?;
         let step = json!({ "stepType": "replace", "from": from, "to": to, "slice": nodes_to_items(children(content)) });
         let version = st.authority.version;
         let accepted = st.authority.receive(version, vec![step], "server").map_err(|e| ReplaceError::Other(AppError::other(e)))?;
@@ -763,14 +782,24 @@ mod tests {
         let paragraph = |text: &str| json!({ "type": "paragraph", "content": [{ "type": "text", "text": text }] });
         let blank = crate::common::editor::doc_schema::empty_doc();
         let filled = json!({ "type": "doc", "content": [paragraph("ab")] });
+        let added = json!({ "type": "doc", "content": [paragraph("c")] });
+        let range = |doc: &Value, content: &Value, placement| placement_range(doc, content, placement).ok();
         // A paragraph holding "ab" is 4 positions: its open, two characters, its close.
-        assert_eq!(placement_range(&filled, Placement::Append), (4, 4));
-        assert_eq!(placement_range(&filled, Placement::Replace), (0, 4));
-        assert_eq!(placement_range(&blank, Placement::Append), (0, 2));
-        assert_eq!(placement_range(&blank, Placement::Replace), (0, 2));
+        assert_eq!(range(&filled, &added, Placement::Append), Some((4, 4)));
+        assert_eq!(range(&filled, &added, Placement::Replace), Some((0, 4)));
+        assert_eq!(range(&blank, &added, Placement::Append), Some((0, 2)));
+        assert_eq!(range(&blank, &added, Placement::Replace), Some((0, 2)));
         let two_blank = json!({ "type": "doc", "content": [{ "type": "paragraph" }, { "type": "paragraph" }] });
-        assert_eq!(placement_range(&two_blank, Placement::Append), (4, 4));
+        assert_eq!(range(&two_blank, &added, Placement::Append), Some((4, 4)));
         let heading = json!({ "type": "doc", "content": [{ "type": "heading", "attrs": { "level": 1 } }] });
-        assert_eq!(placement_range(&heading, Placement::Append), (2, 2));
+        assert_eq!(range(&heading, &added, Placement::Append), Some((2, 2)));
+        // Before the page's footnotes, which end it; a second list of them is refused.
+        let footnotes = json!({ "type": "footnotes", "content": [{ "type": "footnote", "attrs": { "id": "fn:1", "data-id": "1" }, "content": [paragraph("n")] }] });
+        let with_notes = json!({ "type": "doc", "content": [paragraph("ab"), footnotes] });
+        assert_eq!(range(&with_notes, &added, Placement::Append), Some((4, 4)));
+        let added_notes = json!({ "type": "doc", "content": [paragraph("c"), footnotes] });
+        assert!(matches!(placement_range(&with_notes, &added_notes, Placement::Append), Err(ReplaceError::FootnotesOnBoth)));
+        assert_eq!(range(&with_notes, &added_notes, Placement::Replace), Some((0, content_size(&with_notes))));
+        assert_eq!(range(&filled, &added_notes, Placement::Append), Some((4, 4)));
     }
 }

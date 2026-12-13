@@ -127,6 +127,8 @@ export interface TestServer {
   /** `http://localhost:<port>` */
   base: string;
   port: number;
+  /** The server process's id. */
+  pid: number;
   /** The suite's client on the server's database. */
   db: DbClient;
   smtp: FakeSmtp;
@@ -238,6 +240,7 @@ export const startServer = async (options: StartOptions = {}): Promise<TestServe
   const server: TestServer = {
     base,
     port,
+    pid: proc.pid,
     db: connection,
     smtp,
     outbox: smtp.outbox,
