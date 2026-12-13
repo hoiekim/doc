@@ -343,6 +343,7 @@ describe("sign-in, sessions and passwords", () => {
         access_hash: null,
         access_expires_at: null,
         refresh_hash: null,
+        previous_refresh_hash: null,
       });
       expect(row.last_seen_at).toEqual(row.created_at);
       expect(row.created_at.getTime()).toBeGreaterThanOrEqual(before - 2000);

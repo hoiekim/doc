@@ -2,123 +2,48 @@ import { Query, Update, col, now, seconds } from "@hoie/database-client";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { doc, select, startServer, type Client, type TestServer } from "./harness";
 import { ISO, UUID, sha256 } from "./harness/admin";
+import {
+  BASE,
+  REDIRECT,
+  allow,
+  callTool,
+  connected,
+  connector,
+  dataResult,
+  decide,
+  exchange,
+  form,
+  grantRows,
+  json,
+  register,
+  rpc,
+  tokenOf,
+  tokenRequest,
+} from "./harness/mcp";
 import { createPage, createSpace, data } from "./harness/spaces-pages";
 
 /*
  * The MCP connector: OAuth discovery, client registration, the consent page with a password, the token
  * endpoint, the JSON-RPC endpoint and its tools, and the grant as one of its person's sessions. Single sign-on
- * is off here (its consent is covered by the Rust tests of `mcp::oauth`).
+ * is off here; its consent is in mcp-sso.test.ts.
  */
-
-const BASE = "http://doc.test";
-const REDIRECT = "https://agent.example/callback";
-const tokenOf = (kind: string) => new RegExp(`^${kind}\\.[0-9a-f-]{36}\\.[A-Za-z0-9_-]{43}$`);
 
 let t: TestServer;
 let owner: Client;
 let space: any;
+let archive: any;
 let page: any;
-
-const base64url = (bytes: ArrayBuffer | Uint8Array) => Buffer.from(bytes as ArrayBuffer).toString("base64url");
-const challengeOf = (verifier: string) => base64url(new Bun.CryptoHasher("sha256").update(verifier).digest() as Uint8Array);
-
-const json = async (res: Response) => ({ status: res.status, body: await res.json() });
-
-const register = async (client: Client, body: Record<string, unknown>) =>
-  json(await client.fetch("/oauth/register", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) }));
-
-const form = (fields: Record<string, string>) => new URLSearchParams(fields).toString();
-
-const tokenRequest = (client: Client, fields: Record<string, string>, headers: Record<string, string> = {}) =>
-  client.fetch("/oauth/token", { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded", ...headers }, body: form(fields) });
-
-const rpc = (client: Client, accessToken: string | null, body: unknown, headers: Record<string, string> = {}) =>
-  client.fetch("/mcp", {
-    method: "POST",
-    headers: { "content-type": "application/json", ...(accessToken ? { authorization: `Bearer ${accessToken}` } : {}), ...headers },
-    body: JSON.stringify(body),
-  });
-
-/** A connector, registered, with the PKCE verifier and state of its authorization request. */
-interface Connector {
-  clientId: string;
-  verifier: string;
-  params: Record<string, string>;
-}
-
-const connector = async (client: Client, name = "Agent"): Promise<Connector> => {
-  const registered = await register(client, { client_name: name, redirect_uris: [REDIRECT], token_endpoint_auth_method: "none" });
-  expect(registered.status).toBe(201);
-  const verifier = base64url(crypto.getRandomValues(new Uint8Array(40)));
-  return {
-    clientId: registered.body.client_id,
-    verifier,
-    params: {
-      response_type: "code",
-      client_id: registered.body.client_id,
-      redirect_uri: REDIRECT,
-      code_challenge: challengeOf(verifier),
-      code_challenge_method: "S256",
-      state: "st-1",
-      scope: "doc.read",
-      resource: `${BASE}/mcp`,
-    },
-  };
-};
-
-/** The consent page's answer, posted the way the page's own form posts it. */
-const decide = (client: Client, c: Connector, fields: Record<string, string>, headers: Record<string, string> = { "sec-fetch-site": "same-origin" }) =>
-  client.fetch("/oauth/authorize", {
-    method: "POST",
-    headers: { "content-type": "application/x-www-form-urlencoded", ...headers },
-    body: form({ ...c.params, ...fields }),
-  });
-
-/** Allows `c` as owner@example.com, by the consent form's email and password; the code it is sent back with. */
-const allow = async (client: Client, c: Connector, email = "owner@example.com", password = "owner-password") => {
-  const res = await decide(client, c, { decision: "allow", email, password });
-  expect(res.status).toBe(302);
-  const location = new URL(res.headers.get("location")!);
-  expect(`${location.origin}${location.pathname}`).toBe(REDIRECT);
-  expect([...location.searchParams.keys()]).toEqual(["code", "state", "iss"]);
-  expect(location.searchParams.get("state")).toBe("st-1");
-  expect(location.searchParams.get("iss")).toBe(BASE);
-  expect(location.searchParams.get("code")).toMatch(tokenOf("code"));
-  return location.searchParams.get("code")!;
-};
-
-const exchange = (client: Client, c: Connector, code: string) =>
-  tokenRequest(client, { grant_type: "authorization_code", code, redirect_uri: REDIRECT, code_verifier: c.verifier, client_id: c.clientId });
-
-/** A connector allowed by the owner, with its first tokens. */
-const connected = async (client: Client, name = "Agent") => {
-  const c = await connector(client, name);
-  const tokens = await json(await exchange(client, c, await allow(client, c)));
-  expect(tokens.status).toBe(200);
-  return { ...c, access: tokens.body.access_token as string, refresh: tokens.body.refresh_token as string };
-};
-
-const callTool = async (client: Client, accessToken: string, name: string, args: Record<string, unknown> = {}) => {
-  const res = await json(await rpc(client, accessToken, { jsonrpc: "2.0", id: 7, method: "tools/call", params: { name, arguments: args } }));
-  expect(res).toEqual({ status: 200, body: { jsonrpc: "2.0", id: 7, result: expect.anything() } });
-  return res.body.result;
-};
-
-/** A tool's result as the server writes it: the structured content, and the same as pretty JSON text. */
-const dataResult = (structured: unknown) => ({
-  content: [{ type: "text", text: JSON.stringify(structured, null, 2) }],
-  structuredContent: structured,
-  isError: false,
-});
-
-const grantRows = (clientId: string) =>
-  select(Query.table("sessions").filter(col("client_id").eq(clientId)).columns(["id", "code_hash", "access_hash", "refresh_hash", "expires_at"]));
-
+let child: any;
 beforeAll(async () => {
   t = await startServer();
   ({ owner } = await t.setupOwner());
   space = await createSpace(owner, "Library", "library");
+  archive = await createSpace(owner, "Archive", "archive");
   page = await createPage(owner, { spaceId: space.id, title: "Zeppelin notes", content: doc("Airships float on lifting gas.") });
+  child = await createPage(owner, { spaceId: space.id, parentId: page.id, title: "Hangar", content: doc("Where the zeppelin sleeps.") });
+  await createPage(owner, { spaceId: space.id, title: "Airship log", content: doc("A zeppelin went by.") });
+  await createPage(owner, { spaceId: archive.id, title: "Old zeppelin", content: doc("Kept for the record.") });
+  data(await owner.post("/comments", { pageId: page.id, body: doc("Check the gas figures.") }));
 });
 
 afterAll(async () => {
@@ -233,12 +158,10 @@ describe("POST /oauth/register", () => {
     expect(await json(await client.fetch("/oauth/register", { method: "POST", headers: { "content-type": "application/json" }, body: "[]" }))).toEqual(
       refused(400, "invalid_client_metadata", "The registration must be a JSON object."),
     );
-    const noUris = await register(client, { client_name: "X" });
-    expect(noUris.status).toBe(400);
-    expect(noUris.body.error).toBe("invalid_redirect_uri");
-    const plainHttp = await register(client, { redirect_uris: ["http://agent.example/cb"] });
-    expect(plainHttp.status).toBe(400);
-    expect(plainHttp.body.error).toBe("invalid_redirect_uri");
+    expect(await register(client, { client_name: "X" })).toEqual(refused(400, "invalid_redirect_uri", "redirect_uris must list at least one URI."));
+    expect(await register(client, { redirect_uris: ["http://agent.example/cb"] })).toEqual(
+      refused(400, "invalid_redirect_uri", "This server does not send authorization codes to that redirect URI."),
+    );
   });
 
   test("is rate limited per address", async () => {
@@ -263,7 +186,7 @@ describe("the consent page", () => {
     const html = await res.text();
     expect(html).toContain("Research &lt;agent&gt;");
     expect(html).not.toContain("Research <agent>");
-    expect(html).toContain("agent.example");
+    expect(html).toContain("<p>Access goes to <strong>agent.example</strong>.");
     expect(html).toContain('<form method="post" action="/oauth/authorize"');
     expect(html).toContain('name="password"');
     for (const [name, value] of Object.entries(c.params)) expect(html).toContain(`name="${name}" value="${value}"`);
@@ -282,16 +205,20 @@ describe("the consent page", () => {
     }
   });
 
-  test("a bad request from a known client goes back to it with the error", async () => {
+  test("a bad request from a known client is refused on a page too: nothing goes to a redirect URI unasked", async () => {
     const client = t.client();
     const c = await connector(client);
-    const res = await client.fetch(`/oauth/authorize?${form({ ...c.params, code_challenge_method: "plain" })}`);
-    expect(res.status).toBe(302);
-    const location = new URL(res.headers.get("location")!);
-    expect(`${location.origin}${location.pathname}`).toBe(REDIRECT);
-    expect(location.searchParams.get("error")).toBe("invalid_request");
-    expect(location.searchParams.get("state")).toBe("st-1");
-    expect(location.searchParams.get("iss")).toBe(BASE);
+    for (const [params, message] of [
+      [{ ...c.params, code_challenge_method: "plain" }, "PKCE with the S256 method is required."],
+      [{ ...c.params, response_type: "token" }, "Only the code response type is supported."],
+      [{ ...c.params, scope: "doc.write" }, "The only scope is doc.read."],
+      [{ ...c.params, resource: "https://elsewhere.example/mcp" }, "This server issues tokens for its own MCP endpoint only."],
+    ] as const) {
+      const res = await client.fetch(`/oauth/authorize?${form(params)}`);
+      expect(res.status).toBe(400);
+      expect(res.headers.get("location")).toBeNull();
+      expect(await res.text()).toContain(message);
+    }
   });
 
   test("a post that did not come from this site is refused", async () => {
@@ -300,6 +227,11 @@ describe("the consent page", () => {
     const res = await decide(client, c, { decision: "allow", email: "owner@example.com", password: "owner-password" }, { "sec-fetch-site": "cross-site" });
     expect(res.status).toBe(403);
     expect(await res.text()).toContain("did not come from this site");
+    const neither = await decide(client, c, { decision: "allow", email: "owner@example.com", password: "owner-password" }, {});
+    expect(neither.status).toBe(403);
+    const otherOrigin = await decide(client, c, { decision: "allow", email: "owner@example.com", password: "owner-password" }, { origin: "https://agent.example" });
+    expect(otherOrigin.status).toBe(403);
+    expect(await grantRows(c.clientId)).toEqual([]);
     const fromOrigin = await decide(client, c, { decision: "allow", email: "owner@example.com", password: "owner-password" }, { origin: BASE });
     expect(fromOrigin.status).toBe(302);
   });
@@ -360,9 +292,10 @@ describe("POST /oauth/token", () => {
         scope: "doc.read",
       },
     });
-    const again = await json(await exchange(client, c, code));
-    expect(again.status).toBe(400);
-    expect(again.body.error).toBe("invalid_grant");
+    expect(await json(await exchange(client, c, code))).toEqual({
+      status: 400,
+      body: { error: "invalid_grant", error_description: "The code is not valid or has expired." },
+    });
     // Only hashes are kept.
     const [row] = await grantRows(c.clientId);
     expect(row).toEqual({
@@ -394,6 +327,18 @@ describe("POST /oauth/token", () => {
     expect(await grantRows(c.clientId)).toEqual([]);
   });
 
+  test("a made-up refresh token for a grant is refused without ending it", async () => {
+    const client = t.client();
+    const c = await connected(client);
+    const forged = `refresh.${c.refresh.split(".")[1]}.${"A".repeat(43)}`;
+    expect(await json(await tokenRequest(client, { grant_type: "refresh_token", refresh_token: forged, client_id: c.clientId }))).toEqual({
+      status: 400,
+      body: { error: "invalid_grant", error_description: "The refresh token is not valid or has expired." },
+    });
+    expect((await rpc(client, c.access, { jsonrpc: "2.0", id: 1, method: "ping" })).status).toBe(200);
+    expect((await tokenRequest(client, { grant_type: "refresh_token", refresh_token: c.refresh, client_id: c.clientId })).status).toBe(200);
+  });
+
   test("a confidential client must authenticate", async () => {
     const client = t.client();
     const registered = await register(client, { client_name: "Server agent", redirect_uris: [REDIRECT], token_endpoint_auth_method: "client_secret_basic" });
@@ -402,7 +347,7 @@ describe("POST /oauth/token", () => {
     expect(wrong.headers.get("www-authenticate")).toBe('Basic realm="Doc"');
     expect(await json(wrong)).toEqual({ status: 401, body: { error: "invalid_client", error_description: "Client authentication failed." } });
     const right = await tokenRequest(client, fields, { authorization: `Basic ${btoa(`${registered.body.client_id}:${registered.body.client_secret}`)}` });
-    expect(await json(right)).toEqual({ status: 400, body: { error: "invalid_grant", error_description: expect.any(String) } });
+    expect(await json(right)).toEqual({ status: 400, body: { error: "invalid_grant", error_description: "The refresh token is not valid or has expired." } });
   });
 
   test("refuses other grant types and bodies", async () => {
@@ -497,6 +442,57 @@ describe("POST /mcp", () => {
     expect(exported).toContain("Airships float on lifting gas.");
   });
 
+  test("each tool passes its arguments to the app's route, and each argument changes the answer", async () => {
+    const client = t.client();
+    const c = await connected(client);
+    const asList = (value: unknown) => (Array.isArray(value) ? { items: value } : value);
+    const cases: [string, Record<string, unknown>, string][] = [
+      ["search_pages", { query: "zeppelin" }, "/search?q=zeppelin"],
+      ["search_pages", { query: "zeppelin", titleOnly: true }, "/search?q=zeppelin&titleOnly=true"],
+      ["search_pages", { query: "zeppelin", spaceId: archive.id }, `/search?q=zeppelin&spaceId=${archive.id}`],
+      ["search_pages", { query: "zeppelin", limit: 1, offset: 1 }, "/search?q=zeppelin&limit=1&offset=1"],
+      ["list_pages", { spaceId: space.id }, `/spaces/${space.id}/pages`],
+      ["list_pages", { spaceId: space.id, parentId: page.id }, `/spaces/${space.id}/pages?parentId=${page.id}`],
+      ["recent_pages", {}, "/pages/recent"],
+      ["recent_pages", { spaceId: archive.id }, `/pages/recent?spaceId=${archive.id}`],
+      ["recent_pages", { limit: 1, offset: 1 }, "/pages/recent?limit=1&offset=1"],
+      ["list_comments", { pageId: page.id }, `/pages/${page.id}/comments`],
+    ];
+    const answers = new Map<string, string>();
+    for (const [name, args, path] of cases) {
+      const expected = asList(data(await owner.get(path)));
+      expect(await callTool(client, c.access, name, args)).toEqual(dataResult(expected));
+      answers.set(`${name} ${JSON.stringify(args)}`, JSON.stringify(expected));
+    }
+    // On this data every optional argument changes what the route answers, so one dropped or misnamed shows.
+    const differ = (name: string, plain: Record<string, unknown>, given: Record<string, unknown>) =>
+      expect(answers.get(`${name} ${JSON.stringify(given)}`)).not.toBe(answers.get(`${name} ${JSON.stringify(plain)}`));
+    differ("search_pages", { query: "zeppelin" }, { query: "zeppelin", titleOnly: true });
+    differ("search_pages", { query: "zeppelin" }, { query: "zeppelin", spaceId: archive.id });
+    differ("search_pages", { query: "zeppelin" }, { query: "zeppelin", limit: 1, offset: 1 });
+    differ("list_pages", { spaceId: space.id }, { spaceId: space.id, parentId: page.id });
+    differ("recent_pages", {}, { spaceId: archive.id });
+    differ("recent_pages", {}, { limit: 1, offset: 1 });
+    expect(JSON.parse(answers.get(`list_pages ${JSON.stringify({ spaceId: space.id, parentId: page.id })}`)!).items.map((p: any) => p.id)).toEqual([child.id]);
+    expect(JSON.parse(answers.get(`list_comments ${JSON.stringify({ pageId: page.id })}`)!).items).toHaveLength(1);
+  });
+
+  test("read_page cuts a long page at 100,000 characters, however large its export", async () => {
+    const client = t.client();
+    const c = await connected(client);
+    // Past the 4 MiB the tool reads of a route's answer: 1,500,000 three-byte characters.
+    const long = await createPage(owner, { spaceId: archive.id, title: "Long", content: doc("가".repeat(1_500_000)) });
+    const read = await callTool(client, c.access, "read_page", { pageId: long.id });
+    expect(read.isError).toBe(false);
+    expect(read.structuredContent.truncated).toBe(true);
+    expect([...read.structuredContent.markdown]).toHaveLength(100_000);
+    const exported = await (await owner.raw("GET", `/pages/${long.id}/export?format=markdown`)).text();
+    expect(exported.startsWith(read.structuredContent.markdown)).toBe(true);
+    expect(read.content).toEqual([
+      { type: "text", text: `${read.structuredContent.markdown}\n\n[The page is longer than 100000 characters; the rest is left out.]` },
+    ]);
+  });
+
   test("bad arguments and refusals are tool errors, unknown tools protocol errors", async () => {
     const client = t.client();
     const c = await connected(client);
@@ -513,7 +509,7 @@ describe("POST /mcp", () => {
     const client = t.client();
     const c = await connected(client);
     const res = await client.fetch("/mcp", { method: "POST", headers: { authorization: `Bearer ${c.access}`, "content-type": "text/plain" }, body: "hi" });
-    expect(res.status).toBe(415);
+    expect(await json(res)).toEqual({ status: 415, body: { jsonrpc: "2.0", id: null, error: { code: -32700, message: "Expected a JSON body." } } });
   });
 });
 
@@ -537,12 +533,17 @@ describe("the grant among its person's sessions", () => {
     expect((await tokenRequest(client, { grant_type: "refresh_token", refresh_token: c.refresh, client_id: c.clientId })).status).toBe(400);
   });
 
-  test("is not a browser session: its id as a cookie signs nobody in", async () => {
+  test("is not a browser session: a cookie that matches its token hash signs nobody in", async () => {
     const client = t.client();
     const c = await connected(client);
+    // Grants carry a token hash nobody holds the value of; give this one a known value to present.
+    const value = "x".repeat(43);
+    await t.db.update(Update.table("sessions").filter(col("client_id").eq(c.clientId)).set("token_hash", sha256(value)));
     const visitor = t.client();
-    visitor.cookie = c.access.split(".")[2]!;
+    visitor.cookie = value;
     expect((await visitor.get("/me")).status).toBe(401);
+    // The grant itself still works.
+    expect((await rpc(client, c.access, { jsonrpc: "2.0", id: 1, method: "ping" })).status).toBe(200);
   });
 
   test("an expired access token is refused", async () => {

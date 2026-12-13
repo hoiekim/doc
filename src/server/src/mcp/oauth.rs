@@ -363,6 +363,9 @@ fn origin_of(uri: &str) -> Option<String> {
 fn form_action_source(uri: &str) -> Option<String> {
     let parsed = url::Url::parse(uri).ok()?;
     match parsed.scheme() {
+        // A CSP source cannot name an IPv6 address: a client on `[::1]`
+        // gets its scheme, which the form's own redirect alone can use.
+        "http" | "https" if matches!(parsed.host(), Some(url::Host::Ipv6(_))) => Some(format!("{}:", parsed.scheme())),
         "http" | "https" => origin_of(uri),
         scheme => Some(format!("{scheme}:")),
     }
@@ -451,7 +454,12 @@ pub async fn authorize_page(ctx: &mut Ctx) -> Result<Answer> {
     let params = ctx.query.clone();
     match parse_authorize(&params).await? {
         Ok(consent) => consent_response(ctx, &consent, &params, None, 200).await,
-        Err(refusal) => Ok(refusal_response(refusal)),
+        // Registration is open, so a request nobody has seen yet goes back to
+        // no redirect URI: that would make this origin a redirector to any
+        // address someone registers (RFC 9700 §4.11.2). Only the person's
+        // own answer on the page sends the browser to the client.
+        Err(Refusal::Page(message)) => Ok(html(render_error(&message), 400, &[])),
+        Err(Refusal::Redirect { description, .. }) => Ok(html(render_error(description), 400, &[])),
     }
 }
 
@@ -911,6 +919,13 @@ mod tests {
             content_security_policy(&[CALLBACK, "", "https://claude.ai/again"]),
             "default-src 'none'; style-src 'unsafe-inline'; form-action 'self' https://claude.ai; frame-ancestors 'none'; base-uri 'none'"
         );
+    }
+
+    #[test]
+    fn a_client_on_an_ipv6_loopback_address_is_let_through_by_its_scheme() {
+        assert_eq!(form_action_source("http://[::1]:8080/callback").as_deref(), Some("http:"));
+        assert_eq!(form_action_source("http://127.0.0.1:8080/callback").as_deref(), Some("http://127.0.0.1:8080"));
+        assert_eq!(form_action_source("cursor://anysphere.cursor-retrieval/oauth").as_deref(), Some("cursor:"));
     }
 
     #[test]

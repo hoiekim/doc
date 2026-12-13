@@ -273,6 +273,7 @@ async fn grant_row(id: &str, client_id: Option<&str>) -> Result<Option<Row>> {
         .select("session_access_hash", col("s.access_hash"))
         .select("session_access_expires_at", col("s.access_expires_at"))
         .select("session_refresh_hash", col("s.refresh_hash"))
+        .select("session_previous_refresh_hash", col("s.previous_refresh_hash"))
         .columns(JOINED_USER_COLUMNS);
     if let Some(client_id) = client_id {
         query = query.filter(col("s.client_id").eq(client_id));
@@ -307,6 +308,12 @@ async fn issue(row: &Row, current: &str, spent: &str) -> Result<Issued> {
     let now_ms = Utc::now().timestamp_millis();
     let (end, access_expires) = deadlines(row.opt_millis("session_created_at").unwrap_or(now_ms), now_ms);
     let (access, refresh) = (token(), token());
+    // Before the tokens change, so a failure here leaves the client holding
+    // tokens that still work rather than ones it never received.
+    keep_client(&row.str("session_client_id")).await?;
+    // The refresh token being replaced is kept so that it, and only it, ends
+    // the grant if it comes back (`refresh`).
+    let previous_refresh = if current == "refresh_hash" { text(spent) } else { DbValue::Null };
     let written = db()
         .update(
             Update::table("sessions")
@@ -316,6 +323,7 @@ async fn issue(row: &Row, current: &str, spent: &str) -> Result<Issued> {
                 .set("access_hash", hash_token(&access))
                 .set("access_expires_at", time(utc(access_expires)))
                 .set("refresh_hash", hash_token(&refresh))
+                .set("previous_refresh_hash", previous_refresh)
                 .set("expires_at", time(utc(end)))
                 .set("last_seen_at", now()),
         )
@@ -323,7 +331,6 @@ async fn issue(row: &Row, current: &str, spent: &str) -> Result<Issued> {
     if written.affected == 0 {
         return Ok(Issued::Refused(if current == "code_hash" { "The code has already been used." } else { "The refresh token has already been used." }));
     }
-    keep_client(&row.str("session_client_id")).await?;
     Ok(Issued::Tokens {
         access_token: compose(KIND_ACCESS, &id, &access),
         refresh_token: compose(KIND_REFRESH, &id, &refresh),
@@ -357,7 +364,9 @@ pub async fn redeem_code(code: &str, client: &Client, redirect_uri: Option<&str>
 }
 
 /// `grant_type=refresh_token`. Refresh tokens rotate: each is good once, and
-/// one presented again (stolen, or replayed) ends the grant (OAuth 2.1 §4.3.1).
+/// the one last replaced, presented again (stolen, or replayed), ends the
+/// grant (OAuth 2.1 §4.3.1). Any other value is only refused: the grant's id
+/// is no secret, so a made-up token must not be able to end it.
 pub async fn refresh(refresh_token: &str, client: &Client) -> Result<Issued> {
     let invalid = "The refresh token is not valid or has expired.";
     let Some((id, secret)) = parse(KIND_REFRESH, refresh_token) else { return Ok(Issued::Refused(invalid)) };
@@ -365,8 +374,11 @@ pub async fn refresh(refresh_token: &str, client: &Client) -> Result<Issued> {
     let Some(stored) = row.opt_str("session_refresh_hash") else { return Ok(Issued::Refused(invalid)) };
     let spent = hash_token(&secret);
     if !same_hash(&stored, &spent) {
-        end_session(&id).await?;
-        return Ok(Issued::Refused("The refresh token has already been used: the connection has ended."));
+        if row.opt_str("session_previous_refresh_hash").is_some_and(|previous| same_hash(&previous, &spent)) {
+            end_session(&id).await?;
+            return Ok(Issued::Refused("The refresh token has already been used: the connection has ended."));
+        }
+        return Ok(Issued::Refused(invalid));
     }
     if session_user(&row).await?.is_none() {
         return Ok(Issued::Refused("The connection has ended."));

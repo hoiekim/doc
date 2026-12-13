@@ -115,6 +115,7 @@ pub fn tables() -> Vec<TableDef> {
         .column(text("access_hash").nullable())
         .column(time("access_expires_at").nullable())
         .column(text("refresh_hash").nullable())
+        .column(text("previous_refresh_hash").nullable())
         .primary_key(["id"])
         .unique("sessions_token_hash_key", ["token_hash"])
         .index(IndexDef::new("sessions_user_idx").on(["user_id"]))

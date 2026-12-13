@@ -15,7 +15,8 @@ use crate::http::{AppError, Ctx, Reply, Result, Router};
 
 /// The longest page text `read_page` returns, in characters.
 const MAX_PAGE_CHARS: usize = 100_000;
-/// The largest answer a route may give a tool, in bytes.
+/// How much of a route's answer a tool reads, in bytes: well past what
+/// [`MAX_PAGE_CHARS`] characters take, so a page is cut by characters.
 const MAX_ROUTE_BYTES: usize = 4 * 1024 * 1024;
 
 fn router() -> &'static Router {
@@ -185,10 +186,20 @@ async fn get(user: &AuthUser, path: &str, query: Vec<(String, String)>) -> Resul
         Reply::Data(data) => Ok(Answer::Data(data)),
         Reply::Response(response) => {
             let status = response.status().as_u16();
-            let body = response.into_body().collect().await.map_err(AppError::other)?.to_bytes();
-            if body.len() > MAX_ROUTE_BYTES {
-                return Err(AppError::other("a route's answer to a tool was too large"));
+            // Read no further than the cap: a long answer is cut, as `read_page`
+            // cuts any long page, and never held whole.
+            let mut body = response.into_body();
+            let mut bytes = Vec::new();
+            while let Some(frame) = body.frame().await {
+                if let Some(data) = frame.map_err(AppError::other)?.data_ref() {
+                    bytes.extend_from_slice(data);
+                }
+                if bytes.len() >= MAX_ROUTE_BYTES {
+                    bytes.truncate(MAX_ROUTE_BYTES);
+                    break;
+                }
             }
+            let body = bytes;
             if status >= 400 {
                 return Ok(Answer::Refused("The request was refused.".into()));
             }

@@ -635,6 +635,14 @@ export const startFakeProvider = (options: ProviderOptions = {}): FakeProvider =
       if (param("code_challenge_method") !== "S256" || !param("code_challenge")) throw new Error("the request carries no S256 code challenge");
       if (!param("scope").split(" ").includes("openid")) throw new Error(`scope is ${param("scope")}`);
       if (!param("state") || !param("nonce") || !param("redirect_uri")) throw new Error("the request lacks state, nonce or redirect_uri");
+      // OpenID Connect Core 1.0 §3.1.2.1: `prompt` is a space-separated list of `none`, `login`, `consent` and
+      // `select_account`, and `none` stands alone.
+      const prompt = asked.searchParams.get("prompt");
+      if (prompt !== null) {
+        const values = prompt.split(" ");
+        const known = ["none", "login", "consent", "select_account"];
+        if (values.some((value) => !known.includes(value)) || (values.includes("none") && values.length > 1)) throw new Error(`prompt is ${JSON.stringify(prompt)}`);
+      }
       const redirectUri = param("redirect_uri");
       const code = provider.issueCode({ person, nonce: param("nonce"), codeChallenge: param("code_challenge"), redirectUri, ...opts });
       const back = new URLSearchParams({ code, state: param("state") });
