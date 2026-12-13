@@ -336,6 +336,14 @@ describe("sign-in, sessions and passwords", () => {
         auth_sid: null,
         auth_refresh_token: null,
         auth_recheck_at: null,
+        // A browser session is no connector's grant (mcp/grants.rs).
+        client_id: null,
+        connector: null,
+        code_hash: null,
+        access_hash: null,
+        access_expires_at: null,
+        refresh_hash: null,
+        previous_refresh_hash: null,
       });
       expect(row.last_seen_at).toEqual(row.created_at);
       expect(row.created_at.getTime()).toBeGreaterThanOrEqual(before - 2000);
@@ -602,9 +610,9 @@ describe("sign-in, sessions and passwords", () => {
       const res = await a.get("/auth/sessions");
       expectBody(res, 200, {
         data: [
-          { id: idB, userAgent: "Browser B", ip: "203.0.113.31", createdAt: expect.stringMatching(ISO), lastSeenAt: expect.stringMatching(ISO), current: false },
-          { id: idC, userAgent: null, ip: "203.0.113.32", createdAt: expect.stringMatching(ISO), lastSeenAt: expect.stringMatching(ISO), current: false },
-          { id: idA, userAgent: expect.stringMatching(/^Bun\//), ip: a.ip, createdAt: expect.stringMatching(ISO), lastSeenAt: expect.stringMatching(ISO), current: true },
+          { id: idB, userAgent: "Browser B", ip: "203.0.113.31", createdAt: expect.stringMatching(ISO), lastSeenAt: expect.stringMatching(ISO), connector: null, current: false },
+          { id: idC, userAgent: null, ip: "203.0.113.32", createdAt: expect.stringMatching(ISO), lastSeenAt: expect.stringMatching(ISO), connector: null, current: false },
+          { id: idA, userAgent: expect.stringMatching(/^Bun\//), ip: a.ip, createdAt: expect.stringMatching(ISO), lastSeenAt: expect.stringMatching(ISO), connector: null, current: true },
         ],
       });
       expectApiHeaders(res.headers);

@@ -27,6 +27,8 @@ The server is a single Rust process with no runtime dependencies beyond hoie-dat
   with attachments) out.
 - **Administration**: invitations by email or link, member roles and deactivation, allowed email domains,
   trash retention, workspace logo, light and dark themes, mobile-friendly layout, optional single sign-on.
+- **AI apps**: an MCP connector through which Claude, ChatGPT, Cursor or any MCP client searches and reads the
+  workspace as you, with your consent.
 
 ## Running with Docker
 
@@ -169,6 +171,26 @@ linked to someone else is refused. The name, and a verified email, are copied fr
 as before; accounts that had a password, linked or not, sign in with it again, and accounts created by single
 sign-on can set one with **Forgot password?**. Sessions started through the provider end at their next request,
 since nothing can re-check them any more.
+
+## Connecting AI apps (MCP)
+
+Doc is an [MCP](https://modelcontextprotocol.io) server, so an AI app such as Claude, ChatGPT or Cursor can search
+and read the workspace for you. Add a custom connector in the app with the URL `https://<your doc host>/mcp`
+(`APP_URL` + `/mcp`). The app registers itself, and opens a page where you sign in, see which app is asking and
+where its access goes, and allow or cancel. With single sign-on on, Allow signs in at the identity provider.
+
+- The connector only reads: it searches pages, lists spaces, page trees and recent pages, and reads pages (as
+  Markdown) and their comments, with the same access you have in the app.
+- Each connection is listed under **Profile & security → Sessions**, where **Disconnect** ends it. It also ends
+  when your sessions do: a password change or reset, signing out other sessions, or deactivation. It lasts at most
+  30 days, after which the app asks you to allow it again.
+- Any MCP client can register. To allow only known ones, set `MCP_REDIRECT_URIS` to the exact callback URLs they
+  use (`.env.example`); clients running on your own machine (loopback addresses) stay allowed.
+- With single sign-on, the consent page's form may lead only to the identity provider's own origin: a provider
+  whose authorization endpoint redirects to another origin (such as one that forwards to an upstream provider)
+  cannot finish a connection.
+
+The endpoints are listed in `docs/api.md`, "MCP connector".
 
 ## Development
 

@@ -32,7 +32,8 @@ out. A behaviour that looks unintended but is observable is pinned as well, mark
 Every answer a test receives is held to the server's header policy, `harness/header-policy.ts`. Its table
 (`KINDS`) lists each kind of answer the server gives: the JSON envelope, stored files and images, page and zip
 exports, the CSV export, the sign-in redirects, the realtime socket's handshake, the 413 refusal, the web app's
-files and its HTML pages, and the plain-text refusals of paths outside `/api` it cannot serve. For each it
+files and its HTML pages, the plain-text refusals of paths outside `/api` it cannot serve, and the MCP
+connector's JSON answers, consent pages and redirects. For each it
 gives the headers the answer carries and their values (content type, `X-Content-Type-Options`,
 `Cache-Control`, `Content-Security-Policy`, `Referrer-Policy`, ranges, ETags), which cookies it may set and with
 which attributes, and where in `src/server/src` the server sets them. An answer fails when:

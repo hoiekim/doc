@@ -17,7 +17,7 @@ use crate::users::UserRow;
 pub type AuthUser = UserRow;
 
 /// Columns read by [`UserRow::from_row`] when joining `users` as `u`.
-const JOINED_USER_COLUMNS: &[&str] = &[
+pub(crate) const JOINED_USER_COLUMNS: &[&str] = &[
     "u.id",
     "u.email",
     "u.name",
@@ -152,8 +152,10 @@ fn read_bearer(headers: &HeaderMap) -> Option<String> {
 
 /// The user of a session row joined with its user, after asking the identity
 /// provider again when a single sign-on session's re-check is due; `None` when
-/// that ended the session.
-async fn session_user(row: &Row) -> Result<Option<AuthUser>> {
+/// that ended the session. The row also holds `session_id`,
+/// `session_auth_refresh_token` and `session_auth_recheck_at`; a connector's
+/// grant (`mcp::grants`) is held to it as a browser session is.
+pub(crate) async fn session_user(row: &Row) -> Result<Option<AuthUser>> {
     let user = UserRow::from_row(row);
     let session_id = row.str("session_id");
     let recheck_at = row.opt_millis("session_auth_recheck_at");
@@ -200,6 +202,8 @@ pub async fn authenticate(headers: &HeaderMap) -> Result<Option<SessionLookup>> 
                 .index("sessions_token_hash_key", KeyRange::eq([hash_token(&value)]))
                 .join(Query::table("users").alias("u").key([col("s.user_id")]).filter(col("u.deactivated_at").is_null()))
                 .filter(col("s.expires_at").gt(now()))
+                // A connector's grant is a session row too, and is never a browser's.
+                .filter(col("s.client_id").is_null())
                 .select("session_id", col("s.id"))
                 .select("session_last_seen_at", col("s.last_seen_at"))
                 .select("session_auth_sid", col("s.auth_sid"))
@@ -277,6 +281,9 @@ pub async fn revoke_user_sessions(user_id: &str, except_session_id: Option<&str>
 pub async fn purge_expired_sessions() -> Result<()> {
     db().delete(Delete::from("sessions").index("sessions_expires_idx", KeyRange::new(Bound::Unbounded, Bound::excluded([now()])))).await?;
     db().delete(Delete::from("user_tokens").filter(col("expires_at").lt(now()))).await?;
+    // Every grant of a client ends before the client is forgotten (`mcp::grants`).
+    db().delete(Delete::from("oauth_consents").index("oauth_consents_expires_idx", KeyRange::new(Bound::Unbounded, Bound::excluded([now()])))).await?;
+    db().delete(Delete::from("oauth_clients").index("oauth_clients_expires_idx", KeyRange::new(Bound::Unbounded, Bound::excluded([now()])))).await?;
     Ok(())
 }
 

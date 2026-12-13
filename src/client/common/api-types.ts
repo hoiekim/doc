@@ -101,6 +101,8 @@ export interface SessionInfo {
   createdAt: string;
   lastSeenAt: string;
   current: boolean;
+  /** On an MCP connector's access: the name it registered with. */
+  connector: string | null;
 }
 
 export interface MeResponse {

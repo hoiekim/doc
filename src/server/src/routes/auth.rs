@@ -213,7 +213,9 @@ async fn sessions(ctx: &mut Ctx) -> Result<Reply> {
             Query::table("sessions")
                 .index("sessions_user_idx", KeyRange::eq([&ctx.user().id]))
                 .filter(col("expires_at").gt(now()))
-                .columns(["id", "user_agent", "ip", "created_at", "last_seen_at"])
+                // A connector's grant shows once the connector has redeemed its code.
+                .filter(col("code_hash").is_null())
+                .columns(["id", "user_agent", "ip", "created_at", "last_seen_at", "connector"])
                 .order_by(col("last_seen_at").desc()),
         )
         .await?;
@@ -227,6 +229,8 @@ async fn sessions(ctx: &mut Ctx) -> Result<Reply> {
                     "createdAt": r.iso("created_at"),
                     "lastSeenAt": r.iso("last_seen_at"),
                     "current": r.str("id") == current,
+                    // The name an MCP connector registered with, on a connector's grant (`mcp::grants`).
+                    "connector": r.opt_json("connector").and_then(|c| c.get("client").cloned()).unwrap_or(Value::Null),
                 })
             })
             .collect(),

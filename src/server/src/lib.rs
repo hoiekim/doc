@@ -24,6 +24,7 @@ pub mod http;
 pub mod jsutil;
 pub mod logger;
 pub mod mail;
+pub mod mcp;
 pub mod notifications;
 pub mod pages;
 pub mod permissions;

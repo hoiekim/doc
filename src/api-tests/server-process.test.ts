@@ -14,6 +14,8 @@ const TABLES = [
   "users",
   "sessions",
   "user_tokens",
+  "oauth_clients",
+  "oauth_consents",
   "groups",
   "group_members",
   "invitations",

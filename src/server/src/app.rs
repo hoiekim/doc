@@ -28,7 +28,8 @@ pub struct App {
     max_body: f64,
 }
 
-fn all_routes() -> Vec<Route> {
+/// Every API route, as `/api` serves it; the connector's tools answer through them too (`mcp::tools`).
+pub(crate) fn all_routes() -> Vec<Route> {
     let mut all = Vec::new();
     all.extend(routes::health::routes());
     all.extend(routes::auth::routes());
@@ -212,6 +213,45 @@ async fn handle_api(app: &App, request: Request<Incoming>, target: Target, peer:
     response
 }
 
+/// The connector's endpoints (`mcp`): its discovery documents, its OAuth
+/// server and `/mcp` itself, answered and logged as the API's are.
+async fn handle_mcp(request: Request<Incoming>, target: Target, peer: SocketAddr) -> Response<Body> {
+    let started = Instant::now();
+    let ip = client_ip(request.headers(), &peer);
+    let (parts, body) = request.into_parts();
+    let mut ctx = Ctx {
+        method: parts.method.as_str().to_string(),
+        path: target.path,
+        query: target.query,
+        headers: parts.headers,
+        params: Default::default(),
+        ip,
+        user: None,
+        session: None,
+        cookies: Vec::new(),
+        body: Some(body),
+    };
+    let (method, path) = (ctx.method.clone(), ctx.path.clone());
+    let mut user_id = None;
+    let outcome = AssertUnwindSafe(crate::mcp::handle(&mut ctx, &mut user_id)).catch_unwind().await;
+    let response = match outcome {
+        Ok(Ok(response)) => response,
+        Ok(Err(AppError::Http(error))) => fail(error.status, &error.code, &error.message),
+        Ok(Err(error)) => {
+            logger::error_with("request failed", &error, json!({ "method": method, "path": path }));
+            fail(500, "internal_error", "Something went wrong")
+        }
+        Err(panic) => {
+            let message = panic.downcast_ref::<String>().cloned().or_else(|| panic.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_default();
+            logger::error_with("request failed", &message, json!({ "method": method, "path": path }));
+            fail(500, "internal_error", "Something went wrong")
+        }
+    };
+    let status = response.status().as_u16();
+    log_request(&RequestLog { method: &method, path: &path, status, ms: started.elapsed().as_millis() as u64, user_id: user_id.as_deref() });
+    response
+}
+
 pub async fn handle(app: &App, request: Request<Incoming>, peer: SocketAddr) -> Response<Body> {
     if declared_length(request.headers()) > app.max_body {
         return crate::http::text_response(413, "");
@@ -219,6 +259,9 @@ pub async fn handle(app: &App, request: Request<Incoming>, peer: SocketAddr) -> 
     let target = target(&request);
     if target.path == "/api" || target.path.starts_with("/api/") {
         return handle_api(app, request, target, peer).await;
+    }
+    if crate::mcp::is_mcp_path(&target.path) {
+        return handle_mcp(request, target, peer).await;
     }
     serve_static(request.method().as_str(), request.headers(), &target.path, app.static_dir.as_deref()).await
 }
