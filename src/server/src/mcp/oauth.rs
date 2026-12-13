@@ -555,10 +555,8 @@ pub async fn authorize_decision(ctx: &mut Ctx) -> Result<Answer> {
         Err(refusal) => return Ok(refusal_response(refusal)),
     };
 
-    // `sso` is the page's single sign-on button; `allow` its other one.
-    let decision = param(&form, "decision");
-    match decision.as_deref() {
-        Some("allow" | "sso") => {}
+    match param(&form, "decision").as_deref() {
+        Some("allow") => {}
         Some("deny") => {
             return Ok(error_redirect(&consent.redirect_uri, consent.state.as_deref(), "access_denied", "The user did not allow access.", &[]));
         }
@@ -575,7 +573,10 @@ pub async fn authorize_decision(ctx: &mut Ctx) -> Result<Answer> {
         },
     };
 
-    if decision.as_deref() == Some("sso") {
+    // The page's single sign-on button posts `allow` to `?via=sso`, so that a
+    // copy of the server from before the button, during a rolling deploy,
+    // reads it as Allow with the fields empty, which is single sign-on too.
+    if param(&ctx.query, "via").as_deref() == Some("sso") {
         // Whatever the fields hold: the person chose the provider.
         if config().sso.is_some() {
             return start_sso_consent(ctx, &consent, &form).await;

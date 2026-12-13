@@ -46,14 +46,16 @@ border:1px solid var(--border);font-size:16px;cursor:pointer;background:var(--bg
 fieldset{border:0;padding:0;margin:16px 0}legend{font-weight:600;padding:0;margin-bottom:4px}\
 label.choice{display:flex;gap:8px;align-items:flex-start;margin:10px 0;font-size:15px;line-height:1.4}\
 label.choice input{margin-top:3px}\
-form>button[value=sso]{display:block;width:100%;margin-top:4px}\
+form>button.sso{display:block;width:100%;margin-top:4px}\
 .divider{display:flex;align-items:center;gap:10px;margin-top:16px;color:var(--muted);font-size:13px}\
 .divider::before,.divider::after{content:\"\";flex:1;border-top:1px solid var(--border)}\
 .default{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);border:0}";
 
 /// Allow, signing in at the identity provider whatever the fields hold, worded
-/// as the app's own sign-in page words it.
-const SSO_BUTTON: &str = "<button type=\"submit\" name=\"decision\" value=\"sso\" class=\"primary\" formnovalidate>Sign in with SSO</button>";
+/// as the app's own sign-in page words it. It posts `allow`, which a server
+/// from before the button also takes, with the fields empty, as single sign-on.
+const SSO_BUTTON: &str = "<button type=\"submit\" name=\"decision\" value=\"allow\" class=\"primary sso\" \
+     formaction=\"/oauth/authorize?via=sso\" formnovalidate>Sign in with SSO</button>";
 
 fn document(title: &str, body: &str) -> String {
     format!(
@@ -199,25 +201,29 @@ mod tests {
         }
     }
 
-    /// The `name="decision"` value of the form's default button: its first submit button, which Enter presses.
-    fn default_decision(html: &str) -> &str {
-        let first_submit = html.find("type=\"submit\" name=\"decision\" value=\"").unwrap() + "type=\"submit\" name=\"decision\" value=\"".len();
+    /// The opening tag of the form's default button: its first submit button, which Enter presses.
+    fn default_button(html: &str) -> &str {
+        let first_submit = html.find("<button type=\"submit\"").unwrap();
         let rest = &html[first_submit..];
-        &rest[..rest.find('"').unwrap()]
+        &rest[..rest.find('>').unwrap() + 1]
     }
+
+    const SSO: &str = "<button type=\"submit\" name=\"decision\" value=\"allow\" class=\"primary sso\" \
+                       formaction=\"/oauth/authorize?via=sso\" formnovalidate>Sign in with SSO</button>";
 
     #[test]
     fn enter_allows_as_the_page_offers() {
         // With the fields, Enter in one signs in with them, single sign-on or not.
-        assert_eq!(default_decision(&page(None, true, false)), "allow");
-        assert_eq!(default_decision(&page(None, true, true)), "allow");
-        assert_eq!(default_decision(&page(Some("alice@example.com"), true, false)), "allow");
-        assert_eq!(default_decision(&page(None, false, true)), "sso");
+        for (signed_in_as, password_form, sso) in [(None, true, false), (None, true, true), (Some("alice@example.com"), true, false)] {
+            let html = page(signed_in_as, password_form, sso);
+            let button = default_button(&html);
+            assert!(button.contains("value=\"allow\"") && !button.contains("formaction"), "{button}");
+        }
+        assert!(SSO.starts_with(default_button(&page(None, false, true))));
     }
 
     #[test]
     fn single_sign_on_has_its_own_button_whenever_it_is_on() {
-        const SSO: &str = "name=\"decision\" value=\"sso\" class=\"primary\" formnovalidate>Sign in with SSO</button>";
         for (signed_in_as, password_form, sso) in
             [(None, true, false), (None, false, false), (Some("alice@example.com"), true, false), (None, true, true), (None, false, true)]
         {
@@ -227,14 +233,14 @@ mod tests {
         }
         // With single sign-on as the only way in, it is the button that allows.
         let html = page(None, false, true);
-        assert!(!html.contains("value=\"allow\""), "{html}");
+        assert_eq!(html.matches("value=\"allow\"").count(), 1, "{html}");
         assert!(html.contains("<p class=\"muted\">Sign in to the account to connect.</p>"));
     }
 
     #[test]
     fn beside_the_password_form_single_sign_on_comes_first() {
         let html = page(None, true, true);
-        let sso = html.find("value=\"sso\"").unwrap();
+        let sso = html.find(SSO).unwrap();
         let divider = html.find("<div class=\"divider\">or</div>").unwrap();
         let email = html.find("id=\"email\"").unwrap();
         assert!(sso < divider && divider < email, "{html}");

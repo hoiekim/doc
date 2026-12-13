@@ -1,7 +1,7 @@
 import { Query, Update, col, minutes, now } from "@hoie/database-client";
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
 import { select, startServer, type Client, type TestServer } from "./harness";
-import { BASE, REDIRECT, connector, decide, exchange, grantRows, json, rpc, tokenOf, tokenRequest, type Connector } from "./harness/mcp";
+import { BASE, REDIRECT, SSO_BUTTON, connector, decide, decideSso, exchange, grantRows, json, rpc, tokenOf, tokenRequest, type Connector } from "./harness/mcp";
 import { finishLogin, signIn, startFakeProvider, startLogin, type AuthorizeOptions, type Person } from "./harness/oidc";
 
 /*
@@ -27,7 +27,7 @@ const person = (changes: Partial<Person> = {}): Person => {
 
 /** The consent page's "Sign in with SSO": the browser goes to the provider with the consent held. */
 const startConsent = async (browser: Client, c: Connector) => {
-  const res = await decide(browser, c, { decision: "sso" });
+  const res = await decideSso(browser, c);
   expect(res.status).toBe(302);
   const provider = new URL(res.headers.get("location")!);
   return { res, provider, setCookies: res.headers.getSetCookie() };
@@ -85,8 +85,8 @@ describe("Allow with single sign-on", () => {
     const html = await res.text();
     expect(html).not.toContain('name="password"');
     // As on the app's sign-in page: a button that says so, and the one that allows.
-    expect(html).toContain('<button type="submit" name="decision" value="sso" class="primary" formnovalidate>Sign in with SSO</button>');
-    expect(html).not.toContain('value="allow"');
+    expect(html).toContain(SSO_BUTTON);
+    expect(html.match(/value="allow"/g)).toEqual(['value="allow"']);
   });
 
   test("Allow with no fields, as a page from before the button posts it, still signs in at the provider", async () => {
@@ -145,7 +145,7 @@ describe("Allow with single sign-on", () => {
     const app = t.client();
     const c = await connector(app);
     const browser = t.client();
-    const res = await decide(browser, c, { decision: "sso", access: "write" });
+    const res = await decideSso(browser, c, { access: "write" });
     expect(res.status).toBe(302);
     const [held] = await select(Query.table("oauth_consents").filter(col("client_id").eq(c.clientId)).columns(["request"]));
     expect(held!.request.access).toBe("write");

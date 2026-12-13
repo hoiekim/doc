@@ -60,12 +60,29 @@ export const connector = async (client: Client, name = "Agent"): Promise<Connect
 };
 
 /** The consent page's answer, posted the way the page's own form posts it. */
-export const decide = (client: Client, c: Connector, fields: Record<string, string>, headers: Record<string, string> = { "sec-fetch-site": "same-origin" }) =>
-  client.fetch("/oauth/authorize", {
+export const decide = (
+  client: Client,
+  c: Connector,
+  fields: Record<string, string>,
+  headers: Record<string, string> = { "sec-fetch-site": "same-origin" },
+  path = "/oauth/authorize",
+) =>
+  client.fetch(path, {
     method: "POST",
     headers: { "content-type": "application/x-www-form-urlencoded", ...headers },
     body: form({ ...c.params, ...fields }),
   });
+
+/** Where the consent page's "Sign in with SSO" button posts its `decision=allow`. */
+export const SSO_ACTION = "/oauth/authorize?via=sso";
+
+/** The consent page's "Sign in with SSO" button, posted with these other fields. */
+export const decideSso = (client: Client, c: Connector, fields: Record<string, string> = {}) =>
+  decide(client, c, { decision: "allow", ...fields }, undefined, SSO_ACTION);
+
+/** The button as the page writes it. */
+export const SSO_BUTTON =
+  '<button type="submit" name="decision" value="allow" class="primary sso" formaction="/oauth/authorize?via=sso" formnovalidate>Sign in with SSO</button>';
 
 /** What the person lets a connector do, as the consent form's `access` field names it. */
 export type Access = "read" | "write";

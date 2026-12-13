@@ -1,7 +1,7 @@
 import { Query, col } from "@hoie/database-client";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { select, selectOne, startServer, type Client, type TestServer } from "./harness";
-import { allow, connector, decide, exchange, json } from "./harness/mcp";
+import { SSO_BUTTON, allow, connector, decideSso, exchange, json } from "./harness/mcp";
 import { sessionRow, sha256Hex, signIn, startFakeProvider, type Person, type SignInOptions } from "./harness/oidc";
 
 /*
@@ -359,11 +359,11 @@ describe("3. single sign-on with passwords kept (AUTH_LOCAL_LOGIN)", () => {
   test("an MCP connector's consent page offers single sign-on first and the password under it, and each signs in its own way", async () => {
     const c = await connector(t.client());
     const html = await (await t.client().fetch(`/oauth/authorize?${new URLSearchParams(c.params)}`)).text();
-    const sso = html.indexOf('<button type="submit" name="decision" value="sso" class="primary" formnovalidate>Sign in with SSO</button>');
+    const sso = html.indexOf(SSO_BUTTON);
     expect(sso).toBeGreaterThan(-1);
     expect(sso).toBeLessThan(html.indexOf('name="password"'));
     // The button goes to the provider, whatever the fields hold.
-    const toProvider = await decide(t.client(), c, { decision: "sso", email: "olga@example.com", password: "olga-password-2" });
+    const toProvider = await decideSso(t.client(), c, { email: "olga@example.com", password: "olga-password-2" });
     expect(toProvider.status).toBe(302);
     const provider = new URL(toProvider.headers.get("location")!);
     expect(`${provider.origin}${provider.pathname}`).toBe(`${idp.issuer}/oauth/authorize`);
