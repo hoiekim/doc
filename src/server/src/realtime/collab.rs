@@ -17,7 +17,7 @@ use crate::common::editor::doc_schema::empty_doc;
 use crate::common::editor::model::children;
 use crate::common::editor::sanitize::sanitize_step;
 use crate::common::editor::steps::is_step;
-use crate::common::editor::tokens::{content_size, nodes_to_items};
+use crate::common::editor::tokens::{content_size, node_size, nodes_to_items};
 use crate::common::ids::is_uuid;
 use crate::http::{AppError, Result};
 use crate::jsutil::{is_integer, js_json, js_number, number_json, utf16_len};
@@ -406,7 +406,7 @@ fn catch_up(ws: &SocketRef, page_id: &str, st: &State, version: f64, read_only: 
         send(ws, json!({ "t": "joined", "pageId": page_id, "version": number_json(version), "readOnly": read_only }));
     } else if let Some(missed) = authority.steps_since(version) {
         send(ws, json!({ "t": "joined", "pageId": page_id, "version": number_json(version), "readOnly": read_only }));
-        send(ws, json!({ "t": "steps", "pageId": page_id, "version": number_json(missed.version), "steps": missed.steps, "clientIds": missed.client_ids }));
+        ws.send_text(missed.message(page_id));
     } else {
         send(ws, json!({ "t": "joined", "pageId": page_id, "version": number_json(authority.version), "doc": authority.doc, "readOnly": read_only }));
     }
@@ -590,6 +590,9 @@ pub async fn disconnect(ws: &SocketRef) -> Result<()> {
 pub enum ReplaceError {
     TooLarge,
     Invalid,
+    /// Appended content with footnotes, on a page that has footnotes: a page
+    /// holds one list of them, and the two would be numbered alike.
+    FootnotesOnBoth,
     Other(AppError),
 }
 
@@ -599,11 +602,58 @@ impl From<AppError> for ReplaceError {
     }
 }
 
-async fn replace_in(session: &Arc<PageSession>, page_id: &str, content: &Value, user_id: &str, saved: &mut bool) -> std::result::Result<(), ReplaceError> {
+/// How [`replace_page_content`] puts its content into the page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Placement {
+    /// In place of everything the page holds.
+    Replace,
+    /// After everything the page holds, before its footnotes if it has
+    /// them; in place of it when the page holds only one empty paragraph, as
+    /// a new page does.
+    Append,
+}
+
+/// Whether a document is one empty paragraph and nothing else.
+fn is_blank(doc: &Value) -> bool {
+    matches!(children(doc), [only] if only.get("type").and_then(Value::as_str) == Some("paragraph") && children(only).is_empty())
+}
+
+fn is_footnotes(node: &Value) -> bool {
+    node.get("type").and_then(Value::as_str) == Some("footnotes")
+}
+
+/// The range a placement of `content` replaces in a document of `doc`.
+/// Footnotes end a document (`block+ footnotes?`), so content is appended
+/// before the page's own.
+fn placement_range(doc: &Value, content: &Value, placement: Placement) -> std::result::Result<(usize, usize), ReplaceError> {
+    let size = content_size(doc);
+    if placement == Placement::Replace || is_blank(doc) {
+        return Ok((0, size));
+    }
+    match children(doc).last() {
+        Some(footnotes) if is_footnotes(footnotes) => {
+            if children(content).iter().any(is_footnotes) {
+                return Err(ReplaceError::FootnotesOnBoth);
+            }
+            let at = size - node_size(footnotes);
+            Ok((at, at))
+        }
+        _ => Ok((size, size)),
+    }
+}
+
+async fn replace_in(
+    session: &Arc<PageSession>,
+    page_id: &str,
+    content: &Value,
+    placement: Placement,
+    user_id: &str,
+    saved: &mut bool,
+) -> std::result::Result<(), ReplaceError> {
     let epoch = {
         let mut st = session.state();
-        let size = content_size(&st.authority.doc);
-        let step = json!({ "stepType": "replace", "from": 0, "to": size, "slice": nodes_to_items(children(content)) });
+        let (from, to) = placement_range(&st.authority.doc, content, placement)?;
+        let step = json!({ "stepType": "replace", "from": from, "to": to, "slice": nodes_to_items(children(content)) });
         let version = st.authority.version;
         let accepted = st.authority.receive(version, vec![step], "server").map_err(|e| ReplaceError::Other(AppError::other(e)))?;
         let Some(accepted) = accepted else {
@@ -630,13 +680,14 @@ async fn replace_in(session: &Arc<PageSession>, page_id: &str, content: &Value, 
     Ok(())
 }
 
-/// Replaces a page's whole document from outside the editor (imports). Open
-/// editors receive it as a regular step. `Ok(false)` when the page is gone.
-pub async fn replace_page_content(page_id: &str, content: &Value, user_id: &str) -> std::result::Result<bool, ReplaceError> {
+/// Replaces a page's whole document from outside the editor (imports), or
+/// adds a document's blocks at its end. Open editors receive it as a regular
+/// step. `Ok(false)` when the page is gone.
+pub async fn replace_page_content(page_id: &str, content: &Value, placement: Placement, user_id: &str) -> std::result::Result<bool, ReplaceError> {
     let (slot, session) = current_session(page_id).await?;
     let Some(session) = session else { return Ok(false) };
     let mut saved = false;
-    let outcome = replace_in(&session, page_id, content, user_id, &mut saved).await;
+    let outcome = replace_in(&session, page_id, content, placement, user_id, &mut saved).await;
     // Taken over by `current_session`: hand it back whatever happened.
     let idle = {
         let st = session.state();
@@ -724,5 +775,31 @@ mod tests {
         assert_eq!(color_for("a"), PRESENCE_COLORS[97 % 8]);
         assert_eq!(color_for("ab"), PRESENCE_COLORS[(97 * 31 + 98) % 8]);
         assert!(PRESENCE_COLORS.contains(&color_for("0123abcd-89ef-4567-89ab-0123456789ab")));
+    }
+
+    #[test]
+    fn appending_goes_after_the_content_or_in_place_of_a_blank_page() {
+        let paragraph = |text: &str| json!({ "type": "paragraph", "content": [{ "type": "text", "text": text }] });
+        let blank = crate::common::editor::doc_schema::empty_doc();
+        let filled = json!({ "type": "doc", "content": [paragraph("ab")] });
+        let added = json!({ "type": "doc", "content": [paragraph("c")] });
+        let range = |doc: &Value, content: &Value, placement| placement_range(doc, content, placement).ok();
+        // A paragraph holding "ab" is 4 positions: its open, two characters, its close.
+        assert_eq!(range(&filled, &added, Placement::Append), Some((4, 4)));
+        assert_eq!(range(&filled, &added, Placement::Replace), Some((0, 4)));
+        assert_eq!(range(&blank, &added, Placement::Append), Some((0, 2)));
+        assert_eq!(range(&blank, &added, Placement::Replace), Some((0, 2)));
+        let two_blank = json!({ "type": "doc", "content": [{ "type": "paragraph" }, { "type": "paragraph" }] });
+        assert_eq!(range(&two_blank, &added, Placement::Append), Some((4, 4)));
+        let heading = json!({ "type": "doc", "content": [{ "type": "heading", "attrs": { "level": 1 } }] });
+        assert_eq!(range(&heading, &added, Placement::Append), Some((2, 2)));
+        // Before the page's footnotes, which end it; a second list of them is refused.
+        let footnotes = json!({ "type": "footnotes", "content": [{ "type": "footnote", "attrs": { "id": "fn:1", "data-id": "1" }, "content": [paragraph("n")] }] });
+        let with_notes = json!({ "type": "doc", "content": [paragraph("ab"), footnotes] });
+        assert_eq!(range(&with_notes, &added, Placement::Append), Some((4, 4)));
+        let added_notes = json!({ "type": "doc", "content": [paragraph("c"), footnotes] });
+        assert!(matches!(placement_range(&with_notes, &added_notes, Placement::Append), Err(ReplaceError::FootnotesOnBoth)));
+        assert_eq!(range(&with_notes, &added_notes, Placement::Replace), Some((0, content_size(&with_notes))));
+        assert_eq!(range(&filled, &added_notes, Placement::Append), Some((4, 4)));
     }
 }

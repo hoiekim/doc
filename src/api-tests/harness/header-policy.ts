@@ -188,7 +188,8 @@ export const KINDS = {
   /**
    * The MCP connector's JSON answers: OAuth discovery, registration, tokens and errors (mcp/oauth.rs,
    * `json_answer`), and the JSON-RPC endpoint (mcp/server.rs, `rpc`). Plain `application/json`, as MCP
-   * clients and OAuth libraries expect; `Allow` on a 405, a challenge on a 401.
+   * clients and OAuth libraries expect; `Allow` on a 405, a challenge on a 401 or, for a tool that
+   * writes called with access that only reads, a 403.
    */
   "mcp-json": {
     where: "src/server/src/mcp/oauth.rs (json_answer), mcp/server.rs (rpc)",

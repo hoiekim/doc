@@ -58,7 +58,7 @@ describe("discovery", () => {
         body: {
           resource: `${BASE}/mcp`,
           authorization_servers: [BASE],
-          scopes_supported: ["doc.read"],
+          scopes_supported: ["doc.read", "doc.write"],
           bearer_methods_supported: ["header"],
           resource_name: "Doc",
         },
@@ -74,7 +74,7 @@ describe("discovery", () => {
         authorization_endpoint: `${BASE}/oauth/authorize`,
         token_endpoint: `${BASE}/oauth/token`,
         registration_endpoint: `${BASE}/oauth/register`,
-        scopes_supported: ["doc.read"],
+        scopes_supported: ["doc.read", "doc.write"],
         response_types_supported: ["code"],
         response_modes_supported: ["query"],
         grant_types_supported: ["authorization_code", "refresh_token"],
@@ -120,7 +120,7 @@ describe("POST /oauth/register", () => {
         grant_types: ["authorization_code", "refresh_token"],
         response_types: ["code"],
         token_endpoint_auth_method: "none",
-        scope: "doc.read",
+        scope: "doc.read doc.write",
       },
     });
     expect(res.body.client_id_issued_at).toBeGreaterThanOrEqual(before);
@@ -140,7 +140,7 @@ describe("POST /oauth/register", () => {
         grant_types: ["authorization_code", "refresh_token"],
         response_types: ["code"],
         token_endpoint_auth_method: "client_secret_basic",
-        scope: "doc.read",
+        scope: "doc.read doc.write",
         client_secret: expect.stringMatching(tokenOf("secret")),
         client_secret_expires_at: 0,
       },
@@ -211,7 +211,7 @@ describe("the consent page", () => {
     for (const [params, message] of [
       [{ ...c.params, code_challenge_method: "plain" }, "PKCE with the S256 method is required."],
       [{ ...c.params, response_type: "token" }, "Only the code response type is supported."],
-      [{ ...c.params, scope: "doc.write" }, "The only scope is doc.read."],
+      [{ ...c.params, scope: "doc.read doc.admin" }, "The scopes are doc.read and doc.write."],
       [{ ...c.params, resource: "https://elsewhere.example/mcp" }, "This server issues tokens for its own MCP endpoint only."],
     ] as const) {
       const res = await client.fetch(`/oauth/authorize?${form(params)}`);
@@ -614,7 +614,7 @@ describe("the grant among its person's sessions", () => {
     expect(sessions.filter((s: any) => s.connector === "Pending agent")).toEqual([]);
     const [listed] = await grantRows(c.clientId);
     expect(sessions.filter((s: any) => s.connector === "Listed agent")).toEqual([
-      { id: listed!.id, userAgent: expect.stringMatching(/^Bun\//), ip: client.ip, createdAt: expect.stringMatching(ISO), lastSeenAt: expect.stringMatching(ISO), connector: "Listed agent", current: false },
+      { id: listed!.id, userAgent: expect.stringMatching(/^Bun\//), ip: client.ip, createdAt: expect.stringMatching(ISO), lastSeenAt: expect.stringMatching(ISO), connector: "Listed agent", connectorAccess: "read", current: false },
     ]);
 
     expect((await owner.post("/auth/sessions/revoke", { id: listed!.id })).status).toBe(200);

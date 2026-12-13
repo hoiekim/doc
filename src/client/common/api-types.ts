@@ -103,6 +103,8 @@ export interface SessionInfo {
   current: boolean;
   /** On an MCP connector's access: the name it registered with. */
   connector: string | null;
+  /** On an MCP connector's access: whether it may only read, or also edit. */
+  connectorAccess: "read" | "write" | null;
 }
 
 export interface MeResponse {

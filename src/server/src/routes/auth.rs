@@ -13,6 +13,7 @@ use crate::handler;
 use crate::http::{bad_request, empty, forbidden_with, get, http_error, post, public_get, public_post, read_json, AppError, Ctx, Reply, Result, Route};
 use crate::jsutil::encode_uri_component;
 use crate::mail::send_mail;
+use crate::mcp::grants::Access;
 use crate::ratelimit::{rate_limit, DEFAULT_LIMIT};
 use crate::realtime::hub::disconnect_user;
 use crate::spaces::{get_workspace, init_workspace};
@@ -231,6 +232,8 @@ async fn sessions(ctx: &mut Ctx) -> Result<Reply> {
                     "current": r.str("id") == current,
                     // The name an MCP connector registered with, on a connector's grant (`mcp::grants`).
                     "connector": r.opt_json("connector").and_then(|c| c.get("client").cloned()).unwrap_or(Value::Null),
+                    // What the person let it do: `read`, or `write` (read and edit).
+                    "connectorAccess": r.opt_json("connector").and_then(|c| Access::of_connector(&c)).map(Access::name),
                 })
             })
             .collect(),

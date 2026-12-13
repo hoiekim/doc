@@ -123,10 +123,34 @@ describe("Allow with single sign-on", () => {
       auth_sid: "ses_connect",
       auth_refresh_token: expect.any(String),
       auth_recheck_at: expect.any(Date),
-      connector: { client: "Agent", redirectUri: REDIRECT, state: "st-1", challenge: c.params.code_challenge, redirectGiven: true, via: "sso" },
+      connector: { client: "Agent", redirectUri: REDIRECT, state: "st-1", challenge: c.params.code_challenge, redirectGiven: true, access: "read", via: "sso" },
     });
     const [user] = await select(Query.table("users").filter(col("auth_sub").eq(who.sub)).columns(["id"]));
     expect(await select(Query.table("sessions").filter(col("user_id").eq(user!.id)).columns(["client_id"]))).toEqual([{ client_id: c.clientId }]);
+  });
+
+  test("the access the person chose is held through the provider's sign-in and granted", async () => {
+    const app = t.client();
+    const c = await connector(app);
+    const browser = t.client();
+    const res = await decide(browser, c, { decision: "allow", access: "write" });
+    expect(res.status).toBe(302);
+    const [held] = await select(Query.table("oauth_consents").filter(col("client_id").eq(c.clientId)).columns(["request"]));
+    expect(held!.request.access).toBe("write");
+    const back = backAtClient((await comeBack(browser, new URL(res.headers.get("location")!), person())).location);
+    const tokens = await json(await exchange(app, c, back.code!));
+    expect(tokens).toEqual({
+      status: 200,
+      body: {
+        access_token: expect.stringMatching(tokenOf("access")),
+        token_type: "Bearer",
+        expires_in: 3600,
+        refresh_token: expect.stringMatching(tokenOf("refresh")),
+        scope: "doc.read doc.write",
+      },
+    });
+    const [grant] = await select(Query.table("sessions").filter(col("client_id").eq(c.clientId)).columns(["connector"]));
+    expect(grant!.connector.access).toBe("write");
   });
 
   test("the provider's refusals go back to the client as OAuth errors", async () => {

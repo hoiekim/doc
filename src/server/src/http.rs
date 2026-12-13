@@ -231,6 +231,9 @@ pub struct Ctx {
     /// `Set-Cookie` values appended to the response.
     pub cookies: Vec<String>,
     pub body: Option<Incoming>,
+    /// A body already in memory, read in place of `body`: the MCP server's
+    /// tools call routes in-process with one (`mcp::tools`).
+    pub given_body: Option<Bytes>,
 }
 
 impl Ctx {
@@ -381,6 +384,12 @@ pub fn declared_length(headers: &HeaderMap) -> f64 {
 async fn read_limited(ctx: &mut Ctx, limit: usize) -> Result<Bytes> {
     if declared_length(&ctx.headers) > limit as f64 {
         return Err(too_large("Request body is too large"));
+    }
+    if let Some(given) = ctx.given_body.take() {
+        if given.len() > limit {
+            return Err(too_large("Request body is too large"));
+        }
+        return Ok(given);
     }
     let Some(mut body) = ctx.body.take() else { return Ok(Bytes::new()) };
     let mut out = BytesMut::new();

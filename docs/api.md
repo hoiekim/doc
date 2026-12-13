@@ -42,7 +42,7 @@ need membership to read pages.
 | POST | `/auth/forgot-password` **public** | `{ email }` | `{}` always; emails a 30-minute reset link `/reset-password?token=…` if the user exists, is active and, while single sign-on is on, isn't linked to the identity provider. |
 | POST | `/auth/reset-password` **public** | `{ token, password }` | `{ user }`; revokes all sessions, signs in. Fails with 400 when the link is invalid or expired, its user is deactivated, or, while single sign-on is on, its user is linked to the identity provider. |
 | POST | `/auth/change-password` | `{ currentPassword, newPassword }` | `{}`; revokes other sessions, emails a notice. |
-| GET | `/auth/sessions` | | `[{ id, userAgent, ip, createdAt, lastSeenAt, current, connector }]`; `connector` is the name an MCP client registered with on the access a person gave it (see "MCP connector"), otherwise `null`. Revoking one disconnects that client. |
+| GET | `/auth/sessions` | | `[{ id, userAgent, ip, createdAt, lastSeenAt, current, connector, connectorAccess }]`; `connector` is the name an MCP client registered with on the access a person gave it (see "MCP connector"), otherwise `null`; `connectorAccess` is what they let it do, `read` or `write` (read and edit), otherwise `null`. Revoking one disconnects that client. |
 | POST | `/auth/sessions/revoke` | `{ id }` | `{}` |
 | GET | `/auth/config` **public** | | `{ sso: { enabled, localLogin } }`; without single sign-on `{ enabled: false, localLogin: true }`. |
 
@@ -160,6 +160,7 @@ Every user belongs to the default group.
 | GET | `/pages/:page` | | `{ page, space, breadcrumbs: [treeItem], canEdit }` with `content` and `docVersion` |
 | POST | `/pages` (writer) | `{ spaceId, parentId?, title?, icon?, content?, afterId? }` | `{ page }`; placed after `afterId` or last among siblings. |
 | POST | `/pages/:id/update` (writer) | `{ title?, icon?, cover? }` | `{ page }` |
+| POST | `/pages/:id/content` (writer) | `{ content, append? }` | `{ page }`; replaces the whole document (an import), or with `append: true` adds `content`'s blocks at its end, before the page's footnotes, or in place of a page that holds one empty paragraph; `400` when both the page and `content` have footnotes. Open editors receive it as a step. `400` when it does not fit the document format or is too large, `503` on a copy of the server that does not run realtime. |
 | POST | `/pages/:id/move` (writer) | `{ parentId: id|null, afterId: id|null }` | `{ page }`; `afterId: null` = first. Rejects moving under itself or a descendant. |
 | POST | `/pages/:id/move-to-space` (writer in both) | `{ spaceId }` | `{ page }`; moves the subtree, becomes a root page at the end. |
 | POST | `/pages/:id/duplicate` (writer) | `{ spaceId? }` | `{ page }`; copies the subtree (titles get `Copy of `), copies files, strips comment marks. |
@@ -326,23 +327,31 @@ limited per IP (`429`).
 
 | method | path | body / query | returns |
 |---|---|---|---|
-| GET | `/.well-known/oauth-protected-resource`, `/.well-known/oauth-protected-resource/mcp` | | RFC 9728 metadata: `resource` (`APP_URL/mcp`), `authorization_servers`, `scopes_supported` (`doc.read`). |
+| GET | `/.well-known/oauth-protected-resource`, `/.well-known/oauth-protected-resource/mcp` | | RFC 9728 metadata: `resource` (`APP_URL/mcp`), `authorization_servers`, `scopes_supported` (`doc.read`, `doc.write`). |
 | GET | `/.well-known/oauth-authorization-server` | | RFC 8414 metadata: the endpoints below, `code` with PKCE `S256`, the `authorization_code` and `refresh_token` grants, client auth `none`, `client_secret_post` or `client_secret_basic`. |
 | POST | `/oauth/register` | RFC 7591 JSON: `redirect_uris` (1–10), `client_name`, `token_endpoint_auth_method`, `grant_types`, `response_types` | `201` with `client_id` (and `client_secret` for a confidential client). Redirect URIs must be `https`, loopback `http`, or an app's own scheme, or with `MCP_REDIRECT_URIS` set, one it lists (loopback still allowed). A client unused for a day after registering, or for 31 days after it last got tokens, is forgotten. 20/min per IP. |
-| GET | `/oauth/authorize` | the authorization request: `response_type=code`, `client_id`, `redirect_uri`, `state`, `code_challenge` (S256), `scope`, `resource` | The consent page (HTML). A loopback `redirect_uri` matches its registration on any port (RFC 8252 §7.3). Any bad request (unknown client, unregistered redirect URI, missing PKCE, other scope or resource, repeated parameter) gets an error page (`400`); nothing goes to the redirect URI until the person answers the page. |
-| POST | `/oauth/authorize` | the consent form (`application/x-www-form-urlencoded`): the request again, `decision` (`allow` or `deny`), and optionally `email` and `password` | Only from this site (`Sec-Fetch-Site: same-origin`, or a matching `Origin`), otherwise `403`. `deny` goes back with `access_denied`. `allow` with an email and password signs in as `POST /api/auth/login` does (its rate limit too), and goes back with a 5-minute single-use `code`, `state` and `iss`. With the fields empty: while single sign-on is on, `302` to the identity provider for a fresh sign-in made for this access alone, with a 5-minute `__Host-mcp-consent` cookie; otherwise the browser's own password session. A refused sign-in shows the page again (`401`, `429`). |
+| GET | `/oauth/authorize` | the authorization request: `response_type=code`, `client_id`, `redirect_uri`, `state`, `code_challenge` (S256), `scope` (`doc.read`, `doc.write`), `resource` | The consent page (HTML), where the person chooses whether the client reads, or reads and edits; the choice the scope asks for (`doc.write` asks to edit) is selected at first. A loopback `redirect_uri` matches its registration on any port (RFC 8252 §7.3). Any bad request (unknown client, unregistered redirect URI, missing PKCE, other scope or resource, repeated parameter) gets an error page (`400`); nothing goes to the redirect URI until the person answers the page. |
+| POST | `/oauth/authorize` | the consent form (`application/x-www-form-urlencoded`): the request again, `decision` (`allow` or `deny`), `access` (`read` or `write`; reads when missing), and optionally `email` and `password` | Only from this site (`Sec-Fetch-Site: same-origin`, or a matching `Origin`), otherwise `403`. `deny` goes back with `access_denied`. `allow` with an email and password signs in as `POST /api/auth/login` does (its rate limit too), and goes back with a 5-minute single-use `code`, `state` and `iss`. With the fields empty: while single sign-on is on, `302` to the identity provider for a fresh sign-in made for this access alone, with a 5-minute `__Host-mcp-consent` cookie; otherwise the browser's own password session. A refused sign-in shows the page again (`401`, `429`). |
 | GET | `/api/auth/callback` | | For a sign-in the consent page started: back to the client with a `code`, or with `access_denied`, `temporarily_unavailable` or `server_error`; the browser's own session is left as it was. An error page when the consent has expired. |
-| POST | `/oauth/token` | form: `grant_type=authorization_code` with `code`, `redirect_uri`, `code_verifier`; or `grant_type=refresh_token` with `refresh_token`; and the client's credentials | `{ access_token, token_type: "Bearer", expires_in, refresh_token, scope }`. Access tokens last an hour; refresh tokens rotate: the one last replaced, presented again, ends the access, and older ones are only refused. Access lasts 30 days from the person's consent, however often it is refreshed. `invalid_client` (`401`), `invalid_grant`, `unsupported_grant_type`, `invalid_request`. 60/min per IP. |
-| POST | `/mcp` | one JSON-RPC 2.0 message, `Authorization: Bearer <access token>` | The Streamable HTTP transport with JSON answers only: `initialize`, `ping`, `tools/list`, `tools/call`; a notification answers `202`. No token, or one that isn't valid, answers `401` with `WWW-Authenticate: Bearer resource_metadata=…`. Batches are refused (`400`). 600/min per IP. |
+| POST | `/oauth/token` | form: `grant_type=authorization_code` with `code`, `redirect_uri`, `code_verifier`; or `grant_type=refresh_token` with `refresh_token`; and the client's credentials | `{ access_token, token_type: "Bearer", expires_in, refresh_token, scope }`, `scope` being what the person allowed: `doc.read`, or `doc.read doc.write`. Access tokens last an hour; refresh tokens rotate: the one last replaced, presented again, ends the access, and older ones are only refused. Access lasts 30 days from the person's consent, however often it is refreshed. `invalid_client` (`401`), `invalid_grant`, `unsupported_grant_type`, `invalid_request`. 60/min per IP. |
+| POST | `/mcp` | one JSON-RPC 2.0 message, `Authorization: Bearer <access token>` | The Streamable HTTP transport with JSON answers only: `initialize`, `ping`, `tools/list`, `tools/call`; a notification answers `202`. No token, or one that isn't valid, answers `401` with `WWW-Authenticate: Bearer resource_metadata=…`. A tool that writes, called with access that only reads, answers `403` with `WWW-Authenticate: Bearer error="insufficient_scope", scope="doc.read doc.write", …`. Batches are refused (`400`). 600/min per IP. |
 
 The access a person gives a client is one of their sessions: `GET /api/auth/sessions` lists it, and it ends with
 everything that ends their sessions (revoking it there, signing out other sessions, a password change or reset,
 deactivation, the identity provider ending the sign-in it was made with, or the way they signed in being turned
 off). Through single sign-on it is re-checked with the provider as a browser session is.
 
-The tools only read, as the person, through the same routes the app uses, so they see what the person can:
-`search_pages` (`GET /search`), `list_spaces` (`GET /spaces`), `list_pages` (`GET /spaces/:id/pages`),
-`recent_pages` (`GET /pages/recent`), `read_page` (`GET /pages/:page`, and the page's Markdown export, at most
-100,000 characters) and `list_comments` (`GET /pages/:id/comments`). What a route refuses comes back as a tool
-result with `isError`.
+The tools act as the person, through the same routes the app uses, so they see and change what the person can.
+Every access reads: `search_pages` (`GET /search`), `list_spaces` (`GET /spaces`), `list_pages`
+(`GET /spaces/:id/pages`), `recent_pages` (`GET /pages/recent`), `read_page` (`GET /pages/:page`, and the page's
+Markdown export, at most 100,000 characters) and `list_comments` (`GET /pages/:id/comments`). Access that edits also
+lists `create_page` (`POST /pages`), `update_page` (`POST /pages/:id/content` for its text, then
+`POST /pages/:id/update` for its title), `append_to_page` (`POST /pages/:id/content` with `append`), `add_comment`
+(`POST /comments`) and `resolve_comment` (`POST /comments/:id/resolve`). Text comes as Markdown, at most 50,000
+characters, converted as a paste into the editor converts it; Markdown nested more than 64 levels deep, too complex
+to convert, making more than 3,000 nodes and marks (a long page makes a few thousand) or copying more than 8 MB of lines for blocks inside blocks is refused.
+Longer text goes in parts, the rest with `append_to_page`. Writes run one at a time, and a write while three more wait is refused as busy. `append_to_page` puts its text before the
+page's footnotes, and refuses text with footnotes of its own on a page that has them. `update_page`
+checks a title before it sends anything, so a refused title leaves the text as it was. Nothing deletes or moves pages. What a route refuses comes back as a tool result with
+`isError`.
 

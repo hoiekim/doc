@@ -67,9 +67,15 @@ export const decide = (client: Client, c: Connector, fields: Record<string, stri
     body: form({ ...c.params, ...fields }),
   });
 
-/** Allows `c` as owner@example.com, by the consent form's email and password; the code it is sent back with. */
-export const allow = async (client: Client, c: Connector, email = "owner@example.com", password = "owner-password") => {
-  const res = await decide(client, c, { decision: "allow", email, password });
+/** What the person lets a connector do, as the consent form's `access` field names it. */
+export type Access = "read" | "write";
+
+/**
+ * Allows `c` as owner@example.com, by the consent form's email and password, choosing `access` (left out of the
+ * form when not given, as a page from before the choice posted it); the code it is sent back with.
+ */
+export const allow = async (client: Client, c: Connector, email = "owner@example.com", password = "owner-password", access?: Access) => {
+  const res = await decide(client, c, { decision: "allow", email, password, ...(access ? { access } : {}) });
   expect(res.status).toBe(302);
   const location = new URL(res.headers.get("location")!);
   expect(`${location.origin}${location.pathname}`).toBe(REDIRECT);
@@ -83,10 +89,10 @@ export const allow = async (client: Client, c: Connector, email = "owner@example
 export const exchange = (client: Client, c: Connector, code: string) =>
   tokenRequest(client, { grant_type: "authorization_code", code, redirect_uri: REDIRECT, code_verifier: c.verifier, client_id: c.clientId });
 
-/** A connector allowed by the owner, with its first tokens. */
-export const connected = async (client: Client, name = "Agent") => {
+/** A connector allowed by the owner, with its first tokens; `access` is what the owner chose on the consent page. */
+export const connected = async (client: Client, name = "Agent", access?: Access) => {
   const c = await connector(client, name);
-  const tokens = await json(await exchange(client, c, await allow(client, c)));
+  const tokens = await json(await exchange(client, c, await allow(client, c, undefined, undefined, access)));
   expect(tokens.status).toBe(200);
   return { ...c, access: tokens.body.access_token as string, refresh: tokens.body.refresh_token as string };
 };
@@ -103,6 +109,12 @@ export const dataResult = (structured: unknown) => ({
   structuredContent: structured,
   isError: false,
 });
+
+/** The page fields a writing tool answers with, as `read_page` names them, from the app's own answer for the page. */
+export const pageSummary = (page: Record<string, unknown>) =>
+  Object.fromEntries(
+    ["id", "slugId", "title", "icon", "parentId", "isBase", "createdAt", "updatedAt", "creator", "lastEditor"].filter((key) => key in page).map((key) => [key, page[key]]),
+  );
 
 export const grantRows = (clientId: string) =>
   select(Query.table("sessions").filter(col("client_id").eq(clientId)).columns(["id", "code_hash", "access_hash", "refresh_hash", "expires_at"]));

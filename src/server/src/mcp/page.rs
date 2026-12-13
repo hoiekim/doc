@@ -1,8 +1,10 @@
-//! The consent page a person sees when a connector asks to read their
-//! workspace, and the page for a request that cannot go back to its client.
+//! The consent page a person sees when a connector asks to use their
+//! workspace, where they choose whether it reads or also edits, and the page
+//! for a request that cannot go back to its client.
 //!
 //! Plain HTML with no script. Every value written into it is escaped.
 
+use super::grants::Access;
 use crate::jsutil::escape_html as escape;
 
 /// What the page shows and what its form posts back.
@@ -19,6 +21,9 @@ pub struct ConsentPage<'a> {
     /// Allow goes through a sign-in at the identity provider unless the
     /// password form is filled in: single sign-on is on.
     pub sso: bool,
+    /// The choice selected: what the request asked for, or after a failed
+    /// attempt, what the person chose.
+    pub access: Access,
     /// Why the last attempt failed.
     pub error: Option<&'a str>,
 }
@@ -37,7 +42,10 @@ label{display:block;margin:12px 0 4px;font-size:14px}input[type=email],input[typ
 padding:8px;border:1px solid var(--border);border-radius:6px;font-size:16px;background:var(--bg);color:var(--text)}\
 .actions{display:flex;flex-direction:row-reverse;gap:8px;margin-top:20px}button{flex:1;padding:10px;border-radius:6px;\
 border:1px solid var(--border);font-size:16px;cursor:pointer;background:var(--bg);color:var(--text)}\
-button[value=allow]{background:var(--accent);color:#fff;border-color:var(--accent)}.muted{color:var(--muted);font-size:14px}";
+button[value=allow]{background:var(--accent);color:#fff;border-color:var(--accent)}.muted{color:var(--muted);font-size:14px}\
+fieldset{border:0;padding:0;margin:16px 0}legend{font-weight:600;padding:0;margin-bottom:4px}\
+label.choice{display:flex;gap:8px;align-items:flex-start;margin:10px 0;font-size:15px;line-height:1.4}\
+label.choice input{margin-top:3px}";
 
 fn document(title: &str, body: &str) -> String {
     format!(
@@ -49,11 +57,8 @@ fn document(title: &str, body: &str) -> String {
 
 pub fn render_consent(page: &ConsentPage) -> String {
     let mut body = String::new();
-    body.push_str(&format!("<h1>Allow {} to read your pages?</h1>", escape(page.client_name)));
-    body.push_str(
-        "<p>It will be able to search and read the spaces, pages, bases and comments you can open. It cannot \
-         create, change or delete anything.</p>",
-    );
+    body.push_str(&format!("<h1>Allow {} to use your pages?</h1>", escape(page.client_name)));
+    body.push_str("<p>It will act as you, on the spaces, pages, bases and comments you can open.</p>");
     // Any app can register and call itself anything; where the access goes
     // is what the person can check.
     body.push_str(&format!(
@@ -68,6 +73,23 @@ pub fn render_consent(page: &ConsentPage) -> String {
     for (name, value) in page.params {
         body.push_str(&format!("<input type=\"hidden\" name=\"{}\" value=\"{}\">", escape(name), escape(value)));
     }
+    body.push_str("<fieldset><legend>What it can do</legend>");
+    for (access, title, detail) in [
+        (Access::Read, "Read", "Search and read. It cannot create, change or delete anything."),
+        (
+            Access::Write,
+            "Read and edit",
+            "Also create pages, change their title and text, and add and resolve comments. It cannot delete or move anything.",
+        ),
+    ] {
+        body.push_str(&format!(
+            "<label class=\"choice\"><input type=\"radio\" name=\"access\" value=\"{}\"{}><span><strong>{title}</strong><br>\
+             <span class=\"muted\">{detail}</span></span></label>",
+            access.name(),
+            if access == page.access { " checked" } else { "" },
+        ));
+    }
+    body.push_str("</fieldset>");
     match page.signed_in_as {
         Some(email) => body.push_str(&format!("<p>Signed in as <strong>{}</strong>.</p>", escape(email))),
         None if page.password_form => {
@@ -108,7 +130,7 @@ mod tests {
     use super::*;
 
     fn page(signed_in_as: Option<&str>, password_form: bool, sso: bool) -> String {
-        render_consent(&ConsentPage { params: &[], client_name: "Claude", redirect_host: "claude.ai", signed_in_as, password_form, sso, error: None })
+        render_consent(&ConsentPage { params: &[], client_name: "Claude", redirect_host: "claude.ai", signed_in_as, password_form, sso, access: Access::Read, error: None })
     }
 
     #[test]
@@ -121,6 +143,7 @@ mod tests {
             signed_in_as: Some("a&b@example.com"),
             password_form: true,
             sso: false,
+            access: Access::Read,
             error: Some("<i>bad</i>"),
         });
         assert!(!html.contains("<script>"));
@@ -129,6 +152,25 @@ mod tests {
         assert!(html.contains("&quot;&gt;&lt;script&gt;"));
         assert!(html.contains("a&amp;b@example.com"));
         assert!(!html.contains("type=\"password\""));
+    }
+
+    #[test]
+    fn the_access_asked_for_is_chosen_and_the_other_offered() {
+        for (access, checked, other) in [(Access::Read, "read", "write"), (Access::Write, "write", "read")] {
+            let html = render_consent(&ConsentPage {
+                params: &[],
+                client_name: "Claude",
+                redirect_host: "claude.ai",
+                signed_in_as: None,
+                password_form: true,
+                sso: false,
+                access,
+                error: None,
+            });
+            assert!(html.contains(&format!("name=\"access\" value=\"{checked}\" checked>")), "{html}");
+            assert!(html.contains(&format!("name=\"access\" value=\"{other}\">")), "{html}");
+            assert_eq!(html.matches(" checked").count(), 1);
+        }
     }
 
     #[test]

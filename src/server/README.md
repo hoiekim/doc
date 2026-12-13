@@ -81,6 +81,20 @@ Deliberate, small, and none reachable by the web client in normal use:
   (1008) waits behind what is queued, so a client that reads again within about ten seconds receives it;
   otherwise the connection is dropped, and what was queued for it with it.
 - A stopping server refuses new connections at once.
+- The MCP connector's Markdown (`src/common/editor/markdown_parse.rs`) is refused past 50,000 characters, 64
+  levels of nesting, 50 million units of scanning (about a second), 3,000 nodes and marks built or 8 MB of
+  lines copied for blocks inside blocks. A conversion then stays under about 12 MB (`tests/markdown_memory.rs`)
+  and a whole write, route included, peaks under 32 MiB of the server's memory. After many writes the server
+  holds under 96 MiB: about 35 idle and the rest what the writing thread's allocator keeps for the next write.
+  With six of the largest pages open in an editor (each session holds its document and its recent steps) and an
+  editor on each catching up at once, it stays under 120 MiB with Latin text
+  (`src/api-tests/mcp-write-memory.test.ts`); text in three-byte scripts such as Chinese or Japanese adds a few
+  MiB, because an open page's up to 1 MiB of recent steps, kept as text for editors that fall behind and sent as
+  kept, is counted in UTF-16 units. Writes take turns, from
+  conversion until the route has answered, on one thread of their own, so each reuses the memory the last one
+  freed; at most three wait, and a call past those is refused as busy. A tag named after a property every JavaScript object has
+  (`<constructor>`, `<__proto__>`) is text, where the original puts a value the editor cannot hold among the
+  marks.
 - Letters, case and normalization come from the Unicode tables of the Rust standard library and crates, the
   fixtures' from Bun's JavaScriptCore; they agree up to Unicode 16.0 (`tests/text.rs` lists what differs after
   it). That is why `rust-toolchain.toml` pins the toolchain: a newer standard library knows case pairs the

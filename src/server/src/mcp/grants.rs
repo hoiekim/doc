@@ -47,6 +47,55 @@ pub const KIND_SECRET: &str = "secret";
 pub const VIA_PASSWORD: &str = "password";
 pub const VIA_SSO: &str = "sso";
 
+/// The scope that lets a connector read the workspace.
+pub const SCOPE_READ: &str = "doc.read";
+/// The scope that also lets it write: create and change pages, and comment.
+pub const SCOPE_WRITE: &str = "doc.write";
+
+/// What a grant lets its connector do, as the person chose on the consent page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Access {
+    /// Search and read.
+    Read,
+    /// Search and read, create and change pages, and comment.
+    Write,
+}
+
+impl Access {
+    /// The scope a token for this access is reported with.
+    pub fn scope(self) -> &'static str {
+        match self {
+            Access::Read => SCOPE_READ,
+            Access::Write => "doc.read doc.write",
+        }
+    }
+
+    /// How a grant's row, and the consent form, name it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Access::Read => "read",
+            Access::Write => "write",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Access> {
+        match name {
+            "read" => Some(Access::Read),
+            "write" => Some(Access::Write),
+            _ => None,
+        }
+    }
+
+    /// What a grant's row records. Grants made before connectors could
+    /// write record nothing, and read.
+    pub fn of_connector(connector: &Value) -> Option<Access> {
+        match connector.get("access") {
+            None | Some(Value::Null) => Some(Access::Read),
+            Some(value) => Access::from_name(value.as_str()?),
+        }
+    }
+}
+
 /// A registered client.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Client {
@@ -67,6 +116,8 @@ pub struct Consent {
     pub code_challenge: String,
     /// The request named its redirect URI, rather than leaving the client's only one.
     pub redirect_given: bool,
+    /// What the request asked for, until the person chooses on the consent page.
+    pub access: Access,
 }
 
 impl Consent {
@@ -77,6 +128,7 @@ impl Consent {
             "state": self.state,
             "challenge": self.code_challenge,
             "redirectGiven": self.redirect_given,
+            "access": self.access.name(),
         })
     }
 
@@ -88,6 +140,7 @@ impl Consent {
             state: value.get("state").and_then(Value::as_str).map(str::to_string),
             code_challenge: value.get("challenge")?.as_str()?.to_string(),
             redirect_given: value.get("redirectGiven")?.as_bool()?,
+            access: Access::of_connector(value)?,
         })
     }
 }
@@ -284,7 +337,7 @@ async fn grant_row(id: &str, client_id: Option<&str>) -> Result<Option<Row>> {
 /// What a token request gets.
 #[derive(Debug)]
 pub enum Issued {
-    Tokens { access_token: String, refresh_token: String, expires_in: i64 },
+    Tokens { access_token: String, refresh_token: String, expires_in: i64, scope: &'static str },
     /// `invalid_grant`, with why.
     Refused(&'static str),
 }
@@ -305,6 +358,9 @@ fn utc(ms: i64) -> DateTime<Utc> {
 /// `spent`: of two requests spending the same one, one gets tokens.
 async fn issue(row: &Row, current: &str, spent: &str) -> Result<Issued> {
     let id = row.str("session_id");
+    let Some(granted) = Access::of_connector(&row.json("session_connector")) else {
+        return Ok(Issued::Refused("The connection is not valid."));
+    };
     let now_ms = Utc::now().timestamp_millis();
     let (end, access_expires) = deadlines(row.opt_millis("session_created_at").unwrap_or(now_ms), now_ms);
     let (access, refresh) = (token(), token());
@@ -335,6 +391,7 @@ async fn issue(row: &Row, current: &str, spent: &str) -> Result<Issued> {
         access_token: compose(KIND_ACCESS, &id, &access),
         refresh_token: compose(KIND_REFRESH, &id, &refresh),
         expires_in: (access_expires - now_ms) / 1000,
+        scope: granted.scope(),
     })
 }
 
@@ -386,8 +443,8 @@ pub async fn refresh(refresh_token: &str, client: &Client) -> Result<Issued> {
     issue(&row, "refresh_hash", &spent).await
 }
 
-/// The person an access token acts for, while its grant holds.
-pub async fn authenticate(access_token: &str) -> Result<Option<AuthUser>> {
+/// The person an access token acts for, and what it may do, while its grant holds.
+pub async fn authenticate(access_token: &str) -> Result<Option<(AuthUser, Access)>> {
     let Some((id, secret)) = parse(KIND_ACCESS, access_token) else { return Ok(None) };
     let Some(row) = grant_row(&id, None).await? else { return Ok(None) };
     let now_ms = Utc::now().timestamp_millis();
@@ -396,11 +453,12 @@ pub async fn authenticate(access_token: &str) -> Result<Option<AuthUser>> {
     if !fresh || !matches {
         return Ok(None);
     }
+    let Some(access) = Access::of_connector(&row.json("session_connector")) else { return Ok(None) };
     let Some(user) = session_user(&row).await? else { return Ok(None) };
     if now_ms - row.opt_millis("session_last_seen_at").unwrap_or(0) > SEEN_EVERY_MS {
         db().update(Update::table("sessions").key([id.as_str()]).set("last_seen_at", now())).await?;
     }
-    Ok(Some(user))
+    Ok(Some((user, access)))
 }
 
 #[cfg(test)]
@@ -457,8 +515,27 @@ mod tests {
             state: None,
             code_challenge: "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM".into(),
             redirect_given: true,
+            access: Access::Write,
         };
-        assert_eq!(Consent::from_json(ID.into(), &consent.to_json()), Some(consent));
+        assert_eq!(Consent::from_json(ID.into(), &consent.to_json()), Some(consent.clone()));
         assert_eq!(Consent::from_json(ID.into(), &json!({})), None);
+        // A consent kept before connectors could write reads.
+        let mut older = consent.to_json();
+        older.as_object_mut().unwrap().remove("access");
+        assert_eq!(Consent::from_json(ID.into(), &older).map(|consent| consent.access), Some(Access::Read));
+        let mut unknown = consent.to_json();
+        unknown["access"] = json!("admin");
+        assert_eq!(Consent::from_json(ID.into(), &unknown), None);
+    }
+
+    #[test]
+    fn access_names_its_scope() {
+        assert_eq!((Access::Read.scope(), Access::Write.scope()), ("doc.read", "doc.read doc.write"));
+        for access in [Access::Read, Access::Write] {
+            assert_eq!(Access::from_name(access.name()), Some(access));
+            assert_eq!(Access::of_connector(&json!({ "access": access.name() })), Some(access));
+        }
+        assert_eq!(Access::of_connector(&json!({ "client": "Claude" })), Some(Access::Read));
+        assert_eq!(Access::of_connector(&json!({ "access": 1 })), None);
     }
 }

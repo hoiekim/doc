@@ -1,4 +1,5 @@
 import { ColumnDef, IndexDef, Insert, Query, TableDef, Type, Update, col, count, hours, minutes, now, seconds, type Expr } from "@hoie/database-client";
+import { markdownToDoc } from "client/common/editor/markdown";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { connect, doc, select, selectOne, startServer, until, untilAfter, type Client, type Socket, type TestServer } from "./harness";
 import { ISO, errorEntry } from "./harness/logs";
@@ -1182,6 +1183,60 @@ describe("POST /pages/:id/content", () => {
     expect(trashed.status).toBe(404);
     expect(trashed.body).toEqual(notFound as never);
     expect((await storedPage(t.db, target.id))!.content).toEqual(doc("hello"));
+  });
+
+  test("with append, the content goes after what the page holds, or in place of its one empty paragraph", async () => {
+    const target = await page(doc("hello"));
+    const a = await open(owner);
+    await join(a, target.id, 0);
+    const res = await owner.post(`/pages/${target.id}/content`, { content: doc("more", "and more"), append: true });
+    // The answer is the page as it now reads, the same as any replacement's.
+    const read = async (id: string) => (await owner.get(`/pages/${id}`)).body.data.page;
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual({ data: { page: { ...(await read(target.id)), docVersion: 1, content: doc("hello", "more", "and more") } } });
+    // "hello" in a paragraph is 7 positions: the step inserts at its end and replaces nothing.
+    expect((await a.nextOf("steps")).steps).toEqual([
+      { stepType: "replace", from: 7, to: 7, slice: [{ o: "paragraph" }, { t: "more" }, { c: 1 }, { o: "paragraph" }, { t: "and more" }, { c: 1 }] },
+    ]);
+    // `append: false` is a replacement, as no `append` is.
+    const replaced = await owner.post(`/pages/${target.id}/content`, { content: doc("only"), append: false });
+    expect(replaced.body).toEqual({ data: { page: { ...(await read(target.id)), docVersion: 2, content: doc("only") } } });
+
+    const blank = await createPage(owner, spaceId);
+    const b = await open(owner);
+    await join(b, blank.id, 0);
+    const filled = await owner.post(`/pages/${blank.id}/content`, { content: doc("first"), append: true });
+    expect(filled.body).toEqual({ data: { page: { ...(await read(blank.id)), docVersion: 1, content: doc("first") } } });
+    expect((await b.nextOf("steps")).steps).toEqual([{ stepType: "replace", from: 0, to: 2, slice: [{ o: "paragraph" }, { t: "first" }, { c: 1 }] }]);
+
+    const refused = await owner.post(`/pages/${target.id}/content`, { content: doc("x"), append: "yes" });
+    expect(refused.status).toBe(400);
+    expect(refused.body).toEqual({ error: { code: "invalid_input", message: "append must be a boolean" } } as never);
+    expect((await storedPage(t.db, target.id))!.content).toEqual(doc("only"));
+  });
+
+  test("with append, the content goes before the page's footnotes, and content with footnotes of its own is refused", async () => {
+    // A page keeps one list of footnotes, at its end.
+    const noted = markdownToDoc("Claim[^1]\n\n[^1]: Source.");
+    const [claim, footnotes] = noted.content!;
+    const target = await page(noted);
+    const res = await owner.post(`/pages/${target.id}/content`, { content: doc("more"), append: true });
+    const read = async (id: string) => (await owner.get(`/pages/${id}`)).body.data.page;
+    const appended = { type: "doc", content: [claim, ...doc("more").content, footnotes] };
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual({ data: { page: { ...(await read(target.id)), docVersion: 1, content: appended } } });
+
+    const refused = await owner.post(`/pages/${target.id}/content`, { content: markdownToDoc("Also[^2]\n\n[^2]: Other."), append: true });
+    expect(refused.status).toBe(400);
+    expect(refused.body).toEqual({
+      error: { code: "invalid_input", message: "Content with footnotes cannot be appended to a page that has footnotes" },
+    } as never);
+    expect((await storedPage(t.db, target.id))!.content).toEqual(appended);
+    // Replacing is not appending: the new content's footnotes take the old ones' place.
+    const also = markdownToDoc("Also[^2]\n\n[^2]: Other.");
+    const replaced = await owner.post(`/pages/${target.id}/content`, { content: also });
+    expect(replaced.status).toBe(200);
+    expect(replaced.body).toEqual({ data: { page: { ...(await read(target.id)), docVersion: 2, content: also } } });
   });
 
   test("content that is a document but does not fit the schema is refused", async () => {

@@ -9,7 +9,9 @@ use hyper::Response;
 use serde_json::{json, Map, Value};
 
 use super::config::{base_url, is_allowed_redirect_uri, is_registered_redirect_uri, redirect_destination, resource};
-use super::grants::{self, find_client, hold_consent, is_client_secret, is_valid_verifier, register_client, Client, Consent, Issued, Origin};
+use super::grants::{
+    self, find_client, hold_consent, is_client_secret, is_valid_verifier, register_client, Access, Client, Consent, Issued, Origin, SCOPE_READ, SCOPE_WRITE,
+};
 use super::page::{render_consent, render_error, ConsentPage};
 use crate::auth::{authenticate as browser_session, ProviderSession};
 use crate::auth_client::{login_return_to, AuthClient, AuthError, StartLoginOptions};
@@ -22,9 +24,6 @@ use crate::ratelimit::{rate_limit, DEFAULT_LIMIT};
 use crate::sso::{auth_client, login_failure, resolve_user};
 use crate::users::{verify_password, UserRow};
 use hoie_database_client::{col, KeyRange, Query};
-
-/// The one scope: reading the workspace.
-pub const SCOPE: &str = "doc.read";
 
 const NAME: &str = "Doc";
 const DEFAULT_CLIENT_NAME: &str = "An MCP client";
@@ -79,7 +78,7 @@ pub fn protected_resource_metadata() -> Answer {
         &json!({
             "resource": resource(),
             "authorization_servers": [base_url()],
-            "scopes_supported": [SCOPE],
+            "scopes_supported": [SCOPE_READ, SCOPE_WRITE],
             "bearer_methods_supported": ["header"],
             "resource_name": NAME,
         }),
@@ -96,7 +95,7 @@ pub fn authorization_server_metadata() -> Answer {
             "authorization_endpoint": format!("{base}/oauth/authorize"),
             "token_endpoint": format!("{base}/oauth/token"),
             "registration_endpoint": format!("{base}/oauth/register"),
-            "scopes_supported": [SCOPE],
+            "scopes_supported": [SCOPE_READ, SCOPE_WRITE],
             "response_types_supported": ["code"],
             "response_modes_supported": ["query"],
             "grant_types_supported": ["authorization_code", "refresh_token"],
@@ -210,7 +209,7 @@ pub async fn register(ctx: &mut Ctx) -> Result<Answer> {
         "grant_types": ["authorization_code", "refresh_token"],
         "response_types": ["code"],
         "token_endpoint_auth_method": registration.auth,
-        "scope": SCOPE,
+        "scope": Access::Write.scope(),
     });
     if let Some(secret) = secret {
         answer["client_secret"] = Value::String(secret);
@@ -283,18 +282,30 @@ fn check_authorize(params: &Params, client: Option<Client>) -> std::result::Resu
     if get("code_challenge_method").as_deref() != Some("S256") || !is_valid_verifier(&challenge) {
         return refuse("invalid_request", "PKCE with the S256 method is required.");
     }
-    if let Some(scope) = get("scope") {
-        if !scope.split(' ').all(|requested| requested.is_empty() || requested == SCOPE) {
-            return refuse("invalid_scope", "The only scope is doc.read.");
-        }
-    }
+    let Some(access) = requested_access(get("scope").as_deref()) else {
+        return refuse("invalid_scope", "The scopes are doc.read and doc.write.");
+    };
     if let Some(requested) = get("resource").filter(|resource| !resource.is_empty()) {
         let requested = without_trailing_slash(&requested);
         if requested != resource() && requested != base_url() {
             return refuse("invalid_target", "This server issues tokens for its own MCP endpoint only.");
         }
     }
-    Ok(Consent { client_id: client.id, client_name: client.name, redirect_uri, state, code_challenge: challenge, redirect_given })
+    Ok(Consent { client_id: client.id, client_name: client.name, redirect_uri, state, code_challenge: challenge, redirect_given, access })
+}
+
+/// What a request's `scope` asks for: writing when it names `doc.write`,
+/// otherwise reading. `None` when it names a scope this server lacks.
+fn requested_access(scope: Option<&str>) -> Option<Access> {
+    let mut access = Access::Read;
+    for requested in scope.unwrap_or_default().split(' ') {
+        match requested {
+            "" | SCOPE_READ => {}
+            SCOPE_WRITE => access = Access::Write,
+            _ => return None,
+        }
+    }
+    Some(access)
 }
 
 async fn parse_authorize(params: &Params) -> Result<std::result::Result<Consent, Refusal>> {
@@ -441,6 +452,7 @@ async fn consent_response(ctx: &mut Ctx, consent: &Consent, params: &Params, err
         signed_in_as: signed_in_as.as_deref(),
         password_form: config().local_login,
         sso: sso_on,
+        access: consent.access,
         error,
     };
     // Allowing with single sign-on goes through the provider's sign-in page.
@@ -538,7 +550,7 @@ pub async fn authorize_decision(ctx: &mut Ctx) -> Result<Answer> {
         Ok(form) => form,
         Err(refused) => return Ok(refused),
     };
-    let consent = match parse_authorize(&form).await? {
+    let mut consent = match parse_authorize(&form).await? {
         Ok(consent) => consent,
         Err(refusal) => return Ok(refusal_response(refusal)),
     };
@@ -550,6 +562,16 @@ pub async fn authorize_decision(ctx: &mut Ctx) -> Result<Answer> {
         }
         _ => return Ok(html(render_error("The form was not answered."), 400, &[])),
     }
+    // What the person chose, whatever the client asked for. A page served
+    // before connectors could write has no choice on it, and reads.
+    consent.access = match param(&form, "access") {
+        _ if repeated(&form, &["access"]).is_some() => return Ok(html(render_error("The form was not answered."), 400, &[])),
+        None => Access::Read,
+        Some(name) => match Access::from_name(&name) {
+            Some(access) => access,
+            None => return Ok(html(render_error("The form was not answered."), 400, &[])),
+        },
+    };
 
     let local_login = config().local_login;
     let email = param(&form, "email").filter(|value| !js_trim(value).is_empty());
@@ -584,7 +606,7 @@ pub async fn authorize_decision(ctx: &mut Ctx) -> Result<Answer> {
     let code = grants::start_grant(&user.id, &consent, None, &Origin { user_agent: user_agent.as_deref(), ip: &ip }).await?;
     logger::info_with(
         "MCP connector authorized",
-        json!({ "component": "mcp", "user_id": user.id, "client": consent.client_name, "via": grants::VIA_PASSWORD }),
+        json!({ "component": "mcp", "user_id": user.id, "client": consent.client_name, "via": grants::VIA_PASSWORD, "access": consent.access.name() }),
     );
     let mut answer = redirect(&code_redirect(&consent.redirect_uri, &code, consent.state.as_deref()), &[]);
     for cookie in &ctx.cookies {
@@ -703,7 +725,7 @@ pub async fn sso_callback(ctx: &mut Ctx, auth: Arc<AuthClient>) -> Result<Answer
     let code = grants::start_grant(&user.id, &consent, Some(provider), &Origin { user_agent: user_agent.as_deref(), ip: &ip }).await?;
     logger::info_with(
         "MCP connector authorized",
-        json!({ "component": "mcp", "user_id": user.id, "client": consent.client_name, "via": grants::VIA_SSO }),
+        json!({ "component": "mcp", "user_id": user.id, "client": consent.client_name, "via": grants::VIA_SSO, "access": consent.access.name() }),
     );
     Ok(redirect(&code_redirect(&consent.redirect_uri, &code, consent.state.as_deref()), &clear))
 }
@@ -768,13 +790,13 @@ pub async fn token(ctx: &mut Ctx) -> Result<Answer> {
         None => return Ok(oauth_error(400, "invalid_request", "grant_type is required.")),
     };
     Ok(match issued {
-        Issued::Tokens { access_token, refresh_token, expires_in } => json_answer(
+        Issued::Tokens { access_token, refresh_token, expires_in, scope } => json_answer(
             &json!({
                 "access_token": access_token,
                 "token_type": "Bearer",
                 "expires_in": expires_in,
                 "refresh_token": refresh_token,
-                "scope": SCOPE,
+                "scope": scope,
             }),
             200,
         ),
@@ -788,7 +810,8 @@ pub enum Bearer {
     Missing,
     /// A token that is not one of ours, has expired, or whose grant ended.
     Invalid,
-    User(UserRow),
+    /// The person the token acts for, and what it may do.
+    User(UserRow, Access),
 }
 
 /// Checks the access token an MCP request carries.
@@ -802,18 +825,28 @@ pub async fn authenticate(ctx: &Ctx) -> Result<Bearer> {
         return Ok(Bearer::Invalid);
     }
     Ok(match grants::authenticate(&token).await? {
-        Some(user) => Bearer::User(user),
+        Some((user, access)) => Bearer::User(user, access),
         None => Bearer::Invalid,
     })
 }
 
 /// The `WWW-Authenticate` challenge that sends a client to discovery.
 pub fn bearer_challenge(invalid: bool) -> String {
-    let mut challenge = format!("Bearer resource_metadata=\"{}/.well-known/oauth-protected-resource\", scope=\"{SCOPE}\"", base_url());
+    let mut challenge = format!("Bearer resource_metadata=\"{}/.well-known/oauth-protected-resource\", scope=\"{SCOPE_READ}\"", base_url());
     if invalid {
         challenge.push_str(", error=\"invalid_token\"");
     }
     challenge
+}
+
+/// The challenge that answers a read-only token's call to a tool that
+/// writes: the scope to ask for when the person connects again (RFC 6750 §3.1).
+pub fn insufficient_scope_challenge() -> String {
+    format!(
+        "Bearer error=\"insufficient_scope\", scope=\"{}\", resource_metadata=\"{}/.well-known/oauth-protected-resource\"",
+        Access::Write.scope(),
+        base_url()
+    )
 }
 
 #[cfg(test)]
@@ -836,7 +869,7 @@ mod tests {
             ("state", "xyz"),
             ("code_challenge", CHALLENGE),
             ("code_challenge_method", "S256"),
-            ("scope", SCOPE),
+            ("scope", SCOPE_READ),
         ]
         .iter()
         .map(|(key, value)| (key.to_string(), value.to_string()))
@@ -874,6 +907,7 @@ mod tests {
                 state: Some("xyz".into()),
                 code_challenge: CHALLENGE.into(),
                 redirect_given: true,
+                access: Access::Read,
             }
         );
     }
@@ -899,9 +933,21 @@ mod tests {
     #[test]
     fn other_response_types_scopes_and_resources_are_refused() {
         assert_eq!(redirect_error(check(&with(params(), "response_type", Some("token")))), "unsupported_response_type");
-        assert_eq!(redirect_error(check(&with(params(), "scope", Some("doc.read doc.write")))), "invalid_scope");
+        assert_eq!(redirect_error(check(&with(params(), "scope", Some("doc.read doc.admin")))), "invalid_scope");
+        assert_eq!(redirect_error(check(&with(params(), "scope", Some("openid")))), "invalid_scope");
         assert_eq!(redirect_error(check(&with(params(), "resource", Some("https://elsewhere.example/mcp")))), "invalid_target");
         assert_eq!(redirect_error(check(&with(params(), "state", Some(&"s".repeat(2049))))), "invalid_request");
+    }
+
+    #[test]
+    fn the_scope_asked_for_chooses_the_access_offered_first() {
+        let access = |scope: Option<&str>| check(&with(params(), "scope", scope)).map(|consent| consent.access);
+        assert_eq!(access(None), Ok(Access::Read));
+        assert_eq!(access(Some("")), Ok(Access::Read));
+        assert_eq!(access(Some("doc.read")), Ok(Access::Read));
+        assert_eq!(access(Some("doc.read doc.write")), Ok(Access::Write));
+        assert_eq!(access(Some("doc.write")), Ok(Access::Write));
+        assert_eq!(access(Some("doc.write  doc.read")), Ok(Access::Write));
     }
 
     #[test]

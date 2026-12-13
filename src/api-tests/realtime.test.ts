@@ -299,15 +299,15 @@ describe("join", () => {
     expect(rest.steps[1999]).toEqual(insertText(1, "y"));
   });
 
-  test("history keeps at most 2 MiB of steps", async () => {
+  test("history keeps at most 1 MiB of steps", async () => {
     const { id } = await page(doc(""));
     const a = await open(owner);
     await join(a, id, 0);
-    const size = 800_000;
+    const size = 400_000;
     const fill = (from: number, to: number, ch: string) => ({ stepType: "replace", from, to, slice: [{ t: ch.repeat(size) }] });
     expect((await sendSteps(a, id, 0, [fill(1, 1, "a")])).version).toBe(1);
     expect((await sendSteps(a, id, 1, [fill(1, 1 + size, "b")])).version).toBe(2);
-    // Two steps of 800 000 characters fit, so a client at version 0 still catches up.
+    // Two steps of 400 000 characters fit, so a client at version 0 still catches up.
     a.send({ t: "join", pageId: id, version: 0 });
     expect(await a.next(about(id))).toEqual({ t: "joined", pageId: id, version: 0, readOnly: false });
     expect((await a.next(about(id))).steps).toHaveLength(2);
