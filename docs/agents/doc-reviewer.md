@@ -197,7 +197,7 @@ Each rule names the check, then the failure it prevents. Rules are numbered cont
 
 #### Realtime collaboration and saves
 
-17. **Collaboration memory is bounded by bytes, not only counts.** The authority keeps at most 2 MiB of serialized step history besides the step-count cap; messages are capped at 2 MiB and 60 per second per socket (`src/server/src/realtime/ws.rs:32-34`); a batch carries at most 2,000 steps (`collab.rs:29`). Before those limits, about 30 messages each inserting and deleting ~4 MiB grew history past the container limit while the document stayed small (MED, review, 2026-10-25). Any new per-page or per-socket in-memory structure needs a byte bound.
+17. **Collaboration memory is bounded by bytes, not only counts.** The authority keeps at most 1 MiB of serialized step history (held as text) besides the step-count cap; messages are capped at 2 MiB and 60 per second per socket (`src/server/src/realtime/ws.rs:32-34`); a batch carries at most 2,000 steps (`collab.rs:29`). Before those limits, about 30 messages each inserting and deleting ~4 MiB grew history past the container limit while the document stayed small (MED, review, 2026-10-25). Any new per-page or per-socket in-memory structure needs a byte bound.
 
 18. **A session is dropped only when it has no clients and nothing unsaved.** The guard is `st.clients.is_empty() && !st.dirty` (`collab.rs:369, 387, 442, 490`). A failed save keeps the content in memory for the next attempt, and `replace_page_content` returns an error so the route reports the failure (review, 2026-10-25). Dropping a dirty session loses edits while the API reports success; keeping a clean, client-less session after a rejected import leaks it until someone joins and leaves.
 

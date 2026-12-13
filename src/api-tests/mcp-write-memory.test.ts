@@ -4,6 +4,8 @@ import { startServer, type Client, type TestServer } from "./harness";
 import { callTool, connected } from "./harness/mcp";
 import { createPage, createSpace } from "./harness/spaces-pages";
 import { joinPage, openSocket } from "./harness/spaces-pages-ws";
+import { join } from "./harness/realtime";
+import type { Message } from "./harness/ws";
 
 /*
  * What the server holds while the MCP connector writes the most it accepts (markdown_parse.rs, MAX_OUTPUT; tools.rs,
@@ -44,9 +46,10 @@ const PEAK_MIB = 32;
 const HELD_MIB = 96;
 /**
  * The same with six of those pages open in an editor: an open page's session stays, with its document (up to about
- * 4 MiB for the largest a write makes) and its recent steps for editors that fall behind (up to 2 MiB, kept as text).
+ * 4 MiB for the largest a write makes, as the editor has always kept an open page) and its recent steps for editors
+ * that fall behind (up to 1 MiB, kept as text), and editors that catch up, all at once, are sent those steps.
  */
-const HELD_OPEN_MIB = 116;
+const HELD_OPEN_MIB = 120;
 
 describe("POST /mcp writing the most it accepts", () => {
   test("holds the server's memory under its ceiling, one write, many at once or many in a row", async () => {
@@ -93,17 +96,43 @@ describe("POST /mcp writing the most it accepts", () => {
       expect(kib("VmRSS") / 1024).toBeLessThan(HELD_MIB);
     }
 
-    // With every page open in an editor, written ten times over: each session keeps its recent steps, until 2 MiB of
-    // them as text (common/editor/collab.rs).
+    // With every page open in an editor, written thirty times over: each session keeps its recent steps, until 1 MiB
+    // of them as text (common/editor/collab.rs), each write one step.
     const editor = await openSocket(owner);
     for (const page of pages) expect(await joinPage(editor, page.id)).toMatchObject({ t: "joined", pageId: page.id });
-    for (let round = 0; round < 10; round++) {
+    const broadcasts: Message[] = [];
+    for (let round = 0; round < 30; round++) {
       for (const [i, page] of pages.entries()) {
         await write("update_page", page.id, [MOST_NODES, MOST_TEXT, ONE_PARAGRAPH][(round + i) % 3]!)();
+        const broadcast = await editor.nextOf("steps", { pageId: page.id });
+        if (i === 0) broadcasts.push(broadcast);
         expect(kib("VmRSS") / 1024).toBeLessThan(HELD_OPEN_MIB);
       }
-      editor.inbox.length = 0;
     }
-    await editor.close();
-  }, 240_000);
+
+    // Editors that fall behind catch up from that history, one alone and then one on each page at once: what they
+    // are sent is what the open editor was, and sending it holds the server under the same ceiling.
+    // Ten of the largest writes fit in a page's history.
+    const missed = broadcasts.slice(-10);
+    const from = missed[0]!.version - missed[0]!.steps.length;
+    const behind = await Promise.all(pages.map(() => openSocket(owner)));
+    resetPeak();
+    expect(await join(behind[0]!, pages[0].id, from)).toMatchObject({ t: "joined", pageId: pages[0].id, version: from });
+    expect(await behind[0]!.nextOf("steps", { pageId: pages[0].id })).toEqual({
+      t: "steps",
+      pageId: pages[0].id,
+      version: missed.at(-1)!.version,
+      steps: missed.flatMap((m) => m.steps),
+      clientIds: missed.flatMap((m) => m.clientIds),
+    });
+    await Promise.all(
+      pages.map(async (page, i) => {
+        const socket = behind[i]!;
+        socket.send({ t: "join", pageId: page.id, version: from });
+        await socket.nextOf("steps", { pageId: page.id });
+      }),
+    );
+    expect(kib("VmHWM") / 1024).toBeLessThan(HELD_OPEN_MIB);
+    await Promise.all([editor, ...behind].map((socket) => socket.close()));
+  }, 300_000);
 });

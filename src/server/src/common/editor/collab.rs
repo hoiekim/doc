@@ -12,7 +12,7 @@ use serde_json::Value;
 
 use super::steps::{apply_step_in_place, StepError};
 use super::tokens::content_size;
-use crate::jsutil::{js_json, parse_json_text, utf16_len};
+use crate::jsutil::{js_json, number_json, utf16_len};
 
 /// Largest document, in positions: characters, leaf nodes, and two per other node.
 pub const MAX_DOC_SIZE: usize = 2_000_000;
@@ -21,9 +21,13 @@ pub const MAX_DOC_SIZE: usize = 2_000_000;
 pub struct AuthorityLimits {
     /// Steps kept so clients a little behind can catch up without a reload.
     pub max_history: usize,
-    /// Total serialized size of the kept steps, in characters. They are kept
-    /// serialized, so this is about the memory they take too: as JSON values
-    /// a page's history took ten times as much.
+    /// Total serialized size of the kept steps, in UTF-16 units. They are
+    /// kept serialized, so this is about the memory they take too (up to
+    /// three times as many bytes for text outside Latin scripts): as JSON
+    /// values a page's history took ten times as much. 1 MiB holds thousands
+    /// of typed steps, or about ten of the largest writes an MCP connector
+    /// makes; every open page keeps its own, and an editor catching up is
+    /// sent it whole (`src/api-tests/mcp-write-memory.test.ts`).
     pub max_history_bytes: usize,
     /// Largest document accepted, in positions (characters plus node boundaries).
     pub max_doc_size: usize,
@@ -31,7 +35,7 @@ pub struct AuthorityLimits {
 
 impl Default for AuthorityLimits {
     fn default() -> Self {
-        AuthorityLimits { max_history: 2000, max_history_bytes: 2 * 1024 * 1024, max_doc_size: MAX_DOC_SIZE }
+        AuthorityLimits { max_history: 2000, max_history_bytes: 1024 * 1024, max_doc_size: MAX_DOC_SIZE }
     }
 }
 
@@ -43,15 +47,43 @@ pub enum Rejection {
     TooLarge,
 }
 
-pub struct ConfirmedSteps {
+/// Steps a client missed, as `steps_since` gives them: each as the text
+/// `JSON.stringify` wrote when it was received.
+pub struct ConfirmedSteps<'a> {
     pub version: f64,
-    pub steps: Vec<Value>,
-    pub client_ids: Vec<String>,
+    pub steps: Vec<&'a str>,
+    pub client_ids: Vec<&'a str>,
+}
+
+impl ConfirmedSteps<'_> {
+    /// `JSON.stringify({ t: "steps", pageId, version, steps, clientIds })`,
+    /// written around the kept text: read back as JSON values, a full
+    /// history takes several times its size, and an editor catching up
+    /// would hold it all at once.
+    pub fn message(&self, page_id: &str) -> String {
+        let steps_len: usize = self.steps.iter().map(|step| step.len() + 1).sum();
+        let mut out = String::with_capacity(steps_len + 64 + page_id.len());
+        out.push_str(r#"{"t":"steps","pageId":"#);
+        out.push_str(&js_json(&Value::String(page_id.to_string())));
+        out.push_str(r#","version":"#);
+        out.push_str(&js_json(&number_json(self.version)));
+        out.push_str(r#","steps":["#);
+        for (i, step) in self.steps.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str(step);
+        }
+        out.push_str(r#"],"clientIds":"#);
+        out.push_str(&js_json(&Value::from(self.client_ids.clone())));
+        out.push('}');
+        out
+    }
 }
 
 struct Entry {
-    /// The step as `JSON.stringify` writes it, read back when a client
-    /// catches up.
+    /// The step as `JSON.stringify` writes it, sent as it is to a client
+    /// that catches up (`ConfirmedSteps::message`).
     json: Box<str>,
     client_id: String,
     bytes: usize,
@@ -121,10 +153,8 @@ impl Authority {
         Ok(Some(steps))
     }
 
-    /// Steps after `version`, or `None` when they have aged out of history
-    /// (or, which `JSON.stringify` output never does, one fails to read back:
-    /// the client then gets the whole document).
-    pub fn steps_since(&self, version: f64) -> Option<ConfirmedSteps> {
+    /// Steps after `version`, or `None` when they have aged out of history.
+    pub fn steps_since(&self, version: f64) -> Option<ConfirmedSteps<'_>> {
         let start = self.version - self.history.len() as f64;
         // NaN compares false both ways, as in JavaScript, and then slices from 0.
         if version < start || version > self.version {
@@ -134,12 +164,10 @@ impl Authority {
         let skip = (version - start).trunc();
         let skip = if skip.is_nan() || skip < 0.0 { 0 } else { skip as usize };
         let slice: Vec<&Entry> = self.history.iter().skip(skip).collect();
-        // The steps were checked when they arrived; their nesting is a document's.
-        let steps = slice.iter().map(|entry| parse_json_text(&entry.json, true).ok()).collect::<Option<Vec<Value>>>()?;
         Some(ConfirmedSteps {
             version: self.version,
-            steps,
-            client_ids: slice.iter().map(|entry| entry.client_id.clone()).collect(),
+            steps: slice.iter().map(|entry| &*entry.json).collect(),
+            client_ids: slice.iter().map(|entry| entry.client_id.as_str()).collect(),
         })
     }
 }
@@ -180,7 +208,7 @@ mod tests {
         }
         assert!(authority.steps_since(0.0).is_none());
         let missed = authority.steps_since(2.0).unwrap();
-        assert_eq!((missed.version, missed.client_ids), (4.0, vec!["c".to_string(), "d".to_string()]));
+        assert_eq!((missed.version, missed.client_ids), (4.0, vec!["c", "d"]));
         assert_eq!(authority.steps_since(1.5).unwrap().steps.len(), 3);
         assert_eq!(authority.steps_since(4.0).unwrap().steps.len(), 0);
         assert!(authority.steps_since(5.0).is_none());
@@ -188,13 +216,18 @@ mod tests {
     }
 
     #[test]
-    fn steps_read_back_as_they_were_received() {
+    fn missed_steps_are_sent_as_they_were_received() {
         let mut authority = Authority::new(doc(), 0.0);
-        let steps = vec![insert(1, "é 😀"), insert(1, "\"quoted\" \\ \u{2028}")];
-        assert!(authority.receive(0.0, steps.clone(), "x").unwrap().is_some());
+        let steps = vec![insert(1, "é 😀"), insert(1, "\"quoted\" \\ \u{2028}"), json!({ "stepType": "replace", "from": 1, "to": 2, "slice": [] })];
+        assert!(authority.receive(0.0, steps.clone(), "x\"y").unwrap().is_some());
         let missed = authority.steps_since(0.0).unwrap();
-        assert_eq!(missed.steps.iter().map(js_json).collect::<Vec<_>>(), steps.iter().map(js_json).collect::<Vec<_>>());
-        assert_eq!(missed.steps[1]["slice"][0]["t"], json!("\"quoted\" \\ \u{2028}"));
+        assert_eq!(missed.steps, steps.iter().map(js_json).collect::<Vec<_>>());
+        // Byte for byte what the message would be with the steps as values.
+        let page_id = "0b5c6f2e-6a8e-4c39-9a52-1f0f6c1b2d3e";
+        let whole = json!({ "t": "steps", "pageId": page_id, "version": number_json(3.0), "steps": steps, "clientIds": ["x\"y", "x\"y", "x\"y"] });
+        assert_eq!(missed.message(page_id), js_json(&whole));
+        let none = authority.steps_since(3.0).unwrap();
+        assert_eq!(none.message(page_id), js_json(&json!({ "t": "steps", "pageId": page_id, "version": 3, "steps": [], "clientIds": [] })));
     }
 
     #[test]

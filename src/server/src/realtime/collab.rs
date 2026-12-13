@@ -406,7 +406,7 @@ fn catch_up(ws: &SocketRef, page_id: &str, st: &State, version: f64, read_only: 
         send(ws, json!({ "t": "joined", "pageId": page_id, "version": number_json(version), "readOnly": read_only }));
     } else if let Some(missed) = authority.steps_since(version) {
         send(ws, json!({ "t": "joined", "pageId": page_id, "version": number_json(version), "readOnly": read_only }));
-        send(ws, json!({ "t": "steps", "pageId": page_id, "version": number_json(missed.version), "steps": missed.steps, "clientIds": missed.client_ids }));
+        ws.send_text(missed.message(page_id));
     } else {
         send(ws, json!({ "t": "joined", "pageId": page_id, "version": number_json(authority.version), "doc": authority.doc, "readOnly": read_only }));
     }

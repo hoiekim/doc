@@ -85,8 +85,10 @@ Deliberate, small, and none reachable by the web client in normal use:
   levels of nesting, 50 million units of scanning (about a second), 3,000 nodes and marks built or 8 MB of
   lines copied for blocks inside blocks. A conversion then stays under about 12 MB (`tests/markdown_memory.rs`)
   and a whole write, route included, peaks under 32 MB of the server's memory; after many writes the server
-  holds under 96 MB, idle memory included, and under 116 MB with six of the pages open in an editor
-  (`src/api-tests/mcp-write-memory.test.ts`). Writes take turns, from
+  holds under 96 MB, idle memory included, and under 120 MB with six of the largest pages open in an editor
+  and an editor on each catching up at once, most of it the open pages' documents
+  (`src/api-tests/mcp-write-memory.test.ts`). An open page keeps up to 1 MiB of recent steps, as text, for
+  editors that fall behind, and sends them as kept. Writes take turns, from
   conversion until the route has answered, on one thread of their own, so each reuses the memory the last one
   freed; at most three wait, and a call past those is refused as busy. A tag named after a property every JavaScript object has
   (`<constructor>`, `<__proto__>`) is text, where the original puts a value the editor cannot hold among the
