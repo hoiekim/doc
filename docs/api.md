@@ -348,7 +348,8 @@ Markdown export, at most 100,000 characters) and `list_comments` (`GET /pages/:i
 lists `create_page` (`POST /pages`), `update_page` (`POST /pages/:id/content` for its text, then
 `POST /pages/:id/update` for its title), `append_to_page` (`POST /pages/:id/content` with `append`), `add_comment`
 (`POST /comments`) and `resolve_comment` (`POST /comments/:id/resolve`). Text comes as Markdown, at most 500,000
-characters, converted as a paste into the editor converts it; Markdown nested more than 64 levels deep, or too complex
-to convert, is refused. Nothing deletes or moves pages. What a route refuses comes back as a tool result with
+characters, converted as a paste into the editor converts it; Markdown nested more than 64 levels deep, too complex
+to convert, or making more than 20,000 nodes and marks (a long page makes a few thousand) is refused. `update_page`
+checks a title before it sends anything, so a refused title leaves the text as it was. Nothing deletes or moves pages. What a route refuses comes back as a tool result with
 `isError`.
 

@@ -27,12 +27,14 @@
 //!
 //! What the original does not have, because a browser parsing one paste has
 //! no need for it: the nesting of blocks and inline marks is limited to
-//! `MAX_DEPTH`, and the scanning to `MAX_WORK` units, so a hostile input
-//! answers an error instead of exhausting the stack or the processor (a few
-//! patterns of the original scan the rest of the text from every position).
-//! Input in which neither limit is reached is parsed exactly as the original
-//! parses it.
+//! `MAX_DEPTH`, the scanning to `MAX_WORK` units and the document built to
+//! `MAX_OUTPUT` nodes and marks, so a hostile input answers an error instead
+//! of exhausting the stack, the processor or the memory (a few patterns of
+//! the original scan the rest of the text from every position, and a table
+//! row of a few characters can stand for hundreds of empty cells). Input in
+//! which no limit is reached is parsed exactly as the original parses it.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::OnceLock;
@@ -53,10 +55,17 @@ pub const MAX_DEPTH: usize = 64;
 /// UTF-16 units the parser may scan in all, about a second of work.
 pub const MAX_WORK: u64 = 50_000_000;
 
+/// Nodes and marks the parser may build in all. Each costs one to two
+/// kilobytes as JSON values (about 35 MB at the limit, measured), so a
+/// conversion stays well inside the server's memory; a long page, with every
+/// paragraph and run of formatting counted, makes a few thousand.
+pub const MAX_OUTPUT: u64 = 20_000;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ParseError {
     TooDeep,
     TooComplex,
+    TooLarge,
 }
 
 impl fmt::Display for ParseError {
@@ -64,6 +73,7 @@ impl fmt::Display for ParseError {
         match self {
             ParseError::TooDeep => write!(f, "the Markdown is nested more than {MAX_DEPTH} levels deep"),
             ParseError::TooComplex => write!(f, "the Markdown is too complex to convert"),
+            ParseError::TooLarge => write!(f, "the Markdown makes a page too large to convert"),
         }
     }
 }
@@ -212,7 +222,20 @@ fn group<'a>(captures: &regex::Captures<'a>, index: usize) -> Option<&'a str> {
 // ---------------------------------------------------------------------------
 // Nodes
 
+thread_local! {
+    /// Nodes and marks built by the conversion running on this thread, which
+    /// `markdown_to_doc` starts at zero and `Parser::spend` holds to
+    /// `MAX_OUTPUT`. The free functions below build every node, so they count
+    /// here rather than each taking the parser.
+    static BUILT: Cell<u64> = const { Cell::new(0) };
+}
+
+fn built(units: usize) {
+    BUILT.with(|built| built.set(built.get() + units as u64));
+}
+
 fn node(ty: &str, attrs: Option<Value>, content: Vec<Value>) -> Value {
+    built(1);
     let s = schema();
     let mut out = Map::new();
     out.insert("type".into(), Value::String(ty.into()));
@@ -234,6 +257,7 @@ fn paragraph() -> Value {
 }
 
 fn mark(ty: &str, attrs: Option<Value>) -> Value {
+    built(1);
     match schema().mark_attrs(ty, attrs.as_ref()) {
         Some(merged) => json!({ "type": ty, "attrs": merged }),
         None => json!({ "type": ty }),
@@ -241,6 +265,7 @@ fn mark(ty: &str, attrs: Option<Value>) -> Value {
 }
 
 fn text(t: String, marks: Vec<Value>) -> Value {
+    built(1 + marks.len());
     if marks.is_empty() {
         json!({ "type": "text", "text": t })
     } else {
@@ -249,6 +274,7 @@ fn text(t: String, marks: Vec<Value>) -> Value {
 }
 
 fn hard_break() -> Value {
+    built(1);
     json!({ "type": "hardBreak" })
 }
 
@@ -269,6 +295,17 @@ fn with_text(node: &Value, t: String) -> Value {
 struct Notes {
     footnotes: HashMap<String, Vec<Value>>,
     order: Vec<String>,
+    /// Each label's number, its first place in `order` counted from 1, so a
+    /// reference need not search `order` (which made many references take
+    /// time growing with the square of their number).
+    numbers: HashMap<String, usize>,
+}
+
+impl Notes {
+    fn push(&mut self, label: String) {
+        self.numbers.entry(label.clone()).or_insert(self.order.len() + 1);
+        self.order.push(label);
+    }
 }
 
 struct Parser {
@@ -294,6 +331,9 @@ impl Parser {
         if self.work > MAX_WORK {
             return Err(ParseError::TooComplex);
         }
+        if BUILT.with(Cell::get) > MAX_OUTPUT {
+            return Err(ParseError::TooLarge);
+        }
         Ok(())
     }
 }
@@ -305,6 +345,7 @@ pub fn markdown_to_doc(markdown: &str) -> Result<Value, ParseError> {
         text = text[front.end()..].to_string();
     }
     let mut notes = Notes::default();
+    BUILT.with(|built| built.set(0));
     let mut parser = Parser { depth: 0, work: 0 };
     parser.spend(text.len())?;
     let lines: Vec<String> = text.split('\n').map(str::to_string).collect();
@@ -327,6 +368,7 @@ pub fn markdown_to_doc(markdown: &str) -> Result<Value, ParseError> {
     if blocks.is_empty() {
         blocks.push(paragraph());
     }
+    parser.spend(0)?;
     Ok(json!({ "type": "doc", "content": blocks }))
 }
 
@@ -502,7 +544,7 @@ impl Parser {
                     i += 1;
                 }
                 if !notes.footnotes.contains_key(&label) {
-                    notes.order.push(label.clone());
+                    notes.push(label.clone());
                 }
                 let blocks = self.parse_blocks(&body, notes)?;
                 notes.footnotes.insert(label, blocks);
@@ -518,6 +560,12 @@ impl Parser {
                     i += 1;
                 }
                 let width = rows[0].len();
+                // Three nodes for every cell, most of which may be empty and so
+                // cost no scanning: refuse a table that would not fit before
+                // building any of it.
+                if (width * rows.len() * 3) as u64 > MAX_OUTPUT {
+                    return Err(ParseError::TooLarge);
+                }
                 let mut table_rows = Vec::new();
                 for (r, cells) in rows.iter().enumerate() {
                     let mut row = Vec::new();
@@ -526,6 +574,7 @@ impl Parser {
                         let cell = js_re!(r"<br\s*\/?>", true).replace_all(cell, "\n");
                         let inline = self.parse_inline_str(&cell, notes)?;
                         row.push(node(if r == 0 { "tableHeader" } else { "tableCell" }, None, vec![node("paragraph", None, inline)]));
+                        self.spend(0)?;
                     }
                     table_rows.push(node("tableRow", None, row));
                 }
@@ -789,6 +838,7 @@ fn with_mark(nodes: Vec<Value>, m: &Value) -> Vec<Value> {
         .into_iter()
         .map(|mut n| {
             if node_type(&n) == "text" {
+                built(1);
                 let current: Vec<Value> = n.get("marks").and_then(Value::as_array).cloned().unwrap_or_default();
                 n["marks"] = Value::Array(add_to_mark_set(&current, m));
             }
@@ -1086,10 +1136,10 @@ impl Parser {
                 self.spend(cost)?;
                 if let Some((length, label)) = found {
                     flush(&mut out, &mut buf);
-                    if !notes.footnotes.contains_key(&label) && !notes.order.contains(&label) {
-                        notes.order.push(label.clone());
+                    if !notes.footnotes.contains_key(&label) && !notes.numbers.contains_key(&label) {
+                        notes.push(label.clone());
                     }
-                    let n = notes.order.iter().position(|l| *l == label).map_or(0, |p| p + 1);
+                    let n = notes.numbers.get(&label).copied().unwrap_or(0);
                     out.push(leaf("footnoteReference", json!({ "data-id": label, "referenceNumber": n.to_string() })));
                     i += length;
                     continue;
@@ -1331,6 +1381,35 @@ mod tests {
         assert_eq!(markdown_to_doc(&open), Err(ParseError::TooComplex));
         let tags = "<b>".repeat(20_000);
         assert_eq!(markdown_to_doc(&tags), Err(ParseError::TooComplex));
+    }
+
+    #[test]
+    fn a_document_too_large_to_build_is_refused() {
+        // A row of a few characters stands for hundreds of empty cells.
+        let table = "a".to_string() + &"|".repeat(700) + "\n-\n" + &"|\n".repeat(400);
+        assert_eq!(table.len(), 1_504);
+        assert_eq!(markdown_to_doc(&table), Err(ParseError::TooLarge));
+        // Short lines, each a paragraph, or each a run of formatting.
+        assert_eq!(markdown_to_doc(&"a\n\n".repeat(30_000)), Err(ParseError::TooLarge));
+        assert_eq!(markdown_to_doc(&"**a** ".repeat(30_000)), Err(ParseError::TooLarge));
+        // A long page is far inside the limit.
+        let page = "## Notes\n\nSome **bold** and *italic* text with a [link](https://example.com).\n\n- one\n- two\n\n".repeat(500);
+        assert!(markdown_to_doc(&page).is_ok());
+        let table = "| a | b | c |\n| - | - | - |\n".to_string() + &"| x | y | z |\n".repeat(1_000);
+        assert!(markdown_to_doc(&table).is_ok());
+    }
+
+    #[test]
+    fn many_footnote_references_take_little_time() {
+        let refs: String = (0..60_000).map(|i| format!("[^{i}]")).collect();
+        let started = std::time::Instant::now();
+        // Refused for its size, but only after reading every reference.
+        assert_eq!(markdown_to_doc(&refs), Err(ParseError::TooLarge));
+        let few: String = (0..2_000).map(|i| format!("[^{i}] ")).collect::<String>() + "[^7]";
+        let doc = markdown_to_doc(&few).unwrap();
+        let content = doc["content"][0]["content"].as_array().unwrap();
+        assert_eq!(content.last().unwrap()["attrs"]["referenceNumber"], json!("8"));
+        assert!(started.elapsed() < std::time::Duration::from_secs(5), "took {:?}", started.elapsed());
     }
 
     #[test]

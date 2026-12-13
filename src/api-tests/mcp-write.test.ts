@@ -18,6 +18,7 @@ import {
   rpc,
   tokenRequest,
 } from "./harness/mcp";
+import { ISO } from "./harness/admin";
 import { createPage, createSpace, data, person } from "./harness/spaces-pages";
 
 /*
@@ -136,9 +137,11 @@ describe("choosing what a connector can do", () => {
     const sessions = data(await owner.get("/auth/sessions"));
     const [readRow] = await grantRows(reader.clientId);
     const [editRow] = await grantRows(editor.clientId);
-    expect(sessions.find((s: any) => s.id === readRow!.id).connectorAccess).toBe("read");
-    expect(sessions.find((s: any) => s.id === editRow!.id).connectorAccess).toBe("write");
-    expect(sessions.find((s: any) => s.current).connectorAccess).toBeNull();
+    const row = (id: string, connector: string, connectorAccess: string) =>
+      ({ id, userAgent: expect.stringMatching(/^Bun\//), ip: client.ip, createdAt: expect.stringMatching(ISO), lastSeenAt: expect.stringMatching(ISO), connector, connectorAccess, current: false });
+    const listed = sessions.filter((s: any) => s.id === readRow!.id || s.id === editRow!.id).sort((x: any, y: any) => x.connector.localeCompare(y.connector));
+    expect(listed).toEqual([row(editRow!.id, "Editing agent", "write"), row(readRow!.id, "Reading agent", "read")]);
+    expect(sessions.find((s: any) => s.current)).toEqual({ id: expect.any(String), userAgent: expect.stringMatching(/^Bun\//), ip: expect.any(String), createdAt: expect.stringMatching(ISO), lastSeenAt: expect.stringMatching(ISO), connector: null, connectorAccess: null, current: true });
   });
 });
 
@@ -220,6 +223,14 @@ describe("POST /mcp with access that edits", () => {
       content: [{ type: "text", text: "Give a title, markdown or both." }],
       isError: true,
     });
+
+    // A title the page would refuse is refused before the text is replaced.
+    const before = (await shown(page.id)).page;
+    expect(await callTool(client, c.access, "update_page", { pageId: page.id, title: "x".repeat(501), markdown: "Lost text." })).toEqual({
+      content: [{ type: "text", text: "title must be at most 500 characters" }],
+      isError: true,
+    });
+    expect((await shown(page.id)).page).toEqual(before);
   });
 
   test("append_to_page adds after the text, or in place of a new page's one empty line", async () => {
@@ -288,6 +299,12 @@ describe("POST /mcp with access that edits", () => {
     const writer = await connected(t.client(), "Agent", "write");
     const deep = await callTool(t.client(), writer.access, "append_to_page", { pageId: page.id, markdown: `${">".repeat(65)} x` });
     expect(deep).toEqual({ content: [{ type: "text", text: "the Markdown is nested more than 64 levels deep." }], isError: true });
+    // A row of 1,504 characters standing for 280,000 empty cells.
+    const table = `a${"|".repeat(700)}\n-\n${"|\n".repeat(400)}`;
+    expect(await callTool(t.client(), writer.access, "append_to_page", { pageId: page.id, markdown: table })).toEqual({
+      content: [{ type: "text", text: "the Markdown makes a page too large to convert." }],
+      isError: true,
+    });
     expect(await callTool(t.client(), writer.access, "create_page", { spaceId: space.id, markdown: 7 })).toEqual({
       content: [{ type: "text", text: "markdown must be a string." }],
       isError: true,

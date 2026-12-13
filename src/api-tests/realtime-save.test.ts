@@ -1189,18 +1189,23 @@ describe("POST /pages/:id/content", () => {
     const a = await open(owner);
     await join(a, target.id, 0);
     const res = await owner.post(`/pages/${target.id}/content`, { content: doc("more", "and more"), append: true });
-    expect(res.body.data.page).toMatchObject({ docVersion: 1, content: doc("hello", "more", "and more") });
+    // The answer is the page as it now reads, the same as any replacement's.
+    const read = async (id: string) => (await owner.get(`/pages/${id}`)).body.data.page;
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual({ data: { page: { ...(await read(target.id)), docVersion: 1, content: doc("hello", "more", "and more") } } });
     // "hello" in a paragraph is 7 positions: the step inserts at its end and replaces nothing.
     expect((await a.nextOf("steps")).steps).toEqual([
       { stepType: "replace", from: 7, to: 7, slice: [{ o: "paragraph" }, { t: "more" }, { c: 1 }, { o: "paragraph" }, { t: "and more" }, { c: 1 }] },
     ]);
     // `append: false` is a replacement, as no `append` is.
-    expect((await owner.post(`/pages/${target.id}/content`, { content: doc("only"), append: false })).body.data.page.content).toEqual(doc("only"));
+    const replaced = await owner.post(`/pages/${target.id}/content`, { content: doc("only"), append: false });
+    expect(replaced.body).toEqual({ data: { page: { ...(await read(target.id)), docVersion: 2, content: doc("only") } } });
 
     const blank = await createPage(owner, spaceId);
     const b = await open(owner);
     await join(b, blank.id, 0);
-    expect((await owner.post(`/pages/${blank.id}/content`, { content: doc("first"), append: true })).body.data.page.content).toEqual(doc("first"));
+    const filled = await owner.post(`/pages/${blank.id}/content`, { content: doc("first"), append: true });
+    expect(filled.body).toEqual({ data: { page: { ...(await read(blank.id)), docVersion: 1, content: doc("first") } } });
     expect((await b.nextOf("steps")).steps).toEqual([{ stepType: "replace", from: 0, to: 2, slice: [{ o: "paragraph" }, { t: "first" }, { c: 1 }] }]);
 
     const refused = await owner.post(`/pages/${target.id}/content`, { content: doc("x"), append: "yes" });

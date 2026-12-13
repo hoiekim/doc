@@ -23,6 +23,8 @@ use crate::auth::AuthUser;
 use crate::common::editor::doc_schema::schema;
 use crate::common::editor::markdown_parse::markdown_to_doc;
 use crate::http::{AppError, Body, Ctx, Reply, Result, Router};
+use crate::routes::pages::TITLE_RULE;
+use crate::validate::input;
 
 /// The longest page text `read_page` returns, in characters.
 const MAX_PAGE_CHARS: usize = 100_000;
@@ -442,6 +444,10 @@ async fn markdown_doc(markdown: String) -> Result<std::result::Result<Value, Str
     if markdown.chars().count() > MAX_MARKDOWN_CHARS {
         return Ok(Err(format!("markdown is longer than {MAX_MARKDOWN_CHARS} characters.")));
     }
+    // One conversion at a time: each may build up to `MAX_OUTPUT` nodes,
+    // tens of megabytes, and the server's memory is small.
+    static CONVERTING: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+    let _turn = CONVERTING.acquire().await.map_err(AppError::other)?;
     let converted = tokio::task::spawn_blocking(move || {
         markdown_to_doc(&markdown).map(|mut doc| {
             tidy(&mut doc);
@@ -516,14 +522,20 @@ async fn write(user: &AuthUser, name: &str, args: &Args<'_>) -> Result<std::resu
             if title.is_none() && markdown.is_none() {
                 return Ok(Err(error_result("Give a title, markdown or both.")));
             }
+            // The title is checked by the update route's own rule before
+            // anything is sent, so a title it would refuse cannot leave the
+            // text replaced and the call answering that it failed.
+            if let Some(title) = &title {
+                if let Err(AppError::Http(error)) = input(Map::from_iter([("title".to_string(), Value::String(title.clone()))])).nullable_string("title", TITLE_RULE) {
+                    return Ok(Err(error_result(&error.message)));
+                }
+            }
             let content = match markdown {
                 Some(markdown) => Some(doc!(markdown)),
                 None => None,
             };
             let path = format!("/pages/{}", segment(&page_id));
             let mut page = Value::Null;
-            // The text first: it is what the server may refuse, and a refused
-            // update then changes nothing.
             if let Some(content) = content {
                 page = routed!(post(user, &format!("{path}/content"), json!({ "content": content })));
             }
@@ -559,16 +571,32 @@ async fn write(user: &AuthUser, name: &str, args: &Args<'_>) -> Result<std::resu
 /// is a fault, and a refusal or bad argument is a result with `isError`.
 /// Whether the grant may run a tool that writes is the caller's to check
 /// ([`is_write_tool`]).
-pub async fn call(user: &AuthUser, name: &str, arguments: &Value) -> Result<Option<Value>> {
+/// What `call` made of a `tools/call`.
+#[derive(Debug, PartialEq)]
+pub enum Called {
+    /// The tool's result, which may be an error result.
+    Result(Value),
+    /// No tool has the name.
+    Unknown,
+    /// A tool that writes, called with access that only reads.
+    NotGranted,
+}
+
+/// Runs tool `name` as `user`, with the grant's `access`: a tool that writes
+/// is refused here, so every caller holds a grant to what it gave.
+pub async fn call(user: &AuthUser, access: Access, name: &str, arguments: &Value) -> Result<Called> {
+    if is_write_tool(name) && access != Access::Write {
+        return Ok(Called::NotGranted);
+    }
     let empty = Map::new();
     let map = match arguments {
         Value::Object(map) => map,
         Value::Null => &empty,
-        _ => return Ok(Some(error_result("arguments must be an object."))),
+        _ => return Ok(Called::Result(error_result("arguments must be an object."))),
     };
     let args = Args { map };
     if is_write_tool(name) {
-        return Ok(Some(match write(user, name, &args).await? {
+        return Ok(Called::Result(match write(user, name, &args).await? {
             Ok(result) | Err(result) => result,
         }));
     }
@@ -597,11 +625,11 @@ pub async fn call(user: &AuthUser, name: &str, arguments: &Value) -> Result<Opti
     })();
     let (path, query) = match outcome {
         Ok(Some(request)) => request,
-        Ok(None) => return Ok(None),
-        Err(message) => return Ok(Some(error_result(&message))),
+        Ok(None) => return Ok(Called::Unknown),
+        Err(message) => return Ok(Called::Result(error_result(&message))),
     };
     let answer = if name == "read_page" { read_page(user, &path).await? } else { data_tool(user, &path, query).await? };
-    Ok(Some(answer))
+    Ok(Called::Result(answer))
 }
 
 #[cfg(test)]
@@ -714,6 +742,43 @@ mod tests {
         );
     }
 
+    fn user() -> AuthUser {
+        AuthUser {
+            id: "123e4567-e89b-12d3-a456-426614174000".into(),
+            email: "alice@example.test".into(),
+            name: "Alice".into(),
+            avatar: None,
+            role: "member".into(),
+            locale: None,
+            timezone: None,
+            preferences: json!({}),
+            created_at: None,
+            last_login_at: None,
+            deactivated_at: None,
+            auth_sub: None,
+            email_from_provider: false,
+            password_hash: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_tool_that_writes_runs_only_for_access_that_edits() {
+        for name in WRITE_TOOLS {
+            assert_eq!(call(&user(), Access::Read, name, &json!({})).await.unwrap(), Called::NotGranted, "{name}");
+            // With edit access it runs, and here stops at its arguments.
+            assert!(matches!(call(&user(), Access::Write, name, &json!(7)).await.unwrap(), Called::Result(_)), "{name}");
+        }
+        assert_eq!(call(&user(), Access::Write, "delete_page", &json!({})).await.unwrap(), Called::Unknown);
+    }
+
+    #[tokio::test]
+    async fn a_title_the_route_would_refuse_is_refused_before_anything_is_sent() {
+        // No database here: the refusal comes before any route is called.
+        let args = json!({ "pageId": "Notes-abc", "title": "x".repeat(501), "markdown": "New text." });
+        let Called::Result(result) = call(&user(), Access::Write, "update_page", &args).await.unwrap() else { panic!("not a result") };
+        assert_eq!(result, error_result("title must be at most 500 characters"));
+    }
+
     #[tokio::test]
     async fn markdown_becomes_a_valid_document_or_a_reason() {
         let doc = markdown_doc("# Plan\n\n- one\n- **two**".into()).await.unwrap().unwrap();
@@ -724,6 +789,7 @@ mod tests {
         let table = markdown_doc("| a |\n| - |\n| **a**  <br>b |".into()).await.unwrap().unwrap();
         assert_eq!(schema().check(&table), None);
         assert_eq!(markdown_doc(format!("{} x", ">".repeat(65))).await.unwrap(), Err("the Markdown is nested more than 64 levels deep.".into()));
+        assert_eq!(markdown_doc("a\n\n".repeat(30_000)).await.unwrap(), Err("the Markdown makes a page too large to convert.".into()));
         assert_eq!(
             markdown_doc("a".repeat(MAX_MARKDOWN_CHARS + 1)).await.unwrap(),
             Err(format!("markdown is longer than {MAX_MARKDOWN_CHARS} characters."))

@@ -5,6 +5,13 @@
 //!
 //! Every comparison is of the whole document as `JSON.stringify` writes it,
 //! so key order counts. Random cases hold a digest of that text.
+//!
+//! Where the port knowingly answers differently: a tag named after a property
+//! every JavaScript object inherits (`<constructor>`, `<__proto__>`) is text,
+//! because the original puts a function or an empty object among the marks, a
+//! document the editor cannot hold (`inherited_names_are_text` in the
+//! module). Input past a limit (`MAX_DEPTH`, `MAX_WORK`, `MAX_OUTPUT`) is an
+//! error, where the original keeps going.
 
 mod support;
 

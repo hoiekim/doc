@@ -28,7 +28,7 @@ use crate::spaces::{find_space, space_ref_json, to_space};
 use crate::users::{user_ref, user_refs};
 use crate::validate::{input, max, min_max, Input, Nullable, StringRule};
 
-const TITLE_RULE: StringRule = min_max(0, 500);
+pub(crate) const TITLE_RULE: StringRule = min_max(0, 500);
 const ICON_RULE: StringRule = max(100);
 const COVER_RULE: StringRule = max(2000);
 const PAGE_BODY_LIMIT: usize = 8 * 1024 * 1024;

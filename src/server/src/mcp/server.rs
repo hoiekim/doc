@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 
 use super::grants::Access;
 use super::oauth::{authenticate, bearer_challenge, insufficient_scope_challenge, Bearer};
-use super::tools;
+use super::tools::{self, Called};
 use crate::auth::AuthUser;
 use crate::http::{empty_body, full_body, parse_body_json, read_text, response, set_header, AppError, Body, Ctx, Result};
 use crate::logger;
@@ -165,13 +165,11 @@ async fn answer(user: &AuthUser, access: Access, message: Value) -> Answer {
             let Some(name) = params.get("name").and_then(Value::as_str) else {
                 return rpc_error(&id, INVALID_PARAMS, "params.name is required.", 200);
             };
-            if access == Access::Read && tools::is_write_tool(name) {
-                return insufficient_scope(&id);
-            }
             let arguments = params.get("arguments").cloned().unwrap_or(Value::Null);
-            match tools::call(user, name, &arguments).await {
-                Ok(Some(result)) => rpc_result(&id, result),
-                Ok(None) => rpc_error(&id, INVALID_PARAMS, &format!("Unknown tool: {name}"), 200),
+            match tools::call(user, access, name, &arguments).await {
+                Ok(Called::Result(result)) => rpc_result(&id, result),
+                Ok(Called::Unknown) => rpc_error(&id, INVALID_PARAMS, &format!("Unknown tool: {name}"), 200),
+                Ok(Called::NotGranted) => insufficient_scope(&id),
                 Err(error) => {
                     // Refusals and bad arguments are results; an `Err` is a fault, as a route's is.
                     logger::error_with("MCP tool failed", &error, json!({ "component": "mcp", "tool": name, "user_id": user.id }));

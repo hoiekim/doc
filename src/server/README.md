@@ -81,6 +81,11 @@ Deliberate, small, and none reachable by the web client in normal use:
   (1008) waits behind what is queued, so a client that reads again within about ten seconds receives it;
   otherwise the connection is dropped, and what was queued for it with it.
 - A stopping server refuses new connections at once.
+- The MCP connector's Markdown (`src/common/editor/markdown_parse.rs`) is refused past 500,000 characters, 64
+  levels of nesting, 50 million units of scanning (about a second) or 20,000 nodes and marks built (tens of
+  megabytes), and is converted one request at a time. A tag named after a property every JavaScript object has
+  (`<constructor>`, `<__proto__>`) is text, where the original puts a value the editor cannot hold among the
+  marks.
 - Letters, case and normalization come from the Unicode tables of the Rust standard library and crates, the
   fixtures' from Bun's JavaScriptCore; they agree up to Unicode 16.0 (`tests/text.rs` lists what differs after
   it). That is why `rust-toolchain.toml` pins the toolchain: a newer standard library knows case pairs the
