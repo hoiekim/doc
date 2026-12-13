@@ -263,6 +263,17 @@ describe("the consent page", () => {
     expect(await grantRows(c.clientId)).toEqual([]);
   });
 
+  test("without single sign-on its button is not offered, and a post of it shows the page again", async () => {
+    const client = t.client();
+    const c = await connector(client);
+    expect(await (await client.fetch(`/oauth/authorize?${form(c.params)}`)).text()).not.toContain('value="sso"');
+    const res = await decide(client, c, { decision: "sso", email: "owner@example.com", password: "owner-password" });
+    expect(res.status).toBe(400);
+    expect(res.headers.get("location")).toBeNull();
+    expect(await res.text()).toContain("Single sign-on is not available. Sign in another way.");
+    expect(await grantRows(c.clientId)).toEqual([]);
+  });
+
   test("a wrong password shows the page again with the error", async () => {
     const client = t.client();
     const c = await connector(client);

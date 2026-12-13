@@ -178,7 +178,8 @@ Doc is an [MCP](https://modelcontextprotocol.io) server, so an AI app such as Cl
 and read the workspace for you, and if you allow it, write in it. Add a custom connector in the app with the URL
 `https://<your doc host>/mcp` (`APP_URL` + `/mcp`). The app registers itself, and opens a page where you sign in,
 see which app is asking and where its access goes, choose what it can do, and allow or cancel. With single sign-on
-on, Allow signs in at the identity provider.
+on, the page offers **Sign in with SSO** as on the app's own sign-in page, with the email and password under it when
+passwords are kept (`AUTH_LOCAL_LOGIN`).
 
 - **Read** lets it search pages, list spaces, page trees and recent pages, and read pages (as Markdown) and their
   comments, with the same access you have in the app.
