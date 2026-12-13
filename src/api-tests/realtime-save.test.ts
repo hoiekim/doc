@@ -1221,18 +1221,22 @@ describe("POST /pages/:id/content", () => {
     const [claim, footnotes] = noted.content!;
     const target = await page(noted);
     const res = await owner.post(`/pages/${target.id}/content`, { content: doc("more"), append: true });
+    const read = async (id: string) => (await owner.get(`/pages/${id}`)).body.data.page;
+    const appended = { type: "doc", content: [claim, ...doc("more").content, footnotes] };
     expect(res.status).toBe(200);
-    expect(res.body.data.page.content).toEqual({ type: "doc", content: [claim, ...doc("more").content, footnotes] });
+    expect(res.body).toEqual({ data: { page: { ...(await read(target.id)), docVersion: 1, content: appended } } });
 
     const refused = await owner.post(`/pages/${target.id}/content`, { content: markdownToDoc("Also[^2]\n\n[^2]: Other."), append: true });
     expect(refused.status).toBe(400);
     expect(refused.body).toEqual({
       error: { code: "invalid_input", message: "Content with footnotes cannot be appended to a page that has footnotes" },
     } as never);
-    expect((await storedPage(t.db, target.id))!.content).toEqual({ type: "doc", content: [claim, ...doc("more").content, footnotes] });
+    expect((await storedPage(t.db, target.id))!.content).toEqual(appended);
     // Replacing is not appending: the new content's footnotes take the old ones' place.
-    const replaced = await owner.post(`/pages/${target.id}/content`, { content: markdownToDoc("Also[^2]\n\n[^2]: Other.") });
+    const also = markdownToDoc("Also[^2]\n\n[^2]: Other.");
+    const replaced = await owner.post(`/pages/${target.id}/content`, { content: also });
     expect(replaced.status).toBe(200);
+    expect(replaced.body).toEqual({ data: { page: { ...(await read(target.id)), docVersion: 2, content: also } } });
   });
 
   test("content that is a document but does not fit the schema is refused", async () => {

@@ -206,7 +206,7 @@ describe("POST /mcp with access that edits", () => {
     const reader = await connected(t.client(), "Reading agent", "read");
     const readList = await json(await rpc(t.client(), reader.access, { jsonrpc: "2.0", id: 2, method: "tools/list" }));
     const uuid = (description: string) => ({ type: "string", format: "uuid", description });
-    const markdown = (description: string) => ({ type: "string", maxLength: 500000, description });
+    const markdown = (description: string) => ({ type: "string", maxLength: 50000, description });
     const pageId = { type: "string", description: "The page's id, or the short id in its link." };
     const tool = (name: string, title: string, description: string, properties: object, required: string[], destructiveHint: boolean, idempotentHint: boolean) => ({
       name,
@@ -355,9 +355,10 @@ describe("POST /mcp with access that edits", () => {
 
     // On a page with footnotes, before them: a page holds one list of footnotes, at its end.
     const noted = await createPage(owner, { spaceId: space.id, title: "Noted", content: pasted("Claim[^1]\n\n[^1]: Source.") });
-    expect((await callTool(client, c.access, "append_to_page", { pageId: noted.id, markdown: "One more line." })).isError).toBe(false);
+    const added = await callTool(client, c.access, "append_to_page", { pageId: noted.id, markdown: "One more line." });
     const [claim, footnotes] = pasted("Claim[^1]\n\n[^1]: Source.").content!;
     expect((await shown(noted.id)).page.content).toEqual({ type: "doc", content: [claim, ...pasted("One more line.").content!, footnotes] });
+    expect(added).toEqual(dataResult({ page: pageSummary((await shown(noted.id)).page) }));
     expect(await callTool(client, c.access, "append_to_page", { pageId: noted.id, markdown: "More[^2]\n\n[^2]: Another." })).toEqual({
       content: [{ type: "text", text: "Content with footnotes cannot be appended to a page that has footnotes" }],
       isError: true,

@@ -33,9 +33,13 @@ const MAX_PAGE_CHARS: usize = 100_000;
 /// character than [`MAX_PAGE_CHARS`] at four bytes each, so a longer page is
 /// still seen to be longer and is cut by characters.
 const MAX_ROUTE_BYTES: usize = (MAX_PAGE_CHARS + 1) * 4;
-/// The longest Markdown a writing tool takes, in characters. A message is
-/// at most 1 MiB anyway (`server::MESSAGE_LIMIT`).
-const MAX_MARKDOWN_CHARS: usize = 500_000;
+/// The longest Markdown a writing tool takes, in characters. The page
+/// content route and its live session cost memory for every character
+/// written (a few hundred bytes for each), so this, with
+/// the parser's node limit, keeps one write around 25 MB
+/// (`src/api-tests/mcp-write-memory.test.ts`); longer text is written in
+/// parts.
+const MAX_MARKDOWN_CHARS: usize = 50_000;
 
 /// The result while another write runs and more wait.
 const BUSY: &str = "Other changes are being written. Try again in a moment.";
@@ -463,19 +467,52 @@ async fn take_turn<'a>(waiting: &'a Semaphore, writing: &'a Semaphore) -> Result
     Ok(Some(Turn { _place: place, _turn: turn }))
 }
 
-/// The document Markdown converts to, or why it can't be one.
+type WriterJob = Box<dyn FnOnce() + Send>;
+
+/// Runs `make`'s future to its end on the one thread that writes, and gives
+/// its output. A write allocates tens of megabytes in many small pieces, and
+/// the allocator keeps what a thread frees for that thread's next use: were
+/// writes to run on whichever thread is free, each thread would keep its own
+/// tens of megabytes. On one thread, each write reuses what the last one
+/// freed. The future runs with the server's runtime, so what it spawns,
+/// waits on or reads runs as anywhere else; its conversion, which takes up
+/// to a second without waiting on anything, holds only this thread.
+async fn on_writer<T: Send + 'static>(future: impl std::future::Future<Output = T> + Send + 'static) -> Result<T> {
+    static WRITER: OnceLock<std::sync::mpsc::Sender<WriterJob>> = OnceLock::new();
+    let writer = WRITER.get_or_init(|| {
+        let (jobs, received) = std::sync::mpsc::channel::<WriterJob>();
+        std::thread::Builder::new()
+            .name("mcp-writer".into())
+            .spawn(move || {
+                for job in received {
+                    // A job that panics drops its answer's sender: its caller
+                    // gets an error, and the thread goes on to the next.
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+                }
+            })
+            .expect("the writing thread starts");
+        jobs
+    });
+    let runtime = tokio::runtime::Handle::current();
+    let (answer, answered) = tokio::sync::oneshot::channel();
+    writer
+        .send(Box::new(move || {
+            let _ = answer.send(runtime.block_on(future));
+        }))
+        .map_err(AppError::other)?;
+    answered.await.map_err(AppError::other)
+}
+
+/// The document Markdown converts to, or why it can't be one. Writes run on
+/// their own thread (`on_writer`), so the conversion runs in place.
 async fn markdown_doc(markdown: String) -> Result<std::result::Result<Value, String>> {
     if markdown.chars().count() > MAX_MARKDOWN_CHARS {
         return Ok(Err(format!("markdown is longer than {MAX_MARKDOWN_CHARS} characters.")));
     }
-    let converted = tokio::task::spawn_blocking(move || {
-        markdown_to_doc(&markdown).map(|mut doc| {
-            tidy(&mut doc);
-            doc
-        })
-    })
-    .await
-    .map_err(AppError::other)?;
+    let converted = markdown_to_doc(&markdown).map(|mut doc| {
+        tidy(&mut doc);
+        doc
+    });
     Ok(match converted {
         Ok(doc) if schema().check(&doc).is_none() => Ok(doc),
         Ok(_) => Err("The Markdown could not be converted into a page.".into()),
@@ -523,12 +560,6 @@ async fn write(user: &AuthUser, name: &str, args: &Args<'_>) -> Result<std::resu
             }
         };
     }
-    // One write at a time, with three waiting (`take_turn`).
-    static WAITING: Semaphore = Semaphore::const_new(4);
-    static WRITING: Semaphore = Semaphore::const_new(1);
-    let Some(_turn) = take_turn(&WAITING, &WRITING).await? else {
-        return Ok(Err(error_result(BUSY)));
-    };
     Ok(Ok(match name {
         "create_page" => {
             let space_id = arg!(args.required("spaceId"));
@@ -619,7 +650,16 @@ pub async fn call(user: &AuthUser, access: Access, name: &str, arguments: &Value
     };
     let args = Args { map };
     if is_write_tool(name) {
-        return Ok(Called::Result(match write(user, name, &args).await? {
+        // One write at a time, with three waiting (`take_turn`), on the
+        // writing thread (`on_writer`).
+        static WAITING: Semaphore = Semaphore::const_new(4);
+        static WRITING: Semaphore = Semaphore::const_new(1);
+        let Some(_turn) = take_turn(&WAITING, &WRITING).await? else {
+            return Ok(Called::Result(error_result(BUSY)));
+        };
+        let (user, name, map) = (user.clone(), name.to_string(), map.clone());
+        let outcome = on_writer(async move { write(&user, &name, &Args { map: &map }).await }).await?;
+        return Ok(Called::Result(match outcome? {
             Ok(result) | Err(result) => result,
         }));
     }
@@ -812,8 +852,8 @@ mod tests {
         let table = markdown_doc("| a |\n| - |\n| **a**  <br>b |".into()).await.unwrap().unwrap();
         assert_eq!(schema().check(&table), None);
         assert_eq!(markdown_doc(format!("{} x", ">".repeat(65))).await.unwrap(), Err("the Markdown is nested more than 64 levels deep.".into()));
-        assert_eq!(markdown_doc("a\n\n".repeat(30_000)).await.unwrap(), Err("the Markdown makes a page too large to convert.".into()));
-        assert_eq!(markdown_doc("<details>\n".repeat(60) + &"word ".repeat(90_000)).await.unwrap(), Err("the Markdown makes a page too large to convert.".into()));
+        assert_eq!(markdown_doc("a\n\n".repeat(16_000)).await.unwrap(), Err("the Markdown makes a page too large to convert.".into()));
+        assert_eq!(markdown_doc("**a** ".repeat(8_000)).await.unwrap(), Err("the Markdown makes a page too large to convert.".into()));
         assert_eq!(
             markdown_doc("a".repeat(MAX_MARKDOWN_CHARS + 1)).await.unwrap(),
             Err(format!("markdown is longer than {MAX_MARKDOWN_CHARS} characters."))

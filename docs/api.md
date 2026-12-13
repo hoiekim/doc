@@ -347,11 +347,10 @@ Every access reads: `search_pages` (`GET /search`), `list_spaces` (`GET /spaces`
 Markdown export, at most 100,000 characters) and `list_comments` (`GET /pages/:id/comments`). Access that edits also
 lists `create_page` (`POST /pages`), `update_page` (`POST /pages/:id/content` for its text, then
 `POST /pages/:id/update` for its title), `append_to_page` (`POST /pages/:id/content` with `append`), `add_comment`
-(`POST /comments`) and `resolve_comment` (`POST /comments/:id/resolve`). Text comes as Markdown, at most 500,000
+(`POST /comments`) and `resolve_comment` (`POST /comments/:id/resolve`). Text comes as Markdown, at most 50,000
 characters, converted as a paste into the editor converts it; Markdown nested more than 64 levels deep, too complex
-to convert, making more than 3,000 nodes and marks (a long page makes a few thousand; longer text is written in
-parts, the rest with `append_to_page`) or copying more than 8 MB of lines for blocks inside blocks is refused.
-Writes run one at a time, and a write while three more wait is refused as busy. `append_to_page` puts its text before the
+to convert, making more than 3,000 nodes and marks (a long page makes a few thousand) or copying more than 8 MB of lines for blocks inside blocks is refused.
+Longer text goes in parts, the rest with `append_to_page`. Writes run one at a time, and a write while three more wait is refused as busy. `append_to_page` puts its text before the
 page's footnotes, and refuses text with footnotes of its own on a page that has them. `update_page`
 checks a title before it sends anything, so a refused title leaves the text as it was. Nothing deletes or moves pages. What a route refuses comes back as a tool result with
 `isError`.
