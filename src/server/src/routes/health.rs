@@ -2,12 +2,16 @@
 
 use serde_json::json;
 
-use crate::db::{client, DbError};
+use crate::db::client;
 use crate::handler;
-use crate::http::{public_get, Ctx, Reply, Result, Route};
+use crate::http::{http_error, public_get, Ctx, Reply, Result, Route};
+use crate::logger;
 
 async fn health(_ctx: &mut Ctx) -> Result<Reply> {
-    client().ping().await.map_err(DbError::from)?;
+    if let Err(error) = client().ping().await {
+        logger::warn("health check failed", json!({ "error": error.to_string() }));
+        return Err(http_error(503, "unavailable", "The database is unreachable"));
+    }
     Ok(json!({ "ok": true }).into())
 }
 

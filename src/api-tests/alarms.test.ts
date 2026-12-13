@@ -1,5 +1,6 @@
+import net from "node:net";
 import { afterEach, beforeAll, describe, expect, test } from "bun:test";
-import { startServer, until, type Client, type TestServer } from "./harness";
+import { databaseUrl, startServer, until, type Client, type TestServer } from "./harness";
 import { apiError } from "./harness/errors";
 import { ISO, errorEntry } from "./harness/logs";
 import { startFakeMonitor, type FakeMonitor } from "./harness/monitor";
@@ -448,4 +449,109 @@ describe("the monitor", () => {
       },
     ]);
   });
+});
+
+describe("GET /health", () => {
+  /**
+   * A TCP proxy in front of the test database that can drop live connections and
+   * refuse new ones while closed, simulating a brief database restart without
+   * stopping the shared test database.
+   */
+  const databaseProxy = async () => {
+    const parsed = new URL(databaseUrl.replace(/^database:\/\//, "http://"));
+    const targetHost = parsed.hostname;
+    const targetPort = Number(parsed.port || 5454);
+    const sockets = new Set<net.Socket>();
+    let open = true;
+    const server = net.createServer((client) => {
+      if (!open) {
+        client.destroy();
+        return;
+      }
+      const upstream = net.createConnection({ host: targetHost, port: targetPort });
+      sockets.add(client);
+      sockets.add(upstream);
+      const drop = () => {
+        sockets.delete(client);
+        sockets.delete(upstream);
+        client.destroy();
+        upstream.destroy();
+      };
+      client.on("error", drop).on("close", drop);
+      upstream.on("error", drop).on("close", drop);
+      client.pipe(upstream);
+      upstream.pipe(client);
+    });
+    await new Promise<void>((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(0, "127.0.0.1", () => resolve());
+    });
+    const { port } = server.address() as net.AddressInfo;
+    parsed.hostname = "127.0.0.1";
+    parsed.port = String(port);
+    const url = parsed.toString().replace(/^http:\/\//, "database://").replace(/\/$/, "");
+    const close = () => {
+      open = false;
+      for (const socket of sockets) socket.destroy();
+      sockets.clear();
+    };
+    const reopen = () => {
+      open = true;
+    };
+    stops.push(
+      () =>
+        new Promise<void>((resolve) => {
+          close();
+          server.close(() => resolve());
+        }),
+    );
+    return { url, close, reopen };
+  };
+
+  test("answers 503 with a warning and no alarm when the database drops, and recovers once it returns", async () => {
+    const proxy = await databaseProxy();
+    const events = monitor();
+    const hook = webhook();
+    const t = await start({ DATABASE_URL: proxy.url, DISCORD_ALARM_WEBHOOK: hook.url, ...pushingTo(events) });
+    // Wait until this copy leads realtime so a single renewal tick during the outage warns instead of alarming.
+    await until(() => t.logEntries().some((entry) => entry.msg === "leading realtime"), 5000, "the server to lead realtime");
+    expect((await t.client().get("/health")).status).toBe(200);
+
+    let failed: Awaited<ReturnType<Client["get"]>>;
+    let setupFailed: Awaited<ReturnType<Client["get"]>>;
+    proxy.close();
+    try {
+      failed = await t.client().get("/health");
+      setupFailed = await t.client().get("/setup");
+    } finally {
+      proxy.reopen();
+    }
+
+    expect(failed.status).toBe(503);
+    expect(failed.body).toEqual(apiError("unavailable", "The database is unreachable"));
+    const warn = await until(() => t.logEntries().find((entry) => entry.msg === "health check failed"), 3000, "the health warning");
+    expect(errorEntry(warn)).toEqual({ t: expect.stringMatching(ISO), level: "warn", msg: "health check failed" });
+    expect(warn.error).toContain("connection to the database lost");
+
+    // Another endpoint hitting the same outage still answers 500 and alarms, proving alarms stay live.
+    expect(setupFailed.status).toBe(500);
+    expect(setupFailed.body).toEqual(apiError("internal_error", "Something went wrong"));
+    const [alarm] = await events.waitForEvents(1);
+    await settle();
+    expect(events.events).toHaveLength(1);
+    expect(alarm).toMatchObject({
+      kind: "log.error",
+      severity: "error",
+      threshold: ">0",
+      title: "request failed",
+      key: "request failed",
+      fields: { method: "GET", path: "/api/setup", error: expect.stringContaining("connection to the database lost") },
+    });
+    expect(errorLines(t).map((line) => ({ msg: line.msg, path: line.path }))).toEqual([{ msg: "request failed", path: "/api/setup" }]);
+    expect(hook.posts).toEqual([]);
+
+    const recovered = await t.client().get("/health");
+    expect(recovered.status).toBe(200);
+    expect(recovered.body).toEqual({ data: { ok: true } });
+  }, 15_000);
 });
