@@ -575,7 +575,8 @@ pub async fn authorize_decision(ctx: &mut Ctx) -> Result<Answer> {
 
     // The page's single sign-on button posts `allow` to `?via=sso`, so that a
     // copy of the server from before the button, during a rolling deploy,
-    // reads it as Allow with the fields empty, which is single sign-on too.
+    // reads it as Allow: single sign-on there too when the fields are empty,
+    // a password sign-in when they are filled.
     if param(&ctx.query, "via").as_deref() == Some("sso") {
         // Whatever the fields hold: the person chose the provider.
         if config().sso.is_some() {
