@@ -84,11 +84,13 @@ Deliberate, small, and none reachable by the web client in normal use:
 - The MCP connector's Markdown (`src/common/editor/markdown_parse.rs`) is refused past 50,000 characters, 64
   levels of nesting, 50 million units of scanning (about a second), 3,000 nodes and marks built or 8 MB of
   lines copied for blocks inside blocks. A conversion then stays under about 12 MB (`tests/markdown_memory.rs`)
-  and a whole write, route included, peaks under 32 MB of the server's memory; after many writes the server
-  holds under 96 MB, idle memory included, and under 120 MB with six of the largest pages open in an editor
-  and an editor on each catching up at once, most of it the open pages' documents
-  (`src/api-tests/mcp-write-memory.test.ts`). An open page keeps up to 1 MiB of recent steps, as text, for
-  editors that fall behind, and sends them as kept. Writes take turns, from
+  and a whole write, route included, peaks under 32 MiB of the server's memory. After many writes the server
+  holds under 96 MiB: about 35 idle and the rest what the writing thread's allocator keeps for the next write.
+  With six of the largest pages open in an editor (each session holds its document and its recent steps) and an
+  editor on each catching up at once, it stays under 120 MiB with Latin text
+  (`src/api-tests/mcp-write-memory.test.ts`); text in three-byte scripts such as Chinese or Japanese adds a few
+  MiB, because an open page's up to 1 MiB of recent steps, kept as text for editors that fall behind and sent as
+  kept, is counted in UTF-16 units. Writes take turns, from
   conversion until the route has answered, on one thread of their own, so each reuses the memory the last one
   freed; at most three wait, and a call past those is refused as busy. A tag named after a property every JavaScript object has
   (`<constructor>`, `<__proto__>`) is text, where the original puts a value the editor cannot hold among the
