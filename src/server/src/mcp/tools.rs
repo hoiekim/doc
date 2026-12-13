@@ -1,16 +1,27 @@
-//! The connector's tools. Each one answers through the app's own `GET`
-//! route for the same thing, as the person it acts for, so it reads exactly
-//! what they could read in the app and nothing more: spaces they are a
-//! member of, and the pages and comments in them. None of them changes
-//! anything.
+//! The connector's tools. Each one answers through the app's own route for
+//! the same thing, as the person it acts for, so it reads and changes exactly
+//! what they could in the app and nothing more: spaces they are a member of,
+//! and the pages and comments in them, under their role there.
+//!
+//! The reading tools are every grant's. The writing tools are a grant's that
+//! the person allowed to edit ([`Access::Write`]): they create pages, change
+//! a page's title and text, and add and resolve comments. None of them
+//! deletes or moves anything. What they write comes as Markdown and is
+//! converted as a paste into the editor converts it (`markdown_parse`).
 
 use std::sync::OnceLock;
 
+use bytes::Bytes;
 use http_body_util::BodyExt;
+use hyper::header::{HeaderValue, CONTENT_TYPE};
+use hyper::HeaderMap;
 use serde_json::{json, Map, Value};
 
+use super::grants::Access;
 use crate::app::all_routes;
 use crate::auth::AuthUser;
+use crate::common::editor::doc_schema::schema;
+use crate::common::editor::markdown_parse::markdown_to_doc;
 use crate::http::{AppError, Body, Ctx, Reply, Result, Router};
 
 /// The longest page text `read_page` returns, in characters.
@@ -19,6 +30,9 @@ const MAX_PAGE_CHARS: usize = 100_000;
 /// character than [`MAX_PAGE_CHARS`] at four bytes each, so a longer page is
 /// still seen to be longer and is cut by characters.
 const MAX_ROUTE_BYTES: usize = (MAX_PAGE_CHARS + 1) * 4;
+/// The longest Markdown a writing tool takes, in characters. A message is
+/// at most 1 MiB anyway (`server::MESSAGE_LIMIT`).
+const MAX_MARKDOWN_CHARS: usize = 500_000;
 
 fn router() -> &'static Router {
     static ROUTER: OnceLock<Router> = OnceLock::new();
@@ -29,18 +43,122 @@ fn uuid_property(description: &str) -> Value {
     json!({ "type": "string", "format": "uuid", "description": description })
 }
 
+fn page_property() -> Value {
+    json!({ "type": "string", "description": "The page's id, or the short id in its link." })
+}
+
+fn markdown_property(description: &str) -> Value {
+    json!({ "type": "string", "maxLength": MAX_MARKDOWN_CHARS, "description": description })
+}
+
+/// What a tool does to the workspace, as its annotations tell the client.
+#[derive(Clone, Copy)]
+enum Effect {
+    Reads,
+    /// Adds or changes something; `destructive` when it can replace what is there.
+    Writes { destructive: bool, idempotent: bool },
+}
+
 fn tool(name: &str, title: &str, description: &str, properties: Value, required: &[&str]) -> Value {
+    tool_with(name, title, description, properties, required, Effect::Reads)
+}
+
+fn tool_with(name: &str, title: &str, description: &str, properties: Value, required: &[&str], effect: Effect) -> Value {
+    let annotations = match effect {
+        Effect::Reads => json!({ "title": title, "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false }),
+        Effect::Writes { destructive, idempotent } => {
+            json!({ "title": title, "readOnlyHint": false, "destructiveHint": destructive, "idempotentHint": idempotent, "openWorldHint": false })
+        }
+    };
     json!({
         "name": name,
         "title": title,
         "description": description,
         "inputSchema": { "type": "object", "properties": properties, "required": required, "additionalProperties": false },
-        "annotations": { "title": title, "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false },
+        "annotations": annotations,
     })
 }
 
-/// What `tools/list` answers.
-pub fn definitions() -> Vec<Value> {
+/// The tools that write, which a grant that only reads neither lists nor calls.
+const WRITE_TOOLS: [&str; 5] = ["create_page", "update_page", "append_to_page", "add_comment", "resolve_comment"];
+
+/// Whether `name` is a tool that writes.
+pub fn is_write_tool(name: &str) -> bool {
+    WRITE_TOOLS.contains(&name)
+}
+
+/// What `tools/list` answers for a grant with `access`.
+pub fn definitions(access: Access) -> Vec<Value> {
+    let mut tools = read_definitions();
+    if access == Access::Write {
+        tools.extend(write_definitions());
+    }
+    tools
+}
+
+fn write_definitions() -> Vec<Value> {
+    vec![
+        tool_with(
+            "create_page",
+            "Create page",
+            "Creates a page in a space, at the end of its top level or of a page's children, with a title and Markdown text.",
+            json!({
+                "spaceId": uuid_property("The space."),
+                "parentId": uuid_property("Create it among this page's children instead of at the top level."),
+                "title": { "type": "string", "maxLength": 500, "description": "The page's title." },
+                "markdown": markdown_property("The page's text, as Markdown."),
+            }),
+            &["spaceId"],
+            Effect::Writes { destructive: false, idempotent: false },
+        ),
+        tool_with(
+            "update_page",
+            "Update page",
+            "Changes a page's title, or replaces its whole text with Markdown. Read the page first: the text given replaces all of it, \
+             and anything Markdown cannot hold (comment highlights, synced blocks, embeds) is lost. To add to a page, use append_to_page.",
+            json!({
+                "pageId": page_property(),
+                "title": { "type": "string", "maxLength": 500, "description": "The new title." },
+                "markdown": markdown_property("The page's new text, as Markdown, in place of all of it."),
+            }),
+            &["pageId"],
+            Effect::Writes { destructive: true, idempotent: true },
+        ),
+        tool_with(
+            "append_to_page",
+            "Append to page",
+            "Adds Markdown text at the end of a page, after what it holds; on an empty page, in place of its one empty line.",
+            json!({ "pageId": page_property(), "markdown": markdown_property("The text to add, as Markdown.") }),
+            &["pageId", "markdown"],
+            Effect::Writes { destructive: false, idempotent: false },
+        ),
+        tool_with(
+            "add_comment",
+            "Add comment",
+            "Comments on a page, or replies to one of its comments. The people watching the page are notified.",
+            json!({
+                "pageId": page_property(),
+                "markdown": markdown_property("The comment, as Markdown."),
+                "replyTo": uuid_property("Reply to this comment, from list_comments, instead of starting a thread."),
+            }),
+            &["pageId", "markdown"],
+            Effect::Writes { destructive: false, idempotent: false },
+        ),
+        tool_with(
+            "resolve_comment",
+            "Resolve comment",
+            "Marks a comment thread resolved, or open again. Only a thread's first comment can be resolved.",
+            json!({
+                "commentId": uuid_property("The thread's first comment, from list_comments."),
+                "resolved": { "type": "boolean", "description": "False opens the thread again (default true)." },
+            }),
+            &["commentId"],
+            Effect::Writes { destructive: false, idempotent: true },
+        ),
+    ]
+}
+
+fn read_definitions() -> Vec<Value> {
     vec![
         tool(
             "search_pages",
@@ -81,14 +199,14 @@ pub fn definitions() -> Vec<Value> {
             "read_page",
             "Read page",
             "Reads a page: its title, place in its space and who changed it, and its text as Markdown. A database page's rows come as a table.",
-            json!({ "pageId": { "type": "string", "description": "The page's id, or the short id in its link." } }),
+            json!({ "pageId": page_property() }),
             &["pageId"],
         ),
         tool(
             "list_comments",
             "List comments",
             "Lists the comments on a page, with their replies and whether each thread is resolved.",
-            json!({ "pageId": { "type": "string", "description": "The page's id, or the short id in its link." } }),
+            json!({ "pageId": page_property() }),
             &["pageId"],
         ),
     ]
@@ -164,20 +282,34 @@ enum Answer {
 
 /// Answers `GET /api{path}` with `query`, as `user`.
 async fn get(user: &AuthUser, path: &str, query: Vec<(String, String)>) -> Result<Answer> {
-    let Some(found) = router().find("GET", path) else {
+    route(user, "GET", path, query, None).await
+}
+
+/// Answers `POST /api{path}` with a JSON body, as `user`.
+async fn post(user: &AuthUser, path: &str, body: Value) -> Result<Answer> {
+    route(user, "POST", path, Vec::new(), Some(body)).await
+}
+
+async fn route(user: &AuthUser, method: &str, path: &str, query: Vec<(String, String)>, body: Option<Value>) -> Result<Answer> {
+    let Some(found) = router().find(method, path) else {
         return Ok(Answer::Refused("Not found.".into()));
     };
+    let mut headers = HeaderMap::new();
+    if body.is_some() {
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    }
     let mut ctx = Ctx {
-        method: "GET".into(),
+        method: method.into(),
         path: format!("/api{path}"),
         query,
-        headers: Default::default(),
+        headers,
         params: found.params,
         ip: String::new(),
         user: Some(user.clone()),
         session: None,
         cookies: Vec::new(),
         body: None,
+        given_body: body.map(|body| Bytes::from(body.to_string())),
     };
     let reply = match (found.route.handler)(&mut ctx).await {
         Ok(reply) => reply,
@@ -279,8 +411,154 @@ async fn data_tool(user: &AuthUser, path: &str, query: Vec<(String, String)>) ->
     })
 }
 
+/// Drops empty text nodes, which a document may not hold, and joins
+/// neighbouring text with the same marks, as the editor would on loading it.
+fn tidy(node: &mut Value) {
+    let Some(content) = node.get_mut("content").and_then(Value::as_array_mut) else { return };
+    let mut kept: Vec<Value> = Vec::with_capacity(content.len());
+    for mut child in content.drain(..) {
+        if child.get("type").and_then(Value::as_str) == Some("text") {
+            if child.get("text").and_then(Value::as_str).is_none_or(str::is_empty) {
+                continue;
+            }
+            if let Some(last) = kept.last_mut() {
+                let marks = |node: &Value| node.get("marks").cloned().filter(|marks| marks.as_array().is_some_and(|list| !list.is_empty()));
+                if last.get("type").and_then(Value::as_str) == Some("text") && marks(last) == marks(&child) {
+                    let joined = format!("{}{}", last["text"].as_str().unwrap_or_default(), child["text"].as_str().unwrap_or_default());
+                    last["text"] = Value::String(joined);
+                    continue;
+                }
+            }
+        } else {
+            tidy(&mut child);
+        }
+        kept.push(child);
+    }
+    *content = kept;
+}
+
+/// The document Markdown converts to, or why it can't be one.
+async fn markdown_doc(markdown: String) -> Result<std::result::Result<Value, String>> {
+    if markdown.chars().count() > MAX_MARKDOWN_CHARS {
+        return Ok(Err(format!("markdown is longer than {MAX_MARKDOWN_CHARS} characters.")));
+    }
+    let converted = tokio::task::spawn_blocking(move || {
+        markdown_to_doc(&markdown).map(|mut doc| {
+            tidy(&mut doc);
+            doc
+        })
+    })
+    .await
+    .map_err(AppError::other)?;
+    Ok(match converted {
+        Ok(doc) if schema().check(&doc).is_none() => Ok(doc),
+        Ok(_) => Err("The Markdown could not be converted into a page.".into()),
+        Err(error) => Err(format!("{error}.")),
+    })
+}
+
+/// A route's answer to a writing tool: its data, or the result to give.
+fn written(answer: Answer) -> std::result::Result<Value, Value> {
+    match answer {
+        Answer::Data(data) => Ok(data),
+        Answer::Refused(message) => Err(error_result(&message)),
+        Answer::Text(text) => Err(error_result(&text)),
+    }
+}
+
+/// The page a writing tool left, as `read_page` describes one.
+fn page_result(data: &Value) -> Value {
+    data_result(json!({ "page": page_summary(data) }))
+}
+
+/// Runs a writing tool; `Ok(Err(result))` is a refusal or a bad argument.
+async fn write(user: &AuthUser, name: &str, args: &Args<'_>) -> Result<std::result::Result<Value, Value>> {
+    macro_rules! arg {
+        ($value:expr) => {
+            match $value {
+                Ok(value) => value,
+                Err(message) => return Ok(Err(error_result(&message))),
+            }
+        };
+    }
+    macro_rules! doc {
+        ($markdown:expr) => {
+            match markdown_doc($markdown).await? {
+                Ok(doc) => doc,
+                Err(message) => return Ok(Err(error_result(&message))),
+            }
+        };
+    }
+    macro_rules! routed {
+        ($answer:expr) => {
+            match written($answer.await?) {
+                Ok(data) => data,
+                Err(refused) => return Ok(Err(refused)),
+            }
+        };
+    }
+    Ok(Ok(match name {
+        "create_page" => {
+            let space_id = arg!(args.required("spaceId"));
+            let parent_id = arg!(args.string("parentId"));
+            let title = arg!(args.string("title"));
+            let markdown = arg!(args.string("markdown"));
+            let mut body = json!({ "spaceId": space_id, "parentId": parent_id, "title": title });
+            if let Some(markdown) = markdown {
+                body["content"] = doc!(markdown);
+            }
+            page_result(&routed!(post(user, "/pages", body)))
+        }
+        "update_page" => {
+            let page_id = arg!(args.required("pageId"));
+            let title = arg!(args.string("title"));
+            let markdown = arg!(args.string("markdown"));
+            if title.is_none() && markdown.is_none() {
+                return Ok(Err(error_result("Give a title, markdown or both.")));
+            }
+            let content = match markdown {
+                Some(markdown) => Some(doc!(markdown)),
+                None => None,
+            };
+            let path = format!("/pages/{}", segment(&page_id));
+            let mut page = Value::Null;
+            // The text first: it is what the server may refuse, and a refused
+            // update then changes nothing.
+            if let Some(content) = content {
+                page = routed!(post(user, &format!("{path}/content"), json!({ "content": content })));
+            }
+            if let Some(title) = title {
+                page = routed!(post(user, &format!("{path}/update"), json!({ "title": title })));
+            }
+            page_result(&page)
+        }
+        "append_to_page" => {
+            let page_id = arg!(args.required("pageId"));
+            let content = doc!(arg!(args.required("markdown")));
+            page_result(&routed!(post(user, &format!("/pages/{}/content", segment(&page_id)), json!({ "content": content, "append": true }))))
+        }
+        "add_comment" => {
+            let page = arg!(args.required("pageId"));
+            let reply_to = arg!(args.string("replyTo"));
+            let body = doc!(arg!(args.required("markdown")));
+            // The comment route takes the page's own id; the short id in a link resolves to it.
+            let shown = routed!(get(user, &format!("/pages/{}", segment(&page)), Vec::new()));
+            let page_id = shown.pointer("/page/id").cloned().unwrap_or(Value::Null);
+            data_result(routed!(post(user, "/comments", json!({ "pageId": page_id, "body": body, "parentId": reply_to }))))
+        }
+        "resolve_comment" => {
+            let comment_id = arg!(args.required("commentId"));
+            let resolved = arg!(args.boolean("resolved")).is_none_or(|resolved| resolved == "true");
+            data_result(routed!(post(user, &format!("/comments/{}/resolve", segment(&comment_id)), json!({ "resolved": resolved }))))
+        }
+        _ => return Err(AppError::other(format!("{name} is not a tool that writes"))),
+    }))
+}
+
 /// Runs a tool for `user`. `None` for a tool that does not exist; an `Err`
 /// is a fault, and a refusal or bad argument is a result with `isError`.
+/// Whether the grant may run a tool that writes is the caller's to check
+/// ([`is_write_tool`]).
 pub async fn call(user: &AuthUser, name: &str, arguments: &Value) -> Result<Option<Value>> {
     let empty = Map::new();
     let map = match arguments {
@@ -289,6 +567,11 @@ pub async fn call(user: &AuthUser, name: &str, arguments: &Value) -> Result<Opti
         _ => return Ok(Some(error_result("arguments must be an object."))),
     };
     let args = Args { map };
+    if is_write_tool(name) {
+        return Ok(Some(match write(user, name, &args).await? {
+            Ok(result) | Err(result) => result,
+        }));
+    }
     let outcome: std::result::Result<_, String> = (|| {
         Ok(match name {
             "search_pages" => Some((
@@ -350,21 +633,101 @@ mod tests {
         assert_eq!(read_capped(StreamBody::new(frames).boxed_unsync(), 4).await.unwrap(), b"abcd");
     }
 
+    fn names(tools: &[Value]) -> Vec<&str> {
+        tools.iter().map(|tool| tool["name"].as_str().unwrap()).collect()
+    }
+
     #[test]
-    fn every_tool_is_read_only_and_routed() {
-        let tools = definitions();
-        let names: Vec<&str> = tools.iter().map(|tool| tool["name"].as_str().unwrap()).collect();
-        assert_eq!(names, ["search_pages", "list_spaces", "list_pages", "recent_pages", "read_page", "list_comments"]);
+    fn a_grant_that_reads_lists_only_the_tools_that_read() {
+        let tools = definitions(Access::Read);
+        assert_eq!(names(&tools), ["search_pages", "list_spaces", "list_pages", "recent_pages", "read_page", "list_comments"]);
         for tool in &tools {
             assert_eq!(tool["annotations"]["readOnlyHint"], true);
             assert_eq!(tool["annotations"]["destructiveHint"], false);
             assert_eq!(tool["inputSchema"]["type"], "object");
+            assert!(!is_write_tool(tool["name"].as_str().unwrap()));
         }
         let id = "123e4567-e89b-12d3-a456-426614174000";
         for path in ["/search".to_string(), "/spaces".into(), format!("/spaces/{id}/pages"), "/pages/recent".into(), format!("/pages/{id}"), format!("/pages/{id}/export"), format!("/pages/{id}/comments")] {
             let found = router().find("GET", &path).unwrap_or_else(|| panic!("{path}"));
             assert!(!found.route.is_public, "{path}");
         }
+    }
+
+    #[test]
+    fn a_grant_that_edits_also_lists_the_tools_that_write() {
+        let tools = definitions(Access::Write);
+        assert_eq!(
+            names(&tools),
+            [
+                "search_pages",
+                "list_spaces",
+                "list_pages",
+                "recent_pages",
+                "read_page",
+                "list_comments",
+                "create_page",
+                "update_page",
+                "append_to_page",
+                "add_comment",
+                "resolve_comment"
+            ]
+        );
+        let annotations = |name: &str| tools.iter().find(|tool| tool["name"] == name).unwrap()["annotations"].clone();
+        for name in WRITE_TOOLS {
+            assert!(is_write_tool(name));
+            assert_eq!(annotations(name)["readOnlyHint"], false, "{name}");
+        }
+        // Only replacing a page's text can lose what was there.
+        assert_eq!(annotations("update_page")["destructiveHint"], true);
+        for name in ["create_page", "append_to_page", "add_comment", "resolve_comment"] {
+            assert_eq!(annotations(name)["destructiveHint"], false, "{name}");
+        }
+        let id = "123e4567-e89b-12d3-a456-426614174000";
+        for path in ["/pages".to_string(), format!("/pages/{id}/update"), format!("/pages/{id}/content"), "/comments".into(), format!("/comments/{id}/resolve")] {
+            let found = router().find("POST", &path).unwrap_or_else(|| panic!("{path}"));
+            assert!(!found.route.is_public, "{path}");
+        }
+    }
+
+    #[test]
+    fn converted_markdown_drops_empty_text_and_joins_text_with_the_same_marks() {
+        let bold = json!([{ "type": "bold" }]);
+        let mut doc = json!({ "type": "doc", "content": [{ "type": "paragraph", "content": [
+            { "type": "text", "text": "a" },
+            { "type": "text", "text": "" },
+            { "type": "text", "text": "b", "marks": [] },
+            { "type": "text", "text": "c", "marks": bold },
+            { "type": "text", "text": "d", "marks": bold },
+            { "type": "hardBreak" },
+            { "type": "text", "text": "e" },
+        ] }] });
+        tidy(&mut doc);
+        assert_eq!(
+            doc,
+            json!({ "type": "doc", "content": [{ "type": "paragraph", "content": [
+                { "type": "text", "text": "ab" },
+                { "type": "text", "text": "cd", "marks": bold },
+                { "type": "hardBreak" },
+                { "type": "text", "text": "e" },
+            ] }] })
+        );
+    }
+
+    #[tokio::test]
+    async fn markdown_becomes_a_valid_document_or_a_reason() {
+        let doc = markdown_doc("# Plan\n\n- one\n- **two**".into()).await.unwrap().unwrap();
+        assert_eq!(schema().check(&doc), None);
+        assert_eq!(doc["content"][0]["type"], "heading");
+        assert_eq!(doc["content"][1]["type"], "bulletList");
+        // A table cell whose text ends in spaces before a break leaves empty text behind.
+        let table = markdown_doc("| a |\n| - |\n| **a**  <br>b |".into()).await.unwrap().unwrap();
+        assert_eq!(schema().check(&table), None);
+        assert_eq!(markdown_doc(format!("{} x", ">".repeat(65))).await.unwrap(), Err("the Markdown is nested more than 64 levels deep.".into()));
+        assert_eq!(
+            markdown_doc("a".repeat(MAX_MARKDOWN_CHARS + 1)).await.unwrap(),
+            Err(format!("markdown is longer than {MAX_MARKDOWN_CHARS} characters."))
+        );
     }
 
     #[test]

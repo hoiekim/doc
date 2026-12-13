@@ -172,6 +172,7 @@ async fn route(app: &App, request: Request<Incoming>, target: Target, ip: String
         session,
         cookies: refreshed.into_iter().collect(),
         body: unread.0.take(),
+        given_body: None,
     };
     let reply = (found.route.handler)(&mut ctx).await?;
     let mut response = match reply {
@@ -230,6 +231,7 @@ async fn handle_mcp(request: Request<Incoming>, target: Target, peer: SocketAddr
         session: None,
         cookies: Vec::new(),
         body: Some(body),
+        given_body: None,
     };
     let (method, path) = (ctx.method.clone(), ctx.path.clone());
     let mut user_id = None;

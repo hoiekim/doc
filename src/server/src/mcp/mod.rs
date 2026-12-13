@@ -3,7 +3,9 @@
 //! who connected it, and the OAuth 2.1 authorization server it signs in
 //! through.
 //!
-//! The connector is read-only. Its tools are in [`tools`], the JSON-RPC
+//! The person chooses, when they connect it, whether it only reads or also
+//! edits: creates and changes pages and comments (`doc.read`, `doc.write`).
+//! Its tools are in [`tools`], the JSON-RPC
 //! endpoint in [`server`], and the sign-in in [`oauth`]: discovery
 //! (RFC 9728, RFC 8414), dynamic client registration (RFC 7591), the
 //! authorization-code grant with PKCE, and refresh. Clients, and the grants

@@ -1184,6 +1184,31 @@ describe("POST /pages/:id/content", () => {
     expect((await storedPage(t.db, target.id))!.content).toEqual(doc("hello"));
   });
 
+  test("with append, the content goes after what the page holds, or in place of its one empty paragraph", async () => {
+    const target = await page(doc("hello"));
+    const a = await open(owner);
+    await join(a, target.id, 0);
+    const res = await owner.post(`/pages/${target.id}/content`, { content: doc("more", "and more"), append: true });
+    expect(res.body.data.page).toMatchObject({ docVersion: 1, content: doc("hello", "more", "and more") });
+    // "hello" in a paragraph is 7 positions: the step inserts at its end and replaces nothing.
+    expect((await a.nextOf("steps")).steps).toEqual([
+      { stepType: "replace", from: 7, to: 7, slice: [{ o: "paragraph" }, { t: "more" }, { c: 1 }, { o: "paragraph" }, { t: "and more" }, { c: 1 }] },
+    ]);
+    // `append: false` is a replacement, as no `append` is.
+    expect((await owner.post(`/pages/${target.id}/content`, { content: doc("only"), append: false })).body.data.page.content).toEqual(doc("only"));
+
+    const blank = await createPage(owner, spaceId);
+    const b = await open(owner);
+    await join(b, blank.id, 0);
+    expect((await owner.post(`/pages/${blank.id}/content`, { content: doc("first"), append: true })).body.data.page.content).toEqual(doc("first"));
+    expect((await b.nextOf("steps")).steps).toEqual([{ stepType: "replace", from: 0, to: 2, slice: [{ o: "paragraph" }, { t: "first" }, { c: 1 }] }]);
+
+    const refused = await owner.post(`/pages/${target.id}/content`, { content: doc("x"), append: "yes" });
+    expect(refused.status).toBe(400);
+    expect(refused.body).toEqual({ error: { code: "invalid_input", message: "append must be a boolean" } } as never);
+    expect((await storedPage(t.db, target.id))!.content).toEqual(doc("only"));
+  });
+
   test("content that is a document but does not fit the schema is refused", async () => {
     const target = await page();
     const a = await open(owner);

@@ -160,7 +160,10 @@ export const AccountSettings = () => {
               <div className="list-main">
                 <div>{s.connector ? `${s.connector} (connected app)` : describeAgent(s.userAgent)}</div>
                 <div className="muted small">
-                  {s.connector ? `Connected ${timeAgo(s.createdAt)}` : (s.ip ?? "Unknown IP")} · last active {timeAgo(s.lastSeenAt)}
+                  {s.connector
+                    ? `Connected ${timeAgo(s.createdAt)} · ${s.connectorAccess === "write" ? "can read and edit" : "can read"}`
+                    : (s.ip ?? "Unknown IP")}{" "}
+                  · last active {timeAgo(s.lastSeenAt)}
                 </div>
               </div>
               {s.current ? (

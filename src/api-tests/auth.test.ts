@@ -610,9 +610,9 @@ describe("sign-in, sessions and passwords", () => {
       const res = await a.get("/auth/sessions");
       expectBody(res, 200, {
         data: [
-          { id: idB, userAgent: "Browser B", ip: "203.0.113.31", createdAt: expect.stringMatching(ISO), lastSeenAt: expect.stringMatching(ISO), connector: null, current: false },
-          { id: idC, userAgent: null, ip: "203.0.113.32", createdAt: expect.stringMatching(ISO), lastSeenAt: expect.stringMatching(ISO), connector: null, current: false },
-          { id: idA, userAgent: expect.stringMatching(/^Bun\//), ip: a.ip, createdAt: expect.stringMatching(ISO), lastSeenAt: expect.stringMatching(ISO), connector: null, current: true },
+          { id: idB, userAgent: "Browser B", ip: "203.0.113.31", createdAt: expect.stringMatching(ISO), lastSeenAt: expect.stringMatching(ISO), connector: null, connectorAccess: null, current: false },
+          { id: idC, userAgent: null, ip: "203.0.113.32", createdAt: expect.stringMatching(ISO), lastSeenAt: expect.stringMatching(ISO), connector: null, connectorAccess: null, current: false },
+          { id: idA, userAgent: expect.stringMatching(/^Bun\//), ip: a.ip, createdAt: expect.stringMatching(ISO), lastSeenAt: expect.stringMatching(ISO), connector: null, connectorAccess: null, current: true },
         ],
       });
       expectApiHeaders(res.headers);

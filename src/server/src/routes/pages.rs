@@ -21,7 +21,7 @@ use crate::pages::{
     to_tree_item, trash_page, tree_columns, PageOptions, Place,
 };
 use crate::permissions::{readable_space_ids, require_space_role};
-use crate::realtime::collab::{refresh_open_sessions, replace_page_content, Recheck, ReplaceError};
+use crate::realtime::collab::{refresh_open_sessions, replace_page_content, Placement, Recheck, ReplaceError};
 use crate::realtime::hub::emit_to_space;
 use crate::realtime::leader::is_leader;
 use crate::spaces::{find_space, space_ref_json, to_space};
@@ -274,10 +274,15 @@ async fn replace_content(ctx: &mut Ctx) -> Result<Reply> {
     let page_id = require_page(&user, ctx.param("id"), "writer", READER).await?.id();
     let body = read_json_limit(ctx, PAGE_BODY_LIMIT).await?;
     let content = validate_doc(body.get("content").unwrap_or(&Value::Null), "content", "doc").map_err(bad_request)?;
+    let placement = match body.get("append") {
+        None | Some(Value::Null | Value::Bool(false)) => Placement::Replace,
+        Some(Value::Bool(true)) => Placement::Append,
+        Some(_) => return Err(bad_request("append must be a boolean")),
+    };
     if !is_leader() {
         return Err(http_error(503, "not_leader", "Another copy of the server runs realtime; try again"));
     }
-    match replace_page_content(&page_id, &content, &user.id).await {
+    match replace_page_content(&page_id, &content, placement, &user.id).await {
         Ok(true) => page_reply(&page_id).await,
         Ok(false) => Err(not_found("Page")),
         Err(ReplaceError::TooLarge) => Err(bad_request("content is too large")),

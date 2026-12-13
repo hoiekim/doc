@@ -1,8 +1,8 @@
 //! Port of the serializer half of `src/client/common/editor/markdown.ts`:
 //! everything up to and including `docToMarkdown`.
 //!
-//! The parser (`markdownToDoc`, `looksLikeMarkdown` and what they use) runs
-//! only in the browser, for paste and import, and is not ported.
+//! The parser (`markdownToDoc` and what it uses) is ported in
+//! `markdown_parse.rs`; `looksLikeMarkdown` runs only in the browser.
 //!
 //! The output is byte for byte what the TypeScript writes; `html.rs` explains
 //! how attributes of an unexpected JSON type are coerced and which shapes of
