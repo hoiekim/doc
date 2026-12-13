@@ -1,7 +1,7 @@
 import { Query, Update, col, minutes, now } from "@hoie/database-client";
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
 import { select, startServer, type Client, type TestServer } from "./harness";
-import { BASE, REDIRECT, connector, decide, exchange, grantRows, json, rpc, tokenOf, tokenRequest, type Connector } from "./harness/mcp";
+import { BASE, REDIRECT, SSO_BUTTON, connector, decide, decideSso, exchange, grantRows, json, rpc, tokenOf, tokenRequest, type Connector } from "./harness/mcp";
 import { finishLogin, signIn, startFakeProvider, startLogin, type AuthorizeOptions, type Person } from "./harness/oidc";
 
 /*
@@ -25,9 +25,9 @@ const person = (changes: Partial<Person> = {}): Person => {
   return { sub: `usr_c${n}`, username: `c${n}`, name: `Connector person ${n}`, ...changes };
 };
 
-/** Allow on the consent page, with the fields empty: the browser goes to the provider with the consent held. */
+/** The consent page's "Sign in with SSO": the browser goes to the provider with the consent held. */
 const startConsent = async (browser: Client, c: Connector) => {
-  const res = await decide(browser, c, { decision: "allow" });
+  const res = await decideSso(browser, c);
   expect(res.status).toBe(302);
   const provider = new URL(res.headers.get("location")!);
   return { res, provider, setCookies: res.headers.getSetCookie() };
@@ -84,6 +84,18 @@ describe("Allow with single sign-on", () => {
     );
     const html = await res.text();
     expect(html).not.toContain('name="password"');
+    // As on the app's sign-in page: a button that says so, and the one that allows.
+    expect(html).toContain(SSO_BUTTON);
+    expect(html.match(/value="allow"/g)).toEqual(['value="allow"']);
+  });
+
+  test("Allow with no fields, as a page from before the button posts it, still signs in at the provider", async () => {
+    const c = await connector(t.client());
+    const res = await decide(t.client(), c, { decision: "allow" });
+    expect(res.status).toBe(302);
+    const provider = new URL(res.headers.get("location")!);
+    expect(`${provider.origin}${provider.pathname}`).toBe(`${ISSUER}/oauth/authorize`);
+    expect(provider.searchParams.get("prompt")).toBe("login");
   });
 
   test("signs in at the provider for this grant alone, and sends the client a code", async () => {
@@ -133,7 +145,7 @@ describe("Allow with single sign-on", () => {
     const app = t.client();
     const c = await connector(app);
     const browser = t.client();
-    const res = await decide(browser, c, { decision: "allow", access: "write" });
+    const res = await decideSso(browser, c, { access: "write" });
     expect(res.status).toBe(302);
     const [held] = await select(Query.table("oauth_consents").filter(col("client_id").eq(c.clientId)).columns(["request"]));
     expect(held!.request.access).toBe("write");

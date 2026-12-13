@@ -1,6 +1,7 @@
 import { Query, col } from "@hoie/database-client";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { select, selectOne, startServer, type Client, type TestServer } from "./harness";
+import { SSO_BUTTON, allow, connector, decideSso, exchange, json } from "./harness/mcp";
 import { sessionRow, sha256Hex, signIn, startFakeProvider, type Person, type SignInOptions } from "./harness/oidc";
 
 /*
@@ -353,6 +354,24 @@ describe("3. single sign-on with passwords kept (AUTH_LOCAL_LOGIN)", () => {
     await sso.client.post("/auth/logout");
     await idp.waitFor("revocation", revocations + 1);
     expect(idp.requests.slice(seen).map((r) => r.endpoint)).toEqual(["token", "revocation"]);
+  });
+
+  test("an MCP connector's consent page offers single sign-on first and the password under it, and each signs in its own way", async () => {
+    const c = await connector(t.client());
+    const html = await (await t.client().fetch(`/oauth/authorize?${new URLSearchParams(c.params)}`)).text();
+    const sso = html.indexOf(SSO_BUTTON);
+    expect(sso).toBeGreaterThan(-1);
+    expect(sso).toBeLessThan(html.indexOf('name="password"'));
+    // The button goes to the provider, whatever the fields hold.
+    const toProvider = await decideSso(t.client(), c, { email: "olga@example.com", password: "olga-password-2" });
+    expect(toProvider.status).toBe(302);
+    const provider = new URL(toProvider.headers.get("location")!);
+    expect(`${provider.origin}${provider.pathname}`).toBe(`${idp.issuer}/oauth/authorize`);
+    // Allow with an account that is not linked signs in with its password.
+    const app = t.client();
+    const other = await connector(app);
+    const tokens = await json(await exchange(app, other, await allow(t.client(), other, "olga@example.com", "olga-password-2")));
+    expect(tokens.status).toBe(200);
   });
 
   describe("the profile of someone single sign-on created, with a verified email", () => {

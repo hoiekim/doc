@@ -573,12 +573,23 @@ pub async fn authorize_decision(ctx: &mut Ctx) -> Result<Answer> {
         },
     };
 
+    // The page's single sign-on button posts `allow` to `?via=sso`, so that a
+    // copy of the server from before the button, during a rolling deploy,
+    // reads it as Allow: single sign-on there too when the fields are empty,
+    // a password sign-in when they are filled.
+    if param(&ctx.query, "via").as_deref() == Some("sso") {
+        // Whatever the fields hold: the person chose the provider.
+        if config().sso.is_some() {
+            return start_sso_consent(ctx, &consent, &form).await;
+        }
+        return consent_response(ctx, &consent, &form, Some("Single sign-on is not available. Sign in another way."), 400).await;
+    }
     let local_login = config().local_login;
     let email = param(&form, "email").filter(|value| !js_trim(value).is_empty());
     let password = param(&form, "password").filter(|value| !value.is_empty());
-    // What the page says: filled-in fields sign in with a password; empty
-    // ones mean single sign-on while it is on, and otherwise the browser's
-    // password session.
+    // Filled-in fields sign in with a password. Empty ones mean single
+    // sign-on while it is on (as a page from before its button posted it),
+    // and otherwise the browser's password session.
     let user = match (email, password) {
         (Some(email), Some(password)) if local_login => match sign_in_with_password(ctx, &email, &password).await? {
             PasswordSignIn::User(user) => user,

@@ -11,6 +11,7 @@ import {
   connector,
   dataResult,
   decide,
+  decideSso,
   exchange,
   form,
   grantRows,
@@ -260,6 +261,17 @@ describe("the consent page", () => {
     const res = await decide(client, c, { decision: "allow", email: "owner@example.com", password: "owner-password" });
     expect(res.status).toBe(429);
     expect(await res.text()).toContain("Too many sign-in attempts. Try again in a minute.");
+    expect(await grantRows(c.clientId)).toEqual([]);
+  });
+
+  test("without single sign-on its button is not offered, and a post of it shows the page again", async () => {
+    const client = t.client();
+    const c = await connector(client);
+    expect(await (await client.fetch(`/oauth/authorize?${form(c.params)}`)).text()).not.toContain("via=sso");
+    const res = await decideSso(client, c, { email: "owner@example.com", password: "owner-password" });
+    expect(res.status).toBe(400);
+    expect(res.headers.get("location")).toBeNull();
+    expect(await res.text()).toContain("Single sign-on is not available. Sign in another way.");
     expect(await grantRows(c.clientId)).toEqual([]);
   });
 

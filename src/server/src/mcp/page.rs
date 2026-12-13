@@ -42,10 +42,20 @@ label{display:block;margin:12px 0 4px;font-size:14px}input[type=email],input[typ
 padding:8px;border:1px solid var(--border);border-radius:6px;font-size:16px;background:var(--bg);color:var(--text)}\
 .actions{display:flex;flex-direction:row-reverse;gap:8px;margin-top:20px}button{flex:1;padding:10px;border-radius:6px;\
 border:1px solid var(--border);font-size:16px;cursor:pointer;background:var(--bg);color:var(--text)}\
-button[value=allow]{background:var(--accent);color:#fff;border-color:var(--accent)}.muted{color:var(--muted);font-size:14px}\
+.primary{background:var(--accent);color:#fff;border-color:var(--accent)}.muted{color:var(--muted);font-size:14px}\
 fieldset{border:0;padding:0;margin:16px 0}legend{font-weight:600;padding:0;margin-bottom:4px}\
 label.choice{display:flex;gap:8px;align-items:flex-start;margin:10px 0;font-size:15px;line-height:1.4}\
-label.choice input{margin-top:3px}";
+label.choice input{margin-top:3px}\
+form>button.sso{display:block;width:100%;margin-top:4px}\
+.divider{display:flex;align-items:center;gap:10px;margin-top:16px;color:var(--muted);font-size:13px}\
+.divider::before,.divider::after{content:\"\";flex:1;border-top:1px solid var(--border)}\
+.default{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);border:0}";
+
+/// Allow, signing in at the identity provider whatever the fields hold, worded
+/// as the app's own sign-in page words it. It posts `allow`, which a server
+/// from before the button also takes, with the fields empty, as single sign-on.
+const SSO_BUTTON: &str = "<button type=\"submit\" name=\"decision\" value=\"allow\" class=\"primary sso\" \
+     formaction=\"/oauth/authorize?via=sso\" formnovalidate>Sign in with SSO</button>";
 
 fn document(title: &str, body: &str) -> String {
     format!(
@@ -90,33 +100,51 @@ pub fn render_consent(page: &ConsentPage) -> String {
         ));
     }
     body.push_str("</fieldset>");
-    match page.signed_in_as {
-        Some(email) => body.push_str(&format!("<p>Signed in as <strong>{}</strong>.</p>", escape(email))),
-        None if page.password_form => {
-            body.push_str(if page.sso {
-                "<p class=\"muted\">Sign in to the account to connect, or leave these empty to sign in with single sign-on.</p>"
-            } else {
-                "<p class=\"muted\">Sign in to the account to connect.</p>"
-            });
-            body.push_str(
-                "<label for=\"email\">Email</label>\
-                 <input type=\"email\" id=\"email\" name=\"email\" autocomplete=\"username\" autocapitalize=\"none\">\
-                 <label for=\"password\">Password</label>\
-                 <input type=\"password\" id=\"password\" name=\"password\" autocomplete=\"current-password\">",
-            );
-        }
-        None => {}
+    // The fields are offered unless the browser's own password session is
+    // what Allow uses.
+    let sign_in_form = page.password_form && page.signed_in_as.is_none();
+    if let Some(email) = page.signed_in_as {
+        body.push_str(&format!("<p>Signed in as <strong>{}</strong>.</p>", escape(email)));
     }
-    if page.sso && !page.password_form {
-        body.push_str("<p class=\"muted\">Allow asks you to sign in with single sign-on, to confirm the account this connection is for.</p>");
+    if page.signed_in_as.is_none() && (page.password_form || page.sso) {
+        body.push_str("<p class=\"muted\">Sign in to the account to connect.</p>");
     }
-    // Allow comes first, so pressing Enter in a field allows (the first submit
-    // button is the form's default); the row is laid out reversed to show
-    // Cancel on the left.
-    body.push_str(
-        "<div class=\"actions\"><button type=\"submit\" name=\"decision\" value=\"allow\">Allow</button>\
-         <button type=\"submit\" name=\"decision\" value=\"deny\">Cancel</button></div></form>",
-    );
+    // As on the app's own sign-in page: single sign-on first, as the main
+    // button, and the password form under it.
+    let sso_beside_form = page.sso && sign_in_form;
+    if sso_beside_form {
+        // The form's default button, the one Enter in a field presses, is its
+        // first submit button: this hidden one, so Enter signs in with the
+        // email and password typed rather than with single sign-on.
+        body.push_str(
+            "<button type=\"submit\" name=\"decision\" value=\"allow\" class=\"default\" tabindex=\"-1\" aria-hidden=\"true\">Allow</button>",
+        );
+        body.push_str(SSO_BUTTON);
+        body.push_str("<div class=\"divider\">or</div>");
+    }
+    if sign_in_form {
+        // Required only beside single sign-on, where empty fields have a
+        // button of their own; without it, Allow with them empty uses the
+        // browser's password session.
+        let required = if page.sso { " required" } else { "" };
+        body.push_str(&format!(
+            "<label for=\"email\">Email</label>\
+             <input type=\"email\" id=\"email\" name=\"email\" autocomplete=\"username\" autocapitalize=\"none\"{required}>\
+             <label for=\"password\">Password</label>\
+             <input type=\"password\" id=\"password\" name=\"password\" autocomplete=\"current-password\"{required}>"
+        ));
+    }
+    // The main button comes first, so it is the form's default where nothing
+    // came before it; the row is laid out reversed to show Cancel on the left.
+    body.push_str("<div class=\"actions\">");
+    if page.sso && !sign_in_form {
+        body.push_str(SSO_BUTTON);
+    } else {
+        // Beside single sign-on, the password's button is the second one.
+        let class = if page.sso { "" } else { " class=\"primary\"" };
+        body.push_str(&format!("<button type=\"submit\" name=\"decision\" value=\"allow\"{class}>Allow</button>"));
+    }
+    body.push_str("<button type=\"submit\" name=\"decision\" value=\"deny\" formnovalidate>Cancel</button></div></form>");
     document("Connect to Doc", &body)
 }
 
@@ -173,11 +201,63 @@ mod tests {
         }
     }
 
+    /// The opening tag of the form's default button: its first submit button, which Enter presses.
+    fn default_button(html: &str) -> &str {
+        let first_submit = html.find("<button type=\"submit\"").unwrap();
+        let rest = &html[first_submit..];
+        &rest[..rest.find('>').unwrap() + 1]
+    }
+
+    const SSO: &str = "<button type=\"submit\" name=\"decision\" value=\"allow\" class=\"primary sso\" \
+                       formaction=\"/oauth/authorize?via=sso\" formnovalidate>Sign in with SSO</button>";
+
     #[test]
-    fn allow_is_the_default_button() {
+    fn enter_allows_as_the_page_offers() {
+        // With the fields, Enter in one signs in with them, single sign-on or not.
+        for (signed_in_as, password_form, sso) in [(None, true, false), (None, true, true), (Some("alice@example.com"), true, false)] {
+            let html = page(signed_in_as, password_form, sso);
+            let button = default_button(&html);
+            assert!(button.contains("value=\"allow\"") && !button.contains("formaction"), "{button}");
+        }
+        assert!(SSO.starts_with(default_button(&page(None, false, true))));
+    }
+
+    #[test]
+    fn single_sign_on_has_its_own_button_whenever_it_is_on() {
+        for (signed_in_as, password_form, sso) in
+            [(None, true, false), (None, false, false), (Some("alice@example.com"), true, false), (None, true, true), (None, false, true)]
+        {
+            let html = page(signed_in_as, password_form, sso);
+            assert_eq!(html.matches(SSO).count(), usize::from(sso), "{html}");
+            assert_eq!(html.contains("single sign-on") || html.contains("SSO"), sso, "{html}");
+        }
+        // With single sign-on as the only way in, it is the button that allows.
+        let html = page(None, false, true);
+        assert_eq!(html.matches("value=\"allow\"").count(), 1, "{html}");
+        assert!(html.contains("<p class=\"muted\">Sign in to the account to connect.</p>"));
+    }
+
+    #[test]
+    fn beside_the_password_form_single_sign_on_comes_first() {
+        let html = page(None, true, true);
+        let sso = html.find(SSO).unwrap();
+        let divider = html.find("<div class=\"divider\">or</div>").unwrap();
+        let email = html.find("id=\"email\"").unwrap();
+        assert!(sso < divider && divider < email, "{html}");
+        // Its default button is hidden and out of the tab order; the fields
+        // are needed only by the password's Allow, which is not the main button.
+        assert!(html.contains("value=\"allow\" class=\"default\" tabindex=\"-1\" aria-hidden=\"true\">"));
+        assert!(html.contains("autocapitalize=\"none\" required>") && html.contains("autocomplete=\"current-password\" required>"));
+        assert!(html.contains("<button type=\"submit\" name=\"decision\" value=\"allow\">Allow</button>"));
+        assert!(html.contains("value=\"deny\" formnovalidate>Cancel"));
+    }
+
+    #[test]
+    fn without_single_sign_on_allow_is_the_main_button_and_the_fields_may_stay_empty() {
         let html = page(None, true, false);
-        let first_submit = html.find("type=\"submit\"").unwrap();
-        assert!(html[first_submit..].starts_with("type=\"submit\" name=\"decision\" value=\"allow\""));
+        assert!(html.contains("value=\"allow\" class=\"primary\">Allow</button>"));
+        assert!(!html.contains(" required"));
+        assert!(!html.contains("class=\"default\""));
     }
 
     #[test]
@@ -186,15 +266,5 @@ mod tests {
         assert!(page(None, true, true).contains("type=\"password\""));
         assert!(!page(None, false, true).contains("type=\"password\""));
         assert!(!page(Some("alice@example.com"), true, false).contains("type=\"password\""));
-    }
-
-    #[test]
-    fn the_page_says_when_allow_goes_through_single_sign_on() {
-        let through_sso = "Allow asks you to sign in with single sign-on";
-        assert!(page(None, false, true).contains(through_sso));
-        assert!(!page(None, true, true).contains(through_sso));
-        assert!(page(None, true, true).contains("leave these empty to sign in with single sign-on"));
-        assert!(!page(None, true, false).contains("single sign-on"));
-        assert!(!page(Some("alice@example.com"), true, false).contains("single sign-on"));
     }
 }
