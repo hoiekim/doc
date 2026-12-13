@@ -1,7 +1,7 @@
 import { Query, Update, col, minutes, now } from "@hoie/database-client";
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
 import { select, startServer, type Client, type TestServer } from "./harness";
-import { BASE, REDIRECT, connector, decide, exchange, grantRows, json, rpc, tokenOf, type Connector } from "./harness/mcp";
+import { BASE, REDIRECT, connector, decide, exchange, grantRows, json, rpc, tokenOf, tokenRequest, type Connector } from "./harness/mcp";
 import { finishLogin, signIn, startFakeProvider, startLogin, type AuthorizeOptions, type Person } from "./harness/oidc";
 
 /*
@@ -53,7 +53,7 @@ const connectAs = async (who: Person) => {
   const back = backAtClient((await comeBack(browser, provider, who)).location);
   const tokens = await json(await exchange(app, c, back.code!));
   expect(tokens.status).toBe(200);
-  return { app, c, browser, access: tokens.body.access_token as string };
+  return { app, c, browser, access: tokens.body.access_token as string, refresh: tokens.body.refresh_token as string };
 };
 
 const ping = (client: Client, access: string) => rpc(client, access, { jsonrpc: "2.0", id: 1, method: "ping" });
@@ -206,6 +206,37 @@ describe("Allow with single sign-on", () => {
     }
   });
 
+  test("a consent is finished only by the provider sign-in started for it", async () => {
+    // Two consents started in one browser; the consent cookie of the first is put back beside the second's sign-in.
+    const first = await connector(t.client());
+    const second = await connector(t.client());
+    const browser = t.client();
+    await startConsent(browser, first);
+    const firstConsent = browser.cookies.get("__Host-mcp-consent")!;
+    const { provider } = await startConsent(browser, second);
+    browser.cookies.set("__Host-mcp-consent", firstConsent);
+    const res = await browser.fetch(idp.authorize(provider, person()).callback);
+    expect(res.status).toBe(400);
+    expect(await res.text()).toContain("The connection request has expired.");
+    expect(await grantRows(first.clientId)).toEqual([]);
+    expect(await grantRows(second.clientId)).toEqual([]);
+  });
+
+  test("a code is not exchanged once the provider has stopped honouring the sign-in", async () => {
+    const app = t.client();
+    const c = await connector(app);
+    const browser = t.client();
+    const { provider } = await startConsent(browser, c);
+    const back = backAtClient((await comeBack(browser, provider, person())).location);
+    await t.db.update(Update.table("sessions").filter(col("client_id").eq(c.clientId)).set("auth_recheck_at", now().sub(minutes(1))));
+    idp.refreshTokens.clear();
+    expect(await json(await exchange(app, c, back.code!))).toEqual({
+      status: 400,
+      body: { error: "invalid_grant", error_description: "The account is no longer available." },
+    });
+    expect(await grantRows(c.clientId)).toEqual([]);
+  });
+
   test("a browser sign-in cannot ask to come back as a connector's", async () => {
     const browser = t.client();
     const started = await startLogin(browser, "/oauth/authorize/sso");
@@ -239,6 +270,17 @@ describe("a grant made through the provider", () => {
     // The provider no longer honours the refresh token the grant holds.
     idp.refreshTokens.clear();
     expect((await ping(app, access)).status).toBe(401);
+    expect(await grantRows(c.clientId)).toEqual([]);
+  });
+
+  test("is not refreshed once the re-check finds the provider refuses it", async () => {
+    const { app, c, refresh } = await connectAs(person());
+    await t.db.update(Update.table("sessions").filter(col("client_id").eq(c.clientId)).set("auth_recheck_at", now().sub(minutes(1))));
+    idp.refreshTokens.clear();
+    expect(await json(await tokenRequest(app, { grant_type: "refresh_token", refresh_token: refresh, client_id: c.clientId }))).toEqual({
+      status: 400,
+      body: { error: "invalid_grant", error_description: "The connection has ended." },
+    });
     expect(await grantRows(c.clientId)).toEqual([]);
   });
 

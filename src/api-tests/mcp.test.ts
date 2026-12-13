@@ -1,4 +1,4 @@
-import { Query, Update, col, now, seconds } from "@hoie/database-client";
+import { Query, Update, col, minutes, now, seconds } from "@hoie/database-client";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { doc, select, startServer, type Client, type TestServer } from "./harness";
 import { ISO, UUID, sha256 } from "./harness/admin";
@@ -251,6 +251,18 @@ describe("the consent page", () => {
     expect(await grantRows(c.clientId)).toEqual([]);
   });
 
+  test("its password sign-in shares the app's sign-in rate limit", async () => {
+    const client = t.client();
+    for (let i = 0; i < 10; i++) {
+      expect((await client.post("/auth/login", { email: "owner@example.com", password: "wrong" })).status).toBe(401);
+    }
+    const c = await connector(client);
+    const res = await decide(client, c, { decision: "allow", email: "owner@example.com", password: "owner-password" });
+    expect(res.status).toBe(429);
+    expect(await res.text()).toContain("Too many sign-in attempts. Try again in a minute.");
+    expect(await grantRows(c.clientId)).toEqual([]);
+  });
+
   test("a wrong password shows the page again with the error", async () => {
     const client = t.client();
     const c = await connector(client);
@@ -308,7 +320,82 @@ describe("POST /oauth/token", () => {
     expect(row!.expires_at.getTime() - Date.now()).toBeGreaterThan(29 * 24 * 3600 * 1000);
   });
 
-  test("a refresh token is replaced each time, and using one twice ends the connection", async () => {
+  test("a code and a refresh token work only for the client they were issued to", async () => {
+    const client = t.client();
+    const a = await connector(client, "Agent A");
+    const b = await connector(client, "Agent B");
+    const code = await allow(client, a);
+    // B presents A's code with A's verifier: no client can spend another's code.
+    expect(
+      await json(await tokenRequest(client, { grant_type: "authorization_code", code, redirect_uri: REDIRECT, code_verifier: a.verifier, client_id: b.clientId })),
+    ).toEqual({ status: 400, body: { error: "invalid_grant", error_description: "The code is not valid or has expired." } });
+    const tokens = await json(await exchange(client, a, code));
+    expect(tokens.status).toBe(200);
+    expect(await json(await tokenRequest(client, { grant_type: "refresh_token", refresh_token: tokens.body.refresh_token, client_id: b.clientId }))).toEqual({
+      status: 400,
+      body: { error: "invalid_grant", error_description: "The refresh token is not valid or has expired." },
+    });
+    // A's grant is untouched by either attempt.
+    expect((await tokenRequest(client, { grant_type: "refresh_token", refresh_token: tokens.body.refresh_token, client_id: a.clientId })).status).toBe(200);
+  });
+
+  test("a code is exchanged with the redirect URI its request named", async () => {
+    const client = t.client();
+    const c = await connector(client);
+    const code = await allow(client, c);
+    const fields = { grant_type: "authorization_code", code, code_verifier: c.verifier, client_id: c.clientId };
+    expect(await json(await tokenRequest(client, { ...fields, redirect_uri: "https://agent.example/other" }))).toEqual({
+      status: 400,
+      body: { error: "invalid_grant", error_description: "redirect_uri does not match the authorization request." },
+    });
+    expect(await json(await tokenRequest(client, fields))).toEqual({
+      status: 400,
+      body: { error: "invalid_grant", error_description: "redirect_uri is required: the authorization request named one." },
+    });
+    expect((await exchange(client, c, code)).status).toBe(200);
+
+    // A request that named none, from a client with one redirect URI, is exchanged without one.
+    const unnamed = await connector(client);
+    delete unnamed.params.redirect_uri;
+    const unnamedCode = await allow(client, unnamed);
+    const res = await tokenRequest(client, { grant_type: "authorization_code", code: unnamedCode, code_verifier: unnamed.verifier, client_id: unnamed.clientId });
+    expect(res.status).toBe(200);
+  });
+
+  test("a loopback redirect URI is matched on any port", async () => {
+    const client = t.client();
+    const registered = await register(client, { client_name: "Local agent", redirect_uris: ["http://127.0.0.1/callback"], token_endpoint_auth_method: "none" });
+    const c = await connector(client);
+    const params = { ...c.params, client_id: registered.body.client_id, redirect_uri: "http://127.0.0.1:51234/callback" };
+    const res = await client.fetch(`/oauth/authorize?${new URLSearchParams(params)}`);
+    expect(res.status).toBe(200);
+    expect(await res.text()).toContain("<strong>127.0.0.1:51234 on this computer</strong>");
+    const other = await client.fetch(`/oauth/authorize?${new URLSearchParams({ ...params, redirect_uri: "http://127.0.0.1:51234/other" })}`);
+    expect(other.status).toBe(400);
+    expect(await other.text()).toContain("The redirect URI is not one this client registered.");
+  });
+
+  test("a client that gets tokens is kept for as long as they can be refreshed", async () => {
+    const client = t.client();
+    const c = await connector(client);
+    const code = await allow(client, c);
+    const soon = () => t.db.update(Update.table("oauth_clients").key([c.clientId]).set("expires_at", now().add(minutes(1))));
+    const kept = async () => {
+      const [row] = await select(Query.table("oauth_clients").key([c.clientId]).columns(["expires_at"]));
+      const days = (row!.expires_at.getTime() - Date.now()) / (24 * 3600 * 1000);
+      expect(days).toBeGreaterThan(30.99);
+      expect(days).toBeLessThan(31.01);
+    };
+    await soon();
+    const tokens = await json(await exchange(client, c, code));
+    expect(tokens.status).toBe(200);
+    await kept();
+    await soon();
+    expect((await tokenRequest(client, { grant_type: "refresh_token", refresh_token: tokens.body.refresh_token, client_id: c.clientId })).status).toBe(200);
+    await kept();
+  });
+
+  test("a refresh token is replaced each time, and the one last replaced, used again, ends the connection", async () => {
     const client = t.client();
     const c = await connected(client);
     const first = await json(await tokenRequest(client, { grant_type: "refresh_token", refresh_token: c.refresh, client_id: c.clientId }));

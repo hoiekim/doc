@@ -211,7 +211,7 @@ export const KINDS = {
       "content-type": "text/html; charset=utf-8",
       "cache-control": "no-store",
       ...NOSNIFF,
-      "referrer-policy": "no-referrer",
+      "referrer-policy": "same-origin",
       "content-security-policy": CONSENT_CSP,
     },
     cookies: ["__Host-login", "__Host-mcp-consent"],

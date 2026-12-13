@@ -28,7 +28,8 @@ const REFUSED_SCHEMES: [&str; 15] = [
 ///
 /// - an `https` URI: a web client's callback;
 /// - an `http` URI on a loopback address, any port: a client on the user's
-///   own machine (RFC 8252 §7.3);
+///   own machine (RFC 8252 §7.3), which may then ask with another port
+///   ([`is_registered_redirect_uri`]);
 /// - a URI in an app's own scheme, such as `cursor://…`: a desktop client
 ///   (RFC 8252 §7.1), unless the scheme is one of [`REFUSED_SCHEMES`].
 ///
@@ -61,6 +62,28 @@ pub fn is_allowed_redirect_uri_with(uri: &str, configured: &[String]) -> bool {
         "http" => false,
         scheme => !REFUSED_SCHEMES.contains(&scheme) && uri.starts_with(&format!("{scheme}:")),
     }
+}
+
+/// Whether `uri`, named by an authorization request, is one of the client's
+/// `registered` redirect URIs. A loopback one matches whatever its port: a
+/// client on the user's machine takes a free port each time it asks, so the
+/// port it registered need not be the one it asks with (RFC 8252 §7.3).
+pub fn is_registered_redirect_uri(registered: &[String], uri: &str) -> bool {
+    if registered.iter().any(|known| known == uri) {
+        return true;
+    }
+    let Some(asked) = without_loopback_port(uri) else { return false };
+    registered.iter().any(|known| without_loopback_port(known).as_deref() == Some(asked.as_str()))
+}
+
+/// A loopback `http` URI with its port taken out; `None` for any other URI.
+fn without_loopback_port(uri: &str) -> Option<String> {
+    let mut parsed = url::Url::parse(uri).ok()?;
+    if !is_loopback(&parsed) || !uri.starts_with("http://") {
+        return None;
+    }
+    parsed.set_port(None).ok()?;
+    Some(parsed.to_string())
 }
 
 fn is_loopback(parsed: &url::Url) -> bool {
@@ -141,6 +164,24 @@ mod tests {
             assert!(!is_allowed_redirect_uri_with(uri, &[]), "{uri}");
         }
         assert!(!is_allowed_redirect_uri_with(&format!("https://agent.example/{}", "a".repeat(2000)), &[]));
+    }
+
+    #[test]
+    fn a_loopback_redirect_uri_matches_its_registration_on_any_port() {
+        let registered = ["http://127.0.0.1/callback".to_string(), "http://[::1]:3000/cb".to_string(), "https://agent.example/cb".to_string()];
+        for uri in ["http://127.0.0.1/callback", "http://127.0.0.1:51234/callback", "http://[::1]/cb", "http://[::1]:4000/cb", "https://agent.example/cb"] {
+            assert!(is_registered_redirect_uri(&registered, uri), "{uri}");
+        }
+        for uri in [
+            "http://127.0.0.1:51234/other",
+            "http://127.0.0.1:51234/callback?x=1",
+            "http://localhost:51234/callback",
+            "https://127.0.0.1:51234/callback",
+            "https://agent.example:8443/cb",
+            "http://agent.example/cb",
+        ] {
+            assert!(!is_registered_redirect_uri(&registered, uri), "{uri}");
+        }
     }
 
     #[test]

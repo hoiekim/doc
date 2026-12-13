@@ -8,7 +8,7 @@ use base64::Engine;
 use hyper::Response;
 use serde_json::{json, Map, Value};
 
-use super::config::{base_url, is_allowed_redirect_uri, redirect_destination, resource};
+use super::config::{base_url, is_allowed_redirect_uri, is_registered_redirect_uri, redirect_destination, resource};
 use super::grants::{self, find_client, hold_consent, is_client_secret, is_valid_verifier, register_client, Client, Consent, Issued, Origin};
 use super::page::{render_consent, render_error, ConsentPage};
 use crate::auth::{authenticate as browser_session, ProviderSession};
@@ -267,7 +267,7 @@ fn check_authorize(params: &Params, client: Option<Client>) -> std::result::Resu
         None if client.redirect_uris.len() == 1 => client.redirect_uris[0].clone(),
         None => return Err(Refusal::Page("The request names no redirect URI.".into())),
     };
-    if !client.redirect_uris.contains(&redirect_uri) || !is_allowed_redirect_uri(&redirect_uri) {
+    if !is_registered_redirect_uri(&client.redirect_uris, &redirect_uri) || !is_allowed_redirect_uri(&redirect_uri) {
         return Err(Refusal::Page("The redirect URI is not one this client registered.".into()));
     }
 
@@ -392,7 +392,11 @@ fn html(body: String, status: u16, form_targets: &[&str]) -> Answer {
             ("Content-Type", "text/html; charset=utf-8"),
             ("Cache-Control", "no-store"),
             ("X-Content-Type-Options", "nosniff"),
-            ("Referrer-Policy", "no-referrer"),
+            // Not `no-referrer`: under it a browser sends `Origin: null` with
+            // the form's post, and a browser without `Sec-Fetch-Site` could
+            // never prove the post came from here (`is_same_origin_post`).
+            // Other origins still get no referrer.
+            ("Referrer-Policy", "same-origin"),
             ("Content-Security-Policy", &content_security_policy(form_targets)),
         ],
         full_body(body),
@@ -409,10 +413,8 @@ async fn provider_sign_in_url() -> Option<String> {
 /// session that came from single sign-on is not one: with single sign-on on,
 /// Allow signs in at the provider for the grant alone.
 async fn password_session_user(ctx: &mut Ctx) -> Result<Option<UserRow>> {
+    // An API key has no session, so it signs nobody in here.
     let Some(lookup) = browser_session(&ctx.headers).await? else { return Ok(None) };
-    if lookup.api_key_scopes.is_some() {
-        return Ok(None);
-    }
     if let Some(cookie) = lookup.refreshed_cookie {
         ctx.cookies.push(cookie);
     }

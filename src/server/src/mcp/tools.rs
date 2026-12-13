@@ -11,13 +11,14 @@ use serde_json::{json, Map, Value};
 
 use crate::app::all_routes;
 use crate::auth::AuthUser;
-use crate::http::{AppError, Ctx, Reply, Result, Router};
+use crate::http::{AppError, Body, Ctx, Reply, Result, Router};
 
 /// The longest page text `read_page` returns, in characters.
 const MAX_PAGE_CHARS: usize = 100_000;
-/// How much of a route's answer a tool reads, in bytes: well past what
-/// [`MAX_PAGE_CHARS`] characters take, so a page is cut by characters.
-const MAX_ROUTE_BYTES: usize = 4 * 1024 * 1024;
+/// How much of a route's answer a tool reads, in bytes: enough for one more
+/// character than [`MAX_PAGE_CHARS`] at four bytes each, so a longer page is
+/// still seen to be longer and is cut by characters.
+const MAX_ROUTE_BYTES: usize = (MAX_PAGE_CHARS + 1) * 4;
 
 fn router() -> &'static Router {
     static ROUTER: OnceLock<Router> = OnceLock::new();
@@ -153,6 +154,7 @@ fn segment(value: &str) -> String {
 }
 
 /// What a route answered for a tool.
+#[derive(Debug, PartialEq)]
 enum Answer {
     Data(Value),
     Text(String),
@@ -186,26 +188,35 @@ async fn get(user: &AuthUser, path: &str, query: Vec<(String, String)>) -> Resul
         Reply::Data(data) => Ok(Answer::Data(data)),
         Reply::Response(response) => {
             let status = response.status().as_u16();
-            // Read no further than the cap: a long answer is cut, as `read_page`
-            // cuts any long page, and never held whole.
-            let mut body = response.into_body();
-            let mut bytes = Vec::new();
-            while let Some(frame) = body.frame().await {
-                if let Some(data) = frame.map_err(AppError::other)?.data_ref() {
-                    bytes.extend_from_slice(data);
-                }
-                if bytes.len() >= MAX_ROUTE_BYTES {
-                    bytes.truncate(MAX_ROUTE_BYTES);
-                    break;
-                }
-            }
-            let body = bytes;
-            if status >= 400 {
-                return Ok(Answer::Refused("The request was refused.".into()));
-            }
-            Ok(Answer::Text(String::from_utf8_lossy(&body).into_owned()))
+            let bytes = read_capped(response.into_body(), MAX_ROUTE_BYTES).await?;
+            Ok(response_answer(status, &bytes))
         }
     }
+}
+
+/// A route's answer, read no further than `cap` bytes: the tool's own copy
+/// of a long answer stays small, and `read_page` cuts it by characters.
+async fn read_capped(mut body: Body, cap: usize) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    while let Some(frame) = body.frame().await {
+        if let Some(data) = frame.map_err(AppError::other)?.data_ref() {
+            bytes.extend_from_slice(data);
+        }
+        if bytes.len() >= cap {
+            bytes.truncate(cap);
+            break;
+        }
+    }
+    Ok(bytes)
+}
+
+/// What a route's answer tells the tool: its text, or, for an error status,
+/// a refusal that gives away nothing of what the route wrote.
+fn response_answer(status: u16, bytes: &[u8]) -> Answer {
+    if status >= 400 {
+        return Answer::Refused("The request was refused.".into());
+    }
+    Answer::Text(String::from_utf8_lossy(bytes).into_owned())
 }
 
 fn pairs(list: Vec<(&str, Option<String>)>) -> Vec<(String, String)> {
@@ -313,6 +324,31 @@ pub async fn call(user: &AuthUser, name: &str, arguments: &Value) -> Result<Opti
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::http::full_body;
+    use http_body_util::StreamBody;
+    use hyper::body::Frame;
+
+    #[test]
+    fn a_route_s_error_status_is_a_refusal_and_any_other_its_text() {
+        assert_eq!(response_answer(200, "# Page".as_bytes()), Answer::Text("# Page".into()));
+        assert_eq!(response_answer(399, b"moved"), Answer::Text("moved".into()));
+        for status in [400, 404, 500] {
+            assert_eq!(response_answer(status, b"secret detail"), Answer::Refused("The request was refused.".into()), "{status}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_long_answer_is_read_only_up_to_the_cap() {
+        assert_eq!(read_capped(full_body("abcdef"), 4).await.unwrap(), b"abcd");
+        assert_eq!(read_capped(full_body("abc"), 4).await.unwrap(), b"abc");
+        // Frames after the cap are never read.
+        let frames = futures_util::stream::iter([
+            Ok::<_, std::io::Error>(Frame::data(bytes::Bytes::from_static(b"ab"))),
+            Ok(Frame::data(bytes::Bytes::from_static(b"cd"))),
+            Err(std::io::Error::other("read past the cap")),
+        ]);
+        assert_eq!(read_capped(StreamBody::new(frames).boxed_unsync(), 4).await.unwrap(), b"abcd");
+    }
 
     #[test]
     fn every_tool_is_read_only_and_routed() {
