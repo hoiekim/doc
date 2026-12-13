@@ -16,6 +16,7 @@ import {
   json,
   pageSummary,
   rpc,
+  tokenOf,
   tokenRequest,
 } from "./harness/mcp";
 import { ISO } from "./harness/admin";
@@ -92,12 +93,20 @@ describe("choosing what a connector can do", () => {
       const c = await connector(client);
       c.params.scope = scope;
       const tokens = await json(await exchange(client, c, await allow(client, c, undefined, undefined, access)));
-      expect(tokens.status).toBe(200);
-      expect(tokens.body.scope).toBe(granted);
+      const tokenAnswer = {
+        status: 200,
+        body: {
+          access_token: expect.stringMatching(tokenOf("access")),
+          token_type: "Bearer",
+          expires_in: 3600,
+          refresh_token: expect.stringMatching(tokenOf("refresh")),
+          scope: granted,
+        },
+      };
+      expect(tokens).toEqual(tokenAnswer);
       expect((await grantConnector(c.clientId)).access).toBe(access ?? "read");
       const refreshed = await json(await tokenRequest(client, { grant_type: "refresh_token", refresh_token: tokens.body.refresh_token, client_id: c.clientId }));
-      expect(refreshed.status).toBe(200);
-      expect(refreshed.body.scope).toBe(granted);
+      expect(refreshed).toEqual(tokenAnswer);
       const names = await toolNames(client, refreshed.body.access_token);
       expect(names).toEqual(granted === "doc.read" ? READ_TOOLS : [...READ_TOOLS, ...WRITE_TOOLS]);
     }
@@ -173,14 +182,94 @@ describe("POST /mcp with access that edits", () => {
     const init = await json(await rpc(client, c.access, { jsonrpc: "2.0", id: 1, method: "initialize", params: {} }));
     expect(init.body.result.instructions).toContain("Everything written shows as the user's own work");
     const list = await json(await rpc(client, c.access, { jsonrpc: "2.0", id: 2, method: "tools/list" }));
-    expect(list.body.result.tools.map((tool: any) => [tool.name, tool.annotations.readOnlyHint, tool.annotations.destructiveHint])).toEqual([
-      ...READ_TOOLS.map((name) => [name, true, false]),
-      ["create_page", false, false],
-      ["update_page", false, true],
-      ["append_to_page", false, false],
-      ["add_comment", false, false],
-      ["resolve_comment", false, false],
-    ]);
+    // The tools that read, as a grant that only reads lists them, then the five that write.
+    const reader = await connected(t.client(), "Reading agent", "read");
+    const readList = await json(await rpc(t.client(), reader.access, { jsonrpc: "2.0", id: 2, method: "tools/list" }));
+    const uuid = (description: string) => ({ type: "string", format: "uuid", description });
+    const markdown = (description: string) => ({ type: "string", maxLength: 500000, description });
+    const pageId = { type: "string", description: "The page's id, or the short id in its link." };
+    const tool = (name: string, title: string, description: string, properties: object, required: string[], destructiveHint: boolean, idempotentHint: boolean) => ({
+      name,
+      title,
+      description,
+      inputSchema: { type: "object", properties, required, additionalProperties: false },
+      annotations: { title, readOnlyHint: false, destructiveHint, idempotentHint, openWorldHint: false },
+    });
+    expect(list).toEqual({
+      status: 200,
+      body: {
+        jsonrpc: "2.0",
+        id: 2,
+        result: {
+          tools: [
+            ...readList.body.result.tools,
+            tool(
+              "create_page",
+              "Create page",
+              "Creates a page in a space, at the end of its top level or of a page's children, with a title and Markdown text.",
+              {
+                spaceId: uuid("The space."),
+                parentId: uuid("Create it among this page's children instead of at the top level."),
+                title: { type: "string", maxLength: 500, description: "The page's title." },
+                markdown: markdown("The page's text, as Markdown."),
+              },
+              ["spaceId"],
+              false,
+              false,
+            ),
+            tool(
+              "update_page",
+              "Update page",
+              "Changes a page's title, or replaces its whole text with Markdown. Read the page first: the text given replaces all of it, " +
+                "and anything Markdown cannot hold (comment highlights, synced blocks, embeds) is lost. To add to a page, use append_to_page.",
+              {
+                pageId,
+                title: { type: "string", maxLength: 500, description: "The new title." },
+                markdown: markdown("The page's new text, as Markdown, in place of all of it."),
+              },
+              ["pageId"],
+              true,
+              true,
+            ),
+            tool(
+              "append_to_page",
+              "Append to page",
+              "Adds Markdown text at the end of a page, after what it holds; on an empty page, in place of its one empty line.",
+              { pageId, markdown: markdown("The text to add, as Markdown.") },
+              ["pageId", "markdown"],
+              false,
+              false,
+            ),
+            tool(
+              "add_comment",
+              "Add comment",
+              "Comments on a page, or replies to one of its comments. The people watching the page are notified.",
+              {
+                pageId,
+                markdown: markdown("The comment, as Markdown."),
+                replyTo: uuid("Reply to this comment, from list_comments, instead of starting a thread."),
+              },
+              ["pageId", "markdown"],
+              false,
+              false,
+            ),
+            tool(
+              "resolve_comment",
+              "Resolve comment",
+              "Marks a comment thread resolved, or open again. Only a thread's first comment can be resolved.",
+              {
+                commentId: uuid("The thread's first comment, from list_comments."),
+                resolved: { type: "boolean", description: "False opens the thread again (default true)." },
+              },
+              ["commentId"],
+              false,
+              true,
+            ),
+          ],
+        },
+      },
+    });
+    expect(readList.body.result.tools.map((t: any) => t.name)).toEqual(READ_TOOLS);
   });
 
   test("create_page makes a page from Markdown, as a paste into the editor would, by the person", async () => {

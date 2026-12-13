@@ -139,8 +139,16 @@ describe("Allow with single sign-on", () => {
     expect(held!.request.access).toBe("write");
     const back = backAtClient((await comeBack(browser, new URL(res.headers.get("location")!), person())).location);
     const tokens = await json(await exchange(app, c, back.code!));
-    expect(tokens.status).toBe(200);
-    expect(tokens.body.scope).toBe("doc.read doc.write");
+    expect(tokens).toEqual({
+      status: 200,
+      body: {
+        access_token: expect.stringMatching(tokenOf("access")),
+        token_type: "Bearer",
+        expires_in: 3600,
+        refresh_token: expect.stringMatching(tokenOf("refresh")),
+        scope: "doc.read doc.write",
+      },
+    });
     const [grant] = await select(Query.table("sessions").filter(col("client_id").eq(c.clientId)).columns(["connector"]));
     expect(grant!.connector.access).toBe("write");
   });

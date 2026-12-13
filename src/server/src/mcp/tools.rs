@@ -24,6 +24,7 @@ use crate::common::editor::doc_schema::schema;
 use crate::common::editor::markdown_parse::markdown_to_doc;
 use crate::http::{AppError, Body, Ctx, Reply, Result, Router};
 use crate::routes::pages::TITLE_RULE;
+use tokio::sync::Semaphore;
 use crate::validate::input;
 
 /// The longest page text `read_page` returns, in characters.
@@ -35,6 +36,9 @@ const MAX_ROUTE_BYTES: usize = (MAX_PAGE_CHARS + 1) * 4;
 /// The longest Markdown a writing tool takes, in characters. A message is
 /// at most 1 MiB anyway (`server::MESSAGE_LIMIT`).
 const MAX_MARKDOWN_CHARS: usize = 500_000;
+
+/// The result while other Markdown is being converted and more waits.
+const BUSY: &str = "Other Markdown is being converted. Try again in a moment.";
 
 fn router() -> &'static Router {
     static ROUTER: OnceLock<Router> = OnceLock::new();
@@ -441,13 +445,24 @@ fn tidy(node: &mut Value) {
 
 /// The document Markdown converts to, or why it can't be one.
 async fn markdown_doc(markdown: String) -> Result<std::result::Result<Value, String>> {
+    // One conversion at a time, and a few waiting: each may hold up to about
+    // 40 MB (`tests/markdown_memory.rs`), and the server's memory is small.
+    // A call past those is refused rather than held with its input.
+    static WAITING: Semaphore = Semaphore::const_new(4);
+    static CONVERTING: Semaphore = Semaphore::const_new(1);
+    markdown_doc_in_turn(&WAITING, &CONVERTING, markdown).await
+}
+
+/// `markdown_doc`, holding a place among `waiting` and then a turn of
+/// `converting` while it converts.
+async fn markdown_doc_in_turn(waiting: &Semaphore, converting: &Semaphore, markdown: String) -> Result<std::result::Result<Value, String>> {
     if markdown.chars().count() > MAX_MARKDOWN_CHARS {
         return Ok(Err(format!("markdown is longer than {MAX_MARKDOWN_CHARS} characters.")));
     }
-    // One conversion at a time: each may build up to `MAX_OUTPUT` nodes,
-    // tens of megabytes, and the server's memory is small.
-    static CONVERTING: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
-    let _turn = CONVERTING.acquire().await.map_err(AppError::other)?;
+    let Ok(_place) = waiting.try_acquire() else {
+        return Ok(Err(BUSY.into()));
+    };
+    let _turn = converting.acquire().await.map_err(AppError::other)?;
     let converted = tokio::task::spawn_blocking(move || {
         markdown_to_doc(&markdown).map(|mut doc| {
             tidy(&mut doc);
@@ -567,10 +582,6 @@ async fn write(user: &AuthUser, name: &str, args: &Args<'_>) -> Result<std::resu
     }))
 }
 
-/// Runs a tool for `user`. `None` for a tool that does not exist; an `Err`
-/// is a fault, and a refusal or bad argument is a result with `isError`.
-/// Whether the grant may run a tool that writes is the caller's to check
-/// ([`is_write_tool`]).
 /// What `call` made of a `tools/call`.
 #[derive(Debug, PartialEq)]
 pub enum Called {
@@ -583,7 +594,8 @@ pub enum Called {
 }
 
 /// Runs tool `name` as `user`, with the grant's `access`: a tool that writes
-/// is refused here, so every caller holds a grant to what it gave.
+/// is refused here, so every caller holds a grant to what it gave. A refusal
+/// or bad argument is a result with `isError`; an `Err` is a fault.
 pub async fn call(user: &AuthUser, access: Access, name: &str, arguments: &Value) -> Result<Called> {
     if is_write_tool(name) && access != Access::Write {
         return Ok(Called::NotGranted);
@@ -790,10 +802,25 @@ mod tests {
         assert_eq!(schema().check(&table), None);
         assert_eq!(markdown_doc(format!("{} x", ">".repeat(65))).await.unwrap(), Err("the Markdown is nested more than 64 levels deep.".into()));
         assert_eq!(markdown_doc("a\n\n".repeat(30_000)).await.unwrap(), Err("the Markdown makes a page too large to convert.".into()));
+        assert_eq!(markdown_doc("<details>\n".repeat(60) + &"word ".repeat(90_000)).await.unwrap(), Err("the Markdown makes a page too large to convert.".into()));
         assert_eq!(
             markdown_doc("a".repeat(MAX_MARKDOWN_CHARS + 1)).await.unwrap(),
             Err(format!("markdown is longer than {MAX_MARKDOWN_CHARS} characters."))
         );
+    }
+
+    #[tokio::test]
+    async fn conversions_take_turns_and_too_many_waiting_are_refused() {
+        let (waiting, converting) = (Semaphore::new(2), Semaphore::new(1));
+        let turn = converting.acquire().await.unwrap();
+        // One waits for the turn; with it, every place is taken.
+        let first = markdown_doc_in_turn(&waiting, &converting, "first".into());
+        tokio::pin!(first);
+        assert!(futures_util::poll!(first.as_mut()).is_pending());
+        let _other = waiting.try_acquire().unwrap();
+        assert_eq!(markdown_doc_in_turn(&waiting, &converting, "second".into()).await.unwrap(), Err(BUSY.into()));
+        drop(turn);
+        assert_eq!(first.await.unwrap().unwrap()["content"][0]["content"][0]["text"], json!("first"));
     }
 
     #[test]

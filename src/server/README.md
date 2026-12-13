@@ -82,8 +82,9 @@ Deliberate, small, and none reachable by the web client in normal use:
   otherwise the connection is dropped, and what was queued for it with it.
 - A stopping server refuses new connections at once.
 - The MCP connector's Markdown (`src/common/editor/markdown_parse.rs`) is refused past 500,000 characters, 64
-  levels of nesting, 50 million units of scanning (about a second) or 20,000 nodes and marks built (tens of
-  megabytes), and is converted one request at a time. A tag named after a property every JavaScript object has
+  levels of nesting, 50 million units of scanning (about a second), 20,000 nodes and marks built or 16 MB of
+  lines copied for blocks inside blocks, which keeps a conversion under about 40 MB (`tests/markdown_memory.rs`
+  measures it). Conversions run one at a time with at most three waiting; a call past those is refused. A tag named after a property every JavaScript object has
   (`<constructor>`, `<__proto__>`) is text, where the original puts a value the editor cannot hold among the
   marks.
 - Letters, case and normalization come from the Unicode tables of the Rust standard library and crates, the

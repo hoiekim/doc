@@ -27,9 +27,10 @@
 //!
 //! What the original does not have, because a browser parsing one paste has
 //! no need for it: the nesting of blocks and inline marks is limited to
-//! `MAX_DEPTH`, the scanning to `MAX_WORK` units and the document built to
-//! `MAX_OUTPUT` nodes and marks, so a hostile input answers an error instead
-//! of exhausting the stack, the processor or the memory (a few patterns of
+//! `MAX_DEPTH`, the scanning to `MAX_WORK` units, the document built to
+//! `MAX_OUTPUT` nodes and marks and the lines copied for nested blocks to
+//! `MAX_COPIED` bytes, so a hostile input answers an error instead of
+//! exhausting the stack, the processor or the memory (a few patterns of
 //! the original scan the rest of the text from every position, and a table
 //! row of a few characters can stand for hundreds of empty cells). Input in
 //! which no limit is reached is parsed exactly as the original parses it.
@@ -56,10 +57,19 @@ pub const MAX_DEPTH: usize = 64;
 pub const MAX_WORK: u64 = 50_000_000;
 
 /// Nodes and marks the parser may build in all. Each costs one to two
-/// kilobytes as JSON values (about 35 MB at the limit, measured), so a
-/// conversion stays well inside the server's memory; a long page, with every
-/// paragraph and run of formatting counted, makes a few thousand.
+/// kilobytes as JSON values; with `MAX_COPIED`, this keeps a conversion
+/// under about 40 MB (`tests/markdown_memory.rs` measures the worst inputs).
+/// A long page, with every paragraph and run of formatting counted, makes a
+/// few thousand.
 pub const MAX_OUTPUT: u64 = 20_000;
+
+/// Bytes of lines the parser may hold for blocks inside blocks, in all. Each
+/// block that holds others (a quote, a callout, `<details>`, a list item, a
+/// footnote) parses a copy of its lines, kept while its inner blocks are
+/// parsed, so a body nested many levels deep is held once for every level.
+/// A line also costs its `String`, counted as 32 bytes.
+pub const MAX_COPIED: u64 = 16_000_000;
+const LINE_COST: usize = 32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ParseError {
@@ -278,6 +288,13 @@ fn hard_break() -> Value {
     json!({ "type": "hardBreak" })
 }
 
+/// The nodes and marks in `value`, as `built` counts them.
+fn count_built(value: &Value) -> usize {
+    let marks = value.get("marks").and_then(Value::as_array).map_or(0, Vec::len);
+    let content = value.get("content").and_then(Value::as_array).map_or(0, |nodes| nodes.iter().map(count_built).sum());
+    1 + marks + content
+}
+
 fn text_of(node: &Value) -> &str {
     node.get("text").and_then(Value::as_str).unwrap_or("")
 }
@@ -306,11 +323,20 @@ impl Notes {
         self.numbers.entry(label.clone()).or_insert(self.order.len() + 1);
         self.order.push(label);
     }
+
+    /// A reference's number: its label's, numbered now if the label is new.
+    fn number(&mut self, label: &str) -> usize {
+        if !self.footnotes.contains_key(label) && !self.numbers.contains_key(label) {
+            self.push(label.to_string());
+        }
+        self.numbers.get(label).copied().unwrap_or(0)
+    }
 }
 
 struct Parser {
     depth: usize,
     work: u64,
+    copied: u64,
 }
 
 impl Parser {
@@ -346,23 +372,31 @@ pub fn markdown_to_doc(markdown: &str) -> Result<Value, ParseError> {
     }
     let mut notes = Notes::default();
     BUILT.with(|built| built.set(0));
-    let mut parser = Parser { depth: 0, work: 0 };
+    let mut parser = Parser { depth: 0, work: 0, copied: 0 };
     parser.spend(text.len())?;
     let lines: Vec<String> = text.split('\n').map(str::to_string).collect();
     let mut blocks = parser.parse_blocks(&lines, &mut notes)?;
     if !notes.order.is_empty() {
-        let footnotes = notes
-            .order
-            .iter()
-            .enumerate()
-            .map(|(i, label)| {
-                node(
-                    "footnote",
-                    Some(json!({ "id": format!("fn:{}", i + 1), "data-id": label })),
-                    notes.footnotes.get(label).cloned().unwrap_or_else(|| vec![paragraph()]),
-                )
-            })
-            .collect();
+        // A label listed twice (referenced before it is defined, then
+        // defined) shows its footnote twice: every listing but the last takes
+        // a copy, counted as built, and the last takes the footnote itself.
+        let last: HashMap<&str, usize> = notes.order.iter().enumerate().map(|(i, label)| (label.as_str(), i)).collect();
+        let mut footnotes = Vec::with_capacity(notes.order.len());
+        for (i, label) in notes.order.iter().enumerate() {
+            let content = if last[label.as_str()] == i {
+                notes.footnotes.remove(label)
+            } else {
+                let copy = notes.footnotes.get(label);
+                built(copy.map_or(0, |blocks| blocks.iter().map(count_built).sum()));
+                parser.spend(0)?;
+                copy.cloned()
+            };
+            footnotes.push(node(
+                "footnote",
+                Some(json!({ "id": format!("fn:{}", i + 1), "data-id": label })),
+                content.unwrap_or_else(|| vec![paragraph()]),
+            ));
+        }
         blocks.push(node("footnotes", None, footnotes));
     }
     if blocks.is_empty() {
@@ -374,6 +408,10 @@ pub fn markdown_to_doc(markdown: &str) -> Result<Value, ParseError> {
 
 impl Parser {
     fn parse_blocks(&mut self, lines: &[String], notes: &mut Notes) -> Parsed<Vec<Value>> {
+        self.copied += lines.iter().map(|l| (l.len() + LINE_COST) as u64).sum::<u64>();
+        if self.copied > MAX_COPIED {
+            return Err(ParseError::TooLarge);
+        }
         self.enter()?;
         let out = self.blocks(lines, notes);
         self.leave();
@@ -513,17 +551,24 @@ impl Parser {
                         break;
                     }
                 }
-                let joined = body.join("\n");
-                let summary = js_re!(r"<summary>([\s\S]*?)<\/summary>", true)
-                    .captures(&joined)
-                    .and_then(|m| group(&m, 1).map(str::to_string))
-                    .unwrap_or_default();
-                let inner = js_re!(r"^\s*<details[^>]*>", true).replace(&joined, "");
-                let inner = js_re!(r"<\/details>\s*$", true).replace(&inner, "");
-                let inner = js_re!(r"<summary>[\s\S]*?<\/summary>", true).replace(&inner, "");
-                let inner_lines: Vec<String> = inner.split('\n').map(str::to_string).collect();
+                // The whole text and its edited copies are dropped before the
+                // inner blocks are parsed, so only `inner_lines` stays held
+                // while deeper levels are.
+                let (summary, open, inner_lines) = {
+                    let joined = body.join("\n");
+                    let summary = js_re!(r"<summary>([\s\S]*?)<\/summary>", true)
+                        .captures(&joined)
+                        .and_then(|m| group(&m, 1).map(str::to_string))
+                        .unwrap_or_default();
+                    let open = js_re!(r"<details[^>]*\sopen", true).is_match(&joined);
+                    let inner = js_re!(r"^\s*<details[^>]*>", true).replace(&joined, "").into_owned();
+                    let inner = js_re!(r"<\/details>\s*$", true).replace(&inner, "").into_owned();
+                    let inner = js_re!(r"<summary>[\s\S]*?<\/summary>", true).replace(&inner, "").into_owned();
+                    let inner_lines: Vec<String> = inner.split('\n').map(str::to_string).collect();
+                    (summary, open, inner_lines)
+                };
                 let blocks = self.parse_blocks(&inner_lines, notes)?;
-                let open = js_re!(r"<details[^>]*\sopen", true).is_match(&joined);
+                drop(inner_lines);
                 out.push(self.details_node(js_trim(&summary), blocks, open)?);
                 continue;
             }
@@ -1136,10 +1181,7 @@ impl Parser {
                 self.spend(cost)?;
                 if let Some((length, label)) = found {
                     flush(&mut out, &mut buf);
-                    if !notes.footnotes.contains_key(&label) && !notes.numbers.contains_key(&label) {
-                        notes.push(label.clone());
-                    }
-                    let n = notes.numbers.get(&label).copied().unwrap_or(0);
+                    let n = notes.number(&label);
                     out.push(leaf("footnoteReference", json!({ "data-id": label, "referenceNumber": n.to_string() })));
                     i += length;
                     continue;
@@ -1389,6 +1431,12 @@ mod tests {
         let table = "a".to_string() + &"|".repeat(700) + "\n-\n" + &"|\n".repeat(400);
         assert_eq!(table.len(), 1_504);
         assert_eq!(markdown_to_doc(&table), Err(ParseError::TooLarge));
+        // Refused before its cells are built, not once they are.
+        assert!(BUILT.with(Cell::get) < 10, "built {}", BUILT.with(Cell::get));
+        // Nesting holds a copy of the body at every level.
+        let nested = |levels: usize| "<details>\n".repeat(levels) + &"word ".repeat(90_000) + "\n" + &"</details>\n".repeat(levels);
+        assert_eq!(markdown_to_doc(&nested(60)), Err(ParseError::TooLarge));
+        assert_eq!(markdown_to_doc(&nested(5)).map(drop), Ok(()));
         // Short lines, each a paragraph, or each a run of formatting.
         assert_eq!(markdown_to_doc(&"a\n\n".repeat(30_000)), Err(ParseError::TooLarge));
         assert_eq!(markdown_to_doc(&"**a** ".repeat(30_000)), Err(ParseError::TooLarge));
@@ -1400,16 +1448,20 @@ mod tests {
     }
 
     #[test]
-    fn many_footnote_references_take_little_time() {
-        let refs: String = (0..60_000).map(|i| format!("[^{i}]")).collect();
+    fn footnote_references_are_numbered_without_searching() {
+        // More labels than a document may hold, so only the lookup is timed:
+        // searching the labels for each would take minutes.
+        let mut notes = Notes::default();
         let started = std::time::Instant::now();
-        // Refused for its size, but only after reading every reference.
-        assert_eq!(markdown_to_doc(&refs), Err(ParseError::TooLarge));
-        let few: String = (0..2_000).map(|i| format!("[^{i}] ")).collect::<String>() + "[^7]";
-        let doc = markdown_to_doc(&few).unwrap();
-        let content = doc["content"][0]["content"].as_array().unwrap();
-        assert_eq!(content.last().unwrap()["attrs"]["referenceNumber"], json!("8"));
+        for i in 0..200_000 {
+            assert_eq!(notes.number(&i.to_string()), i + 1);
+        }
+        assert_eq!(notes.number("7"), 8);
         assert!(started.elapsed() < std::time::Duration::from_secs(5), "took {:?}", started.elapsed());
+        // A label referenced, then defined, then referenced keeps its first number.
+        let doc = markdown_to_doc("[^b] [^a]\n\n[^a]: Note.\n\n[^a]").unwrap();
+        let numbers: Vec<&Value> = doc["content"].as_array().unwrap()[..3].iter().flat_map(|p| p["content"].as_array().unwrap()).filter(|n| n["type"] == "footnoteReference").map(|n| &n["attrs"]["referenceNumber"]).collect();
+        assert_eq!(numbers, [&json!("1"), &json!("2"), &json!("2")]);
     }
 
     #[test]
