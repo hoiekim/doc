@@ -469,7 +469,7 @@ async fn take_turn<'a>(waiting: &'a Semaphore, writing: &'a Semaphore) -> Result
 
 type WriterJob = Box<dyn FnOnce() + Send>;
 
-/// Runs `make`'s future to its end on the one thread that writes, and gives
+/// Runs `future` to its end on the one thread that writes, and gives
 /// its output. A write allocates tens of megabytes in many small pieces, and
 /// the allocator keeps what a thread frees for that thread's next use: were
 /// writes to run on whichever thread is free, each thread would keep its own

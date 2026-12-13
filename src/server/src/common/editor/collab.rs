@@ -12,7 +12,7 @@ use serde_json::Value;
 
 use super::steps::{apply_step_in_place, StepError};
 use super::tokens::content_size;
-use crate::jsutil::{js_json, utf16_len};
+use crate::jsutil::{js_json, parse_json_text, utf16_len};
 
 /// Largest document, in positions: characters, leaf nodes, and two per other node.
 pub const MAX_DOC_SIZE: usize = 2_000_000;
@@ -21,7 +21,9 @@ pub const MAX_DOC_SIZE: usize = 2_000_000;
 pub struct AuthorityLimits {
     /// Steps kept so clients a little behind can catch up without a reload.
     pub max_history: usize,
-    /// Total serialized size of the kept steps, in characters.
+    /// Total serialized size of the kept steps, in characters. They are kept
+    /// serialized, so this is about the memory they take too: as JSON values
+    /// a page's history took ten times as much.
     pub max_history_bytes: usize,
     /// Largest document accepted, in positions (characters plus node boundaries).
     pub max_doc_size: usize,
@@ -48,7 +50,9 @@ pub struct ConfirmedSteps {
 }
 
 struct Entry {
-    step: Value,
+    /// The step as `JSON.stringify` writes it, read back when a client
+    /// catches up.
+    json: Box<str>,
     client_id: String,
     bytes: usize,
 }
@@ -103,8 +107,9 @@ impl Authority {
         }
         self.doc = doc;
         for step in &steps {
-            let bytes = utf16_len(&js_json(step));
-            self.history.push_back(Entry { step: step.clone(), client_id: client_id.to_string(), bytes });
+            let json = js_json(step);
+            let bytes = utf16_len(&json);
+            self.history.push_back(Entry { json: json.into(), client_id: client_id.to_string(), bytes });
             self.history_bytes += bytes;
         }
         self.version += steps.len() as f64;
@@ -116,7 +121,9 @@ impl Authority {
         Ok(Some(steps))
     }
 
-    /// Steps after `version`, or `None` when they have aged out of history.
+    /// Steps after `version`, or `None` when they have aged out of history
+    /// (or, which `JSON.stringify` output never does, one fails to read back:
+    /// the client then gets the whole document).
     pub fn steps_since(&self, version: f64) -> Option<ConfirmedSteps> {
         let start = self.version - self.history.len() as f64;
         // NaN compares false both ways, as in JavaScript, and then slices from 0.
@@ -127,9 +134,11 @@ impl Authority {
         let skip = (version - start).trunc();
         let skip = if skip.is_nan() || skip < 0.0 { 0 } else { skip as usize };
         let slice: Vec<&Entry> = self.history.iter().skip(skip).collect();
+        // The steps were checked when they arrived; their nesting is a document's.
+        let steps = slice.iter().map(|entry| parse_json_text(&entry.json, true).ok()).collect::<Option<Vec<Value>>>()?;
         Some(ConfirmedSteps {
             version: self.version,
-            steps: slice.iter().map(|entry| entry.step.clone()).collect(),
+            steps,
             client_ids: slice.iter().map(|entry| entry.client_id.clone()).collect(),
         })
     }
@@ -176,6 +185,16 @@ mod tests {
         assert_eq!(authority.steps_since(4.0).unwrap().steps.len(), 0);
         assert!(authority.steps_since(5.0).is_none());
         assert!(authority.steps_since(-1.0).is_none());
+    }
+
+    #[test]
+    fn steps_read_back_as_they_were_received() {
+        let mut authority = Authority::new(doc(), 0.0);
+        let steps = vec![insert(1, "é 😀"), insert(1, "\"quoted\" \\ \u{2028}")];
+        assert!(authority.receive(0.0, steps.clone(), "x").unwrap().is_some());
+        let missed = authority.steps_since(0.0).unwrap();
+        assert_eq!(missed.steps.iter().map(js_json).collect::<Vec<_>>(), steps.iter().map(js_json).collect::<Vec<_>>());
+        assert_eq!(missed.steps[1]["slice"][0]["t"], json!("\"quoted\" \\ \u{2028}"));
     }
 
     #[test]

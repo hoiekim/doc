@@ -3,6 +3,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { startServer, type Client, type TestServer } from "./harness";
 import { callTool, connected } from "./harness/mcp";
 import { createPage, createSpace } from "./harness/spaces-pages";
+import { joinPage, openSocket } from "./harness/spaces-pages-ws";
 
 /*
  * What the server holds while the MCP connector writes the most it accepts (markdown_parse.rs, MAX_OUTPUT; tools.rs,
@@ -41,6 +42,11 @@ const ONE_PARAGRAPH = "x".repeat(50_000);
 const PEAK_MIB = 32;
 /** What the process may hold, idle memory included, after many writes: what it frees it keeps for the next. */
 const HELD_MIB = 96;
+/**
+ * The same with six of those pages open in an editor: an open page's session stays, with its document (up to about
+ * 4 MiB for the largest a write makes) and its recent steps for editors that fall behind (up to 2 MiB, kept as text).
+ */
+const HELD_OPEN_MIB = 116;
 
 describe("POST /mcp writing the most it accepts", () => {
   test("holds the server's memory under its ceiling, one write, many at once or many in a row", async () => {
@@ -86,5 +92,18 @@ describe("POST /mcp writing the most it accepts", () => {
       await write("update_page", page.id, [MOST_NODES, MOST_TEXT, ONE_PARAGRAPH][i % 3]!)();
       expect(kib("VmRSS") / 1024).toBeLessThan(HELD_MIB);
     }
-  }, 120_000);
+
+    // With every page open in an editor, written ten times over: each session keeps its recent steps, until 2 MiB of
+    // them as text (common/editor/collab.rs).
+    const editor = await openSocket(owner);
+    for (const page of pages) expect(await joinPage(editor, page.id)).toMatchObject({ t: "joined", pageId: page.id });
+    for (let round = 0; round < 10; round++) {
+      for (const [i, page] of pages.entries()) {
+        await write("update_page", page.id, [MOST_NODES, MOST_TEXT, ONE_PARAGRAPH][(round + i) % 3]!)();
+        expect(kib("VmRSS") / 1024).toBeLessThan(HELD_OPEN_MIB);
+      }
+      editor.inbox.length = 0;
+    }
+    await editor.close();
+  }, 240_000);
 });
