@@ -8,6 +8,7 @@ use crate::auth::{sign_in, ProviderSession};
 use crate::auth_client::{AuthClient, AuthError, StartLoginOptions};
 use crate::http::{empty_body, http_error, not_found, ok_status, public_get, public_post, read_text, response, AppError, Body, Ctx, Reply, Result, Route};
 use crate::logger;
+use crate::mcp::oauth::{is_connector_return_path, is_connector_sign_in, sso_callback};
 use crate::ratelimit::rate_limit;
 use crate::sso::{apply_event, auth_client, login_failure, resolve_user, sso_mode, SsoError};
 use crate::handler;
@@ -46,7 +47,9 @@ async fn start_login(ctx: &mut Ctx) -> Result<Reply> {
     if limited(ctx, "sso-login") {
         return refuse(ctx, "rate_limited");
     }
-    let options = StartLoginOptions { return_to: ctx.query_param("returnTo").map(str::to_string), ..Default::default() };
+    // The connector's return path finishes a connector's consent, never a browser sign-in.
+    let return_to = ctx.query_param("returnTo").filter(|path| !is_connector_return_path(path)).map(str::to_string);
+    let options = StartLoginOptions { return_to, ..Default::default() };
     match auth.start_login(options).await {
         Ok(started) => {
             ctx.cookies.push(started.login_cookie);
@@ -79,6 +82,10 @@ async fn callback(ctx: &mut Ctx) -> Result<Reply> {
     let auth = require_client()?;
     if limited(ctx, "sso-callback") {
         return refuse(ctx, "rate_limited");
+    }
+    // A sign-in made for a connector's consent goes back to the connector.
+    if is_connector_sign_in(ctx) {
+        return Ok(sso_callback(ctx, auth).await?.into());
     }
     let cookie = ctx.header("cookie");
     let login = match auth.finish_login(cookie.as_deref(), &ctx.query).await {

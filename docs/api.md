@@ -42,7 +42,7 @@ need membership to read pages.
 | POST | `/auth/forgot-password` **public** | `{ email }` | `{}` always; emails a 30-minute reset link `/reset-password?token=…` if the user exists, is active and, while single sign-on is on, isn't linked to the identity provider. |
 | POST | `/auth/reset-password` **public** | `{ token, password }` | `{ user }`; revokes all sessions, signs in. Fails with 400 when the link is invalid or expired, its user is deactivated, or, while single sign-on is on, its user is linked to the identity provider. |
 | POST | `/auth/change-password` | `{ currentPassword, newPassword }` | `{}`; revokes other sessions, emails a notice. |
-| GET | `/auth/sessions` | | `[{ id, userAgent, ip, createdAt, lastSeenAt, current }]` |
+| GET | `/auth/sessions` | | `[{ id, userAgent, ip, createdAt, lastSeenAt, current, connector }]`; `connector` is the name an MCP client registered with on the access a person gave it (see "MCP connector"), otherwise `null`. Revoking one disconnects that client. |
 | POST | `/auth/sessions/revoke` | `{ id }` | `{}` |
 | GET | `/auth/config` **public** | | `{ sso: { enabled, localLogin } }`; without single sign-on `{ enabled: false, localLogin: true }`. |
 
@@ -55,7 +55,7 @@ Only when `AUTH_ISSUER` is set (README, "Single sign-on (optional)"); otherwise 
 | method | path | body / query | returns |
 |---|---|---|---|
 | GET | `/auth/login` **public** | `?returnTo=<local path>` | `302` to the identity provider, with a 5-minute `__Host-login` cookie. Rate limited (60/min per IP). |
-| GET | `/auth/callback` **public** | the provider's `code` and `state` | `302` to `returnTo`, signed in. On failure `302` to `/login?sso_error=<reason>`: `login_failed`, `access_denied`, `unavailable`, `no_email`, `account_exists` (the email belongs to an account linked to someone else), `deactivated` (the account is deactivated here), `rate_limited`. Rate limited (60/min per IP). |
+| GET | `/auth/callback` **public** | the provider's `code` and `state` | For a sign-in started from the MCP consent page, see "MCP connector". Otherwise `302` to `returnTo`, signed in. On failure `302` to `/login?sso_error=<reason>`: `login_failed`, `access_denied`, `unavailable`, `no_email`, `account_exists` (the email belongs to an account linked to someone else), `deactivated` (the account is deactivated here), `rate_limited`. Rate limited (60/min per IP). |
 | POST | `/auth/events` **public** | a signed event (`application/secevent+jwt`, read whatever the content type) | `202 {}`; `400` when it doesn't verify; `503` when the provider's keys can't be fetched, so it is sent again. No origin check. |
 
 With single sign-on on and `AUTH_LOCAL_LOGIN` off, `POST /setup`, `/auth/login`, `/auth/forgot-password`,
@@ -315,3 +315,34 @@ Server → client:
 | `presence` | `pageId, users: [{ clientId, userId, name, color, selection }]` | |
 | `event` | `kind, ...` | `tree` (`spaceId`), `page` (`pageId`, title/icon change), `comments` (`pageId`), `notification` |
 | `pong` | | |
+
+## MCP connector
+
+Outside `/api`, the server is an [MCP](https://modelcontextprotocol.io) server at `/mcp` and the OAuth 2.1
+authorization server MCP clients sign in through. Paths match without regard to case or a trailing slash; another
+method answers `405` with `Allow`. OAuth answers are JSON with `Cache-Control: no-store`; errors are
+`{ error, error_description }` as RFC 6749 has them, not the API's envelope. Every endpoint but the metadata is rate
+limited per IP (`429`).
+
+| method | path | body / query | returns |
+|---|---|---|---|
+| GET | `/.well-known/oauth-protected-resource`, `/.well-known/oauth-protected-resource/mcp` | | RFC 9728 metadata: `resource` (`APP_URL/mcp`), `authorization_servers`, `scopes_supported` (`doc.read`). |
+| GET | `/.well-known/oauth-authorization-server` | | RFC 8414 metadata: the endpoints below, `code` with PKCE `S256`, the `authorization_code` and `refresh_token` grants, client auth `none`, `client_secret_post` or `client_secret_basic`. |
+| POST | `/oauth/register` | RFC 7591 JSON: `redirect_uris` (1–10), `client_name`, `token_endpoint_auth_method`, `grant_types`, `response_types` | `201` with `client_id` (and `client_secret` for a confidential client). Redirect URIs must be `https`, loopback `http`, or an app's own scheme, or with `MCP_REDIRECT_URIS` set, one it lists (loopback still allowed). A client unused for a day after registering, or for 31 days after it last got tokens, is forgotten. 20/min per IP. |
+| GET | `/oauth/authorize` | the authorization request: `response_type=code`, `client_id`, `redirect_uri`, `state`, `code_challenge` (S256), `scope`, `resource` | The consent page (HTML). A request for an unknown client or a redirect URI it didn't register gets an error page; any other bad request goes back to the redirect URI with `error`, `state` and `iss`. A repeated parameter is refused. |
+| POST | `/oauth/authorize` | the consent form (`application/x-www-form-urlencoded`): the request again, `decision` (`allow` or `deny`), and optionally `email` and `password` | Only from this site (`Sec-Fetch-Site: same-origin`, or a matching `Origin`), otherwise `403`. `deny` goes back with `access_denied`. `allow` with an email and password signs in as `POST /api/auth/login` does (its rate limit too), and goes back with a 5-minute single-use `code`, `state` and `iss`. With the fields empty: while single sign-on is on, `302` to the identity provider for a fresh sign-in made for this access alone, with a 5-minute `__Host-mcp-consent` cookie; otherwise the browser's own password session. A refused sign-in shows the page again (`401`, `429`). |
+| GET | `/api/auth/callback` | | For a sign-in the consent page started: back to the client with a `code`, or with `access_denied`, `temporarily_unavailable` or `server_error`; the browser's own session is left as it was. An error page when the consent has expired. |
+| POST | `/oauth/token` | form: `grant_type=authorization_code` with `code`, `redirect_uri`, `code_verifier`; or `grant_type=refresh_token` with `refresh_token`; and the client's credentials | `{ access_token, token_type: "Bearer", expires_in, refresh_token, scope }`. Access tokens last an hour; refresh tokens rotate, and one used twice ends the access. Access lasts 30 days from the person's consent, however often it is refreshed. `invalid_client` (`401`), `invalid_grant`, `unsupported_grant_type`, `invalid_request`. 60/min per IP. |
+| POST | `/mcp` | one JSON-RPC 2.0 message, `Authorization: Bearer <access token>` | The Streamable HTTP transport with JSON answers only: `initialize`, `ping`, `tools/list`, `tools/call`; a notification answers `202`. No token, or one that isn't valid, answers `401` with `WWW-Authenticate: Bearer resource_metadata=…`. Batches are refused (`400`). 600/min per IP. |
+
+The access a person gives a client is one of their sessions: `GET /api/auth/sessions` lists it, and it ends with
+everything that ends their sessions (revoking it there, signing out other sessions, a password change or reset,
+deactivation, the identity provider ending the sign-in it was made with, or the way they signed in being turned
+off). Through single sign-on it is re-checked with the provider as a browser session is.
+
+The tools only read, as the person, through the same routes the app uses, so they see what the person can:
+`search_pages` (`GET /search`), `list_spaces` (`GET /spaces`), `list_pages` (`GET /spaces/:id/pages`),
+`recent_pages` (`GET /pages/recent`), `read_page` (`GET /pages/:page`, and the page's Markdown export, at most
+100,000 characters) and `list_comments` (`GET /pages/:id/comments`). What a route refuses comes back as a tool
+result with `isError`.
+

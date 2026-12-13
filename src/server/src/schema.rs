@@ -106,6 +106,15 @@ pub fn tables() -> Vec<TableDef> {
         .column(text("auth_sid").nullable())
         .column(text("auth_refresh_token").nullable())
         .column(time("auth_recheck_at").nullable())
+        // On a connector's grant (`mcp::grants`): its client, what the
+        // authorization request asked, and the hashes of its live code or
+        // tokens. A browser session has none of these.
+        .column(uuid("client_id").nullable())
+        .column(ColumnDef::new("connector", Type::Json).nullable())
+        .column(text("code_hash").nullable())
+        .column(text("access_hash").nullable())
+        .column(time("access_expires_at").nullable())
+        .column(text("refresh_hash").nullable())
         .primary_key(["id"])
         .unique("sessions_token_hash_key", ["token_hash"])
         .index(IndexDef::new("sessions_user_idx").on(["user_id"]))
@@ -124,6 +133,31 @@ pub fn tables() -> Vec<TableDef> {
         .unique("user_tokens_token_hash_key", ["token_hash"])
         .index(IndexDef::new("user_tokens_user_idx").on(["user_id", "purpose"]))
         .foreign_key(["user_id"], "users", OnDelete::Cascade);
+
+    // MCP connectors registered through dynamic client registration (`mcp::grants`).
+    let oauth_clients = TableDef::new("oauth_clients")
+        .column(id())
+        .column(text("name"))
+        .column(ColumnDef::new("redirect_uris", Type::list(Type::Text)))
+        // Set for a confidential client, which authenticates at the token endpoint.
+        .column(text("secret_hash").nullable())
+        .column(created_at())
+        // Pushed back each time the client gets tokens; a client unused past it is forgotten.
+        .column(time("expires_at"))
+        .primary_key(["id"])
+        .index(IndexDef::new("oauth_clients_expires_idx").on(["expires_at"]));
+
+    // A connector's consent waiting on the sign-in at the identity provider made for it (`mcp::oauth`).
+    let oauth_consents = TableDef::new("oauth_consents")
+        .column(id())
+        .column(uuid("client_id"))
+        .column(text("secret_hash"))
+        .column(text("login_state"))
+        .column(ColumnDef::new("request", Type::Json))
+        .column(time("expires_at"))
+        .primary_key(["id"])
+        .index(IndexDef::new("oauth_consents_expires_idx").on(["expires_at"]))
+        .foreign_key(["client_id"], "oauth_clients", OnDelete::Cascade);
 
     let groups = TableDef::new("groups")
         .column(id())
@@ -463,6 +497,8 @@ pub fn tables() -> Vec<TableDef> {
         users,
         sessions,
         user_tokens,
+        oauth_clients,
+        oauth_consents,
         groups,
         group_members,
         invitations,

@@ -397,6 +397,11 @@ impl AuthClient {
         })
     }
 
+    /// The provider's sign-in page, as its discovery document names it.
+    pub async fn authorization_endpoint(&self) -> Result<String, AuthError> {
+        Ok(self.inner.discover().await?.authorization_endpoint.clone())
+    }
+
     /// Where to send the browser, and the cookie that carries what was asked
     /// of the sign-in to the callback.
     pub async fn start_login(&self, options: StartLoginOptions) -> Result<StartedLogin, AuthError> {
@@ -1190,6 +1195,15 @@ fn decode_base64url(text: &str) -> Vec<u8> {
     out
 }
 
+/// Where a sign-in under way in this browser returns to, read from its login
+/// cookie without checking anything else: lets the callback tell whose
+/// sign-in failed before [`AuthClient::finish_login`] says why.
+pub fn login_return_to(cookie_header: Option<&str>) -> Option<String> {
+    let raw = read_cookie(cookie_header, LOGIN_COOKIE).filter(|raw| is_base64url(raw))?;
+    let saved = parse_segment(raw).ok()?;
+    saved.get("returnTo").and_then(Value::as_str).filter(|path| is_local_path(path)).map(str::to_string)
+}
+
 /// A base64url segment holding a JSON object. Invalid UTF-8 becomes U+FFFD,
 /// and a byte order mark is kept, which the JSON parser then refuses.
 fn parse_segment(segment: &str) -> Result<Json, AuthError> {
@@ -1354,6 +1368,17 @@ mod tests {
         assert_eq!(read_cookie(None, LOGIN_COOKIE), None);
         assert_eq!(random().len(), 43);
         assert_ne!(random(), random());
+    }
+
+    #[test]
+    fn reads_where_a_sign_in_returns_to() {
+        let cookie = |value: &Value| format!("a=b; {LOGIN_COOKIE}={}", URL_SAFE_NO_PAD.encode(value.to_string()));
+        let saved = serde_json::json!({ "state": "s", "returnTo": "/oauth/authorize/sso" });
+        assert_eq!(login_return_to(Some(&cookie(&saved))).as_deref(), Some("/oauth/authorize/sso"));
+        let elsewhere = serde_json::json!({ "returnTo": "//evil.example" });
+        assert_eq!(login_return_to(Some(&cookie(&elsewhere))), None);
+        assert_eq!(login_return_to(Some(&format!("{LOGIN_COOKIE}=not json"))), None);
+        assert_eq!(login_return_to(None), None);
     }
 
     #[test]

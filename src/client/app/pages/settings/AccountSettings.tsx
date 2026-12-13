@@ -152,15 +152,15 @@ export const AccountSettings = () => {
         </SettingsSection>
       )}
 
-      <SettingsSection title="Sessions" description="Devices currently signed in to your account.">
+      <SettingsSection title="Sessions" description="Devices and connected AI apps signed in to your account.">
         {!sessions && <Spinner />}
         <div className="list">
           {sessions?.map((s) => (
             <div key={s.id} className="list-row">
               <div className="list-main">
-                <div>{describeAgent(s.userAgent)}</div>
+                <div>{s.connector ? `${s.connector} (connected app)` : describeAgent(s.userAgent)}</div>
                 <div className="muted small">
-                  {s.ip ?? "Unknown IP"} · last active {timeAgo(s.lastSeenAt)}
+                  {s.connector ? `Connected ${timeAgo(s.createdAt)}` : (s.ip ?? "Unknown IP")} · last active {timeAgo(s.lastSeenAt)}
                 </div>
               </div>
               {s.current ? (
@@ -173,7 +173,7 @@ export const AccountSettings = () => {
                     setSessions(await api.sessions());
                   }}
                 >
-                  Sign out
+                  {s.connector ? "Disconnect" : "Sign out"}
                 </Button>
               )}
             </div>

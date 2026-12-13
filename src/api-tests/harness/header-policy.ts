@@ -49,8 +49,11 @@ export interface Answer {
  */
 export const TRANSPORT = new Set(["date", "content-length", "transfer-encoding", "connection"]);
 
-/** The cookies the server sets: the session (auth.rs:52) and the sign-in in progress (auth_client.rs:59). */
-type CookieName = "session" | "__Host-login";
+/**
+ * The cookies the server sets: the session (auth.rs:52), the sign-in in progress (auth_client.rs:59), and an
+ * MCP connector's consent waiting on its single sign-on (mcp/oauth.rs, `consent_cookie`).
+ */
+type CookieName = "session" | "__Host-login" | "__Host-mcp-consent";
 
 const NOSNIFF = { "x-content-type-options": "nosniff" };
 const HTTP_DATE = /^(Mon|Tue|Wed|Thu|Fri|Sat|Sun), \d\d (Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) \d{4} \d\d:\d\d:\d\d GMT$/;
@@ -59,6 +62,11 @@ const disposition = (kind: string) => new RegExp(`^${kind}; filename="[\\x20-\\x
 const RANGE = /^bytes (\d+-\d+|\*)\/\d+$/;
 /** The app shell's policy (static_files.rs:22-39); its exact text is pinned in static.test.ts (`APP_CSP`). */
 const APP_CSP = /^default-src 'self'; script-src 'self' https:\/\/\S+; .*; frame-ancestors 'self'$/;
+/**
+ * The MCP connector's consent and error pages (mcp/oauth.rs, `content_security_policy`): no script, and a
+ * form that may lead to this site and the origins of the client's redirect and the provider's sign-in.
+ */
+const CONSENT_CSP = /^default-src 'none'; style-src 'unsafe-inline'; form-action 'self'( \S+)*; frame-ancestors 'none'; base-uri 'none'$/;
 /** Other pages (static_files.rs:42). */
 const FRAME_CSP = "sandbox allow-scripts allow-popups allow-downloads; frame-ancestors 'self'";
 /** Stored files other than PDFs (files.rs:226-228). */
@@ -173,9 +181,40 @@ export const KINDS = {
    * `nosniff`; the login cookie on the way out and back, the session cookie once signed in.
    */
   redirect: {
-    where: "src/server/src/routes/sso.rs:26 (redirect)",
+    where: "src/server/src/routes/sso.rs:26 (redirect), mcp/oauth.rs (redirect)",
     required: { location: /^\S+$/, "cache-control": "no-store" },
-    cookies: ["session", "__Host-login"],
+    cookies: ["session", "__Host-login", "__Host-mcp-consent"],
+  },
+  /**
+   * The MCP connector's JSON answers: OAuth discovery, registration, tokens and errors (mcp/oauth.rs,
+   * `json_answer`), and the JSON-RPC endpoint (mcp/server.rs, `rpc`). Plain `application/json`, as MCP
+   * clients and OAuth libraries expect; `Allow` on a 405, a challenge on a 401.
+   */
+  "mcp-json": {
+    where: "src/server/src/mcp/oauth.rs (json_answer), mcp/server.rs (rpc)",
+    required: { "content-type": "application/json", "cache-control": "no-store", ...NOSNIFF },
+    optional: { allow: /^(POST|GET|GET, POST)$/, "www-authenticate": /^(Bearer|Basic) .+$/ },
+  },
+  /** A JSON-RPC notification taken (mcp/server.rs): no body, no headers of its own. */
+  "mcp-accepted": {
+    where: "src/server/src/mcp/server.rs (answer)",
+    required: {},
+  },
+  /**
+   * The connector's consent page and its error pages (mcp/oauth.rs, `html`), on `/oauth/authorize` and,
+   * for a single sign-on that cannot finish a consent, on `/api/auth/callback`, which clears the cookies of
+   * that sign-in.
+   */
+  "mcp-page": {
+    where: "src/server/src/mcp/oauth.rs (html)",
+    required: {
+      "content-type": "text/html; charset=utf-8",
+      "cache-control": "no-store",
+      ...NOSNIFF,
+      "referrer-policy": "no-referrer",
+      "content-security-policy": CONSENT_CSP,
+    },
+    cookies: ["__Host-login", "__Host-mcp-consent"],
   },
   /** The realtime socket's handshake (realtime/ws.rs:81-85), seen only through `rawRequest`: `connect` cannot see it. */
   upgrade: {
@@ -255,6 +294,21 @@ const staticFile = (path: string) => {
   return { decoded, segments, name: segments.at(-1) ?? "" };
 };
 
+/** The MCP connector's paths, as `is_mcp_path` in mcp/mod.rs matches them: any case, one trailing slash. */
+const MCP_PATHS = new Set([
+  "/.well-known/oauth-protected-resource",
+  "/.well-known/oauth-protected-resource/mcp",
+  "/.well-known/oauth-authorization-server",
+  "/oauth/register",
+  "/oauth/authorize",
+  "/oauth/token",
+  "/mcp",
+]);
+const isMcp = (path: string) => {
+  const lower = path.toLowerCase();
+  return MCP_PATHS.has(lower.length > 1 && lower.endsWith("/") ? lower.slice(0, -1) : lower);
+};
+
 const routeOf = (path: string) => path.slice("/api".length).split("/").filter(Boolean);
 
 /** Which kind of answer this is: decided by what was asked and the status, then held to the kind's headers. */
@@ -265,6 +319,14 @@ export const kindOf = (answer: Answer, headers: Map<string, string>): KindName |
   const get = method === "GET" || method === "HEAD";
   if (answer.status === 101) return "upgrade";
   if (answer.status === 413 && type.startsWith("text/plain")) return "too-large";
+  if (isMcp(path)) {
+    if (answer.status === 302) return "redirect";
+    if (answer.status === 202 && method === "POST") return "mcp-accepted";
+    if (type === "text/html; charset=utf-8") return "mcp-page";
+    if (type === "application/json") return "mcp-json";
+    // A failure the handler did not answer itself goes out as the API's envelope (app.rs, handle_mcp).
+    return type === "application/json;charset=utf-8" && answer.status >= 400 ? "json-error" : null;
+  }
   if (!isApi(path)) {
     if (answer.status === 200 || answer.status === 206) return type === "text/html; charset=utf-8" ? "static-html" : "static-file";
     return [400, 404, 405].includes(answer.status) ? "static-refusal" : null;
@@ -273,6 +335,8 @@ export const kindOf = (answer: Answer, headers: Map<string, string>): KindName |
   if (get && route.length === 3 && route[0] === "files" && [200, 206, 304, 416].includes(answer.status)) return "file";
   if (get && route.length === 2 && route[0] === "images" && [200, 206, 304, 416].includes(answer.status)) return "file";
   if (get && answer.status === 302 && route[0] === "auth" && (route[1] === "login" || route[1] === "callback") && route.length === 2) return "redirect";
+  // A connector's single sign-on that cannot finish its consent (mcp/oauth.rs, `sso_callback`).
+  if (get && route.length === 2 && route[0] === "auth" && route[1] === "callback" && type === "text/html; charset=utf-8") return "mcp-page";
   if (type.startsWith("application/json")) return answer.status >= 400 ? "json-error" : "json";
   if (get && answer.status === 200 && route.length === 3 && route[2] === "export" && (route[0] === "pages" || route[0] === "spaces")) {
     return type === "application/zip" ? "export-zip" : "export-page";
@@ -283,7 +347,7 @@ export const kindOf = (answer: Answer, headers: Map<string, string>): KindName |
 
 const matches = (value: string, rule: Value) => (typeof rule === "string" ? value === rule : rule.test(value));
 
-/** The cookie rules (auth.rs:48-58, auth_client.rs:59-64 and 432, routes/sso.rs:19). */
+/** The cookie rules (auth.rs:48-58, auth_client.rs:59-64 and 432, routes/sso.rs:19, mcp/oauth.rs `consent_cookie`). */
 const cookieProblem = (cookie: string, allowed: readonly string[], appUrl: string | undefined): string | null => {
   const name = cookie.slice(0, Math.max(0, cookie.indexOf("=")));
   if (!allowed.includes(name)) return `sets a cookie this answer does not set: ${cookie}`;
@@ -293,6 +357,11 @@ const cookieProblem = (cookie: string, allowed: readonly string[], appUrl: strin
     const set = new RegExp(`^session=[A-Za-z0-9_-]{43}; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000${secure}$`);
     const cleared = new RegExp(`^session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0${secure}$`);
     return set.test(cookie) || cleared.test(cookie) ? null : `the session cookie has other attributes: ${cookie}`;
+  }
+  if (name === "__Host-mcp-consent") {
+    const held = /^__Host-mcp-consent=consent\.[0-9a-f-]{36}\.[A-Za-z0-9_-]{43}; Path=\/; Secure; HttpOnly; SameSite=Lax; Max-Age=300$/;
+    const cleared = /^__Host-mcp-consent=; Path=\/; Secure; HttpOnly; SameSite=Lax; Max-Age=0$/;
+    return held.test(cookie) || cleared.test(cookie) ? null : `the connector consent cookie has other attributes: ${cookie}`;
   }
   const set = /^__Host-login=[A-Za-z0-9_-]+; Path=\/; Secure; HttpOnly; SameSite=Lax; Max-Age=300$/;
   const cleared = /^__Host-login=; Path=\/; Secure; HttpOnly; SameSite=Lax; Max-Age=0$/;

@@ -105,6 +105,9 @@ pub struct Config {
     pub sso: Option<SsoConfig>,
     /// Password sign-in, setup, invitations and resets: always without SSO, and with it only when `AUTH_LOCAL_LOGIN` is on.
     pub local_login: bool,
+    /// `MCP_REDIRECT_URIS`, comma-separated: when set, the only redirect URIs (besides loopback ones) an MCP
+    /// connector may register (`mcp::config`).
+    pub mcp_redirect_uris: Vec<String>,
 }
 
 impl Config {
@@ -157,6 +160,9 @@ impl Config {
             monitor_events: env("MONITOR_EVENTS_URL").zip(env("MONITOR_EVENTS_TOKEN")).map(|(url, token)| MonitorEvents { url, token }),
             local_login: sso.as_ref().is_none_or(|s| s.local_login),
             sso,
+            mcp_redirect_uris: env("MCP_REDIRECT_URIS")
+                .map(|list| list.split(',').map(str::trim).filter(|uri| !uri.is_empty()).map(str::to_string).collect())
+                .unwrap_or_default(),
         }
     }
 }
