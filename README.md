@@ -186,6 +186,9 @@ where its access goes, and allow or cancel. With single sign-on on, Allow signs 
   30 days, after which the app asks you to allow it again.
 - Any MCP client can register. To allow only known ones, set `MCP_REDIRECT_URIS` to the exact callback URLs they
   use (`.env.example`); clients running on your own machine (loopback addresses) stay allowed.
+- With single sign-on, the consent page's form may lead only to the identity provider's own origin: a provider
+  whose authorization endpoint redirects to another origin (such as one that forwards to an upstream provider)
+  cannot finish a connection.
 
 The endpoints are listed in `docs/api.md`, "MCP connector".
 

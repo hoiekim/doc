@@ -567,12 +567,14 @@ describe("POST /mcp", () => {
   test("read_page cuts a long page at 100,000 characters, however large its export", async () => {
     const client = t.client();
     const c = await connected(client);
-    // Past the 4 MiB the tool reads of a route's answer: 1,500,000 three-byte characters.
-    const long = await createPage(owner, { spaceId: archive.id, title: "Long", content: doc("가".repeat(1_500_000)) });
+    // The tool reads (100,000 + 1) × 4 bytes of a route's answer, about 400 KB: past that, and in four-byte
+    // characters, so a cap that took fewer bytes per character would cut the page short and mid-character.
+    const long = await createPage(owner, { spaceId: archive.id, title: "Long", content: doc("😀".repeat(150_000)) });
     const read = await callTool(client, c.access, "read_page", { pageId: long.id });
     expect(read.isError).toBe(false);
     expect(read.structuredContent.truncated).toBe(true);
     expect([...read.structuredContent.markdown]).toHaveLength(100_000);
+    expect(read.structuredContent.markdown).not.toContain("\uFFFD");
     const exported = await (await owner.raw("GET", `/pages/${long.id}/export?format=markdown`)).text();
     expect(exported.startsWith(read.structuredContent.markdown)).toBe(true);
     expect(read.content).toEqual([
