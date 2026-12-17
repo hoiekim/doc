@@ -51,6 +51,11 @@ impl DbError {
     pub fn violates(&self, constraint: &str) -> bool {
         matches!(self, DbError::Db(e) if e.violates(constraint))
     }
+
+    /// The connection broke or the server is shutting down or temporarily unavailable.
+    pub fn is_transient(&self) -> bool {
+        matches!(self.code(), Some(ErrorCode::Connection | ErrorCode::Unavailable))
+    }
 }
 
 impl fmt::Display for DbError {

@@ -1,6 +1,6 @@
 import net from "node:net";
 import { afterEach, beforeAll, describe, expect, test } from "bun:test";
-import { databaseUrl, startServer, until, type Client, type TestServer } from "./harness";
+import { connect, databaseUrl, startServer, until, type Client, type TestServer } from "./harness";
 import { apiError } from "./harness/errors";
 import { ISO, errorEntry } from "./harness/logs";
 import { startFakeMonitor, type FakeMonitor } from "./harness/monitor";
@@ -451,63 +451,63 @@ describe("the monitor", () => {
   });
 });
 
-describe("GET /health", () => {
-  /**
-   * A TCP proxy in front of the test database that can drop live connections and
-   * refuse new ones while closed, simulating a brief database restart without
-   * stopping the shared test database.
-   */
-  const databaseProxy = async () => {
-    const parsed = new URL(databaseUrl.replace(/^database:\/\//, "http://"));
-    const targetHost = parsed.hostname;
-    const targetPort = Number(parsed.port || 5454);
-    const sockets = new Set<net.Socket>();
-    let open = true;
-    const server = net.createServer((client) => {
-      if (!open) {
-        client.destroy();
-        return;
-      }
-      const upstream = net.createConnection({ host: targetHost, port: targetPort });
-      sockets.add(client);
-      sockets.add(upstream);
-      const drop = () => {
-        sockets.delete(client);
-        sockets.delete(upstream);
-        client.destroy();
-        upstream.destroy();
-      };
-      client.on("error", drop).on("close", drop);
-      upstream.on("error", drop).on("close", drop);
-      client.pipe(upstream);
-      upstream.pipe(client);
-    });
-    await new Promise<void>((resolve, reject) => {
-      server.once("error", reject);
-      server.listen(0, "127.0.0.1", () => resolve());
-    });
-    const { port } = server.address() as net.AddressInfo;
-    parsed.hostname = "127.0.0.1";
-    parsed.port = String(port);
-    const url = parsed.toString().replace(/^http:\/\//, "database://").replace(/\/$/, "");
-    const close = () => {
-      open = false;
-      for (const socket of sockets) socket.destroy();
-      sockets.clear();
+/**
+ * A TCP proxy in front of the test database that can drop live connections and
+ * refuse new ones while closed, simulating a brief database restart without
+ * stopping the shared test database.
+ */
+const databaseProxy = async () => {
+  const parsed = new URL(databaseUrl.replace(/^database:\/\//, "http://"));
+  const targetHost = parsed.hostname;
+  const targetPort = Number(parsed.port || 5454);
+  const sockets = new Set<net.Socket>();
+  let open = true;
+  const server = net.createServer((client) => {
+    if (!open) {
+      client.destroy();
+      return;
+    }
+    const upstream = net.createConnection({ host: targetHost, port: targetPort });
+    sockets.add(client);
+    sockets.add(upstream);
+    const drop = () => {
+      sockets.delete(client);
+      sockets.delete(upstream);
+      client.destroy();
+      upstream.destroy();
     };
-    const reopen = () => {
-      open = true;
-    };
-    stops.push(
-      () =>
-        new Promise<void>((resolve) => {
-          close();
-          server.close(() => resolve());
-        }),
-    );
-    return { url, close, reopen };
+    client.on("error", drop).on("close", drop);
+    upstream.on("error", drop).on("close", drop);
+    client.pipe(upstream);
+    upstream.pipe(client);
+  });
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => resolve());
+  });
+  const { port } = server.address() as net.AddressInfo;
+  parsed.hostname = "127.0.0.1";
+  parsed.port = String(port);
+  const url = parsed.toString().replace(/^http:\/\//, "database://").replace(/\/$/, "");
+  const close = () => {
+    open = false;
+    for (const socket of sockets) socket.destroy();
+    sockets.clear();
   };
+  const reopen = () => {
+    open = true;
+  };
+  stops.push(
+    () =>
+      new Promise<void>((resolve) => {
+        close();
+        server.close(() => resolve());
+      }),
+  );
+  return { url, close, reopen };
+};
 
+describe("GET /health", () => {
   test("answers 503 with a warning and no alarm when the database drops, and recovers once it returns", async () => {
     const proxy = await databaseProxy();
     const events = monitor();
@@ -554,4 +554,61 @@ describe("GET /health", () => {
     expect(recovered.status).toBe(200);
     expect(recovered.body).toEqual({ data: { ok: true } });
   }, 15_000);
+});
+
+describe.skipIf(process.env.API_TEST_SKIP_SLOW === "1")("periodic socket session checks", () => {
+  test("warns without alarming on a single transient database drop and escalates on a second consecutive failure", async () => {
+    const proxy = await databaseProxy();
+    const events = monitor();
+    const hook = webhook();
+    const t = await start({ DATABASE_URL: proxy.url, DISCORD_ALARM_WEBHOOK: hook.url, ...pushingTo(events) });
+    await until(() => t.logEntries().some((entry) => entry.msg === "leading realtime"), 5000, "the server to lead realtime");
+    const startedAt = new Date(t.logEntries().find((entry) => entry.msg === "server started")!.t).getTime();
+    const ws = await connect(sameSessionOn(t, owner));
+    stops.push(async () => ws.ws.close());
+
+    const sessionFailures = () => t.logEntries().filter((entry) => entry.msg === "checking socket sessions failed");
+    const sessionAlarms = () => events.events.filter((event) => event.title === "checking socket sessions failed");
+
+    // First 60 s tick during a brief database drop: logs a warning and pushes no alarm.
+    await Bun.sleep(Math.max(0, startedAt + 58_500 - Date.now()));
+    proxy.close();
+    try {
+      await until(() => sessionFailures().length >= 1, 5000, "the first session check failure");
+    } finally {
+      proxy.reopen();
+    }
+    const first = sessionFailures()[0]!;
+    expect(errorEntry(first)).toEqual({ t: expect.stringMatching(ISO), level: "warn", msg: "checking socket sessions failed" });
+    expect(first.error).toContain("connection to the database lost");
+    await settle();
+    expect(sessionAlarms()).toEqual([]);
+
+    // Keep the socket active past the 120 s idle timeout and confirm it stayed open.
+    ws.send({ t: "ping" });
+    expect(await ws.nextOf("pong")).toEqual({ t: "pong" });
+
+    // Second consecutive 60 s tick failing: escalates to error and pushes an alarm.
+    const firstAt = new Date(first.t).getTime();
+    await Bun.sleep(Math.max(0, firstAt + 58_500 - Date.now()));
+    proxy.close();
+    try {
+      await until(() => sessionFailures().length >= 2, 5000, "the second session check failure");
+    } finally {
+      proxy.reopen();
+    }
+    const second = sessionFailures()[1]!;
+    expect(errorEntry(second)).toEqual({ t: expect.stringMatching(ISO), level: "error", msg: "checking socket sessions failed" });
+    expect(second.error).toContain("connection to the database lost");
+    const alarm = await until(() => sessionAlarms()[0], 3000, "the session check alarm");
+    expect(alarm).toMatchObject({
+      kind: "log.error",
+      severity: "error",
+      threshold: ">0",
+      title: "checking socket sessions failed",
+      key: "checking socket sessions failed",
+      fields: { error: expect.stringContaining("connection to the database lost") },
+    });
+    expect(hook.posts).toEqual([]);
+  }, 150_000);
 });
