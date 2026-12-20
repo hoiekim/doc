@@ -17,8 +17,7 @@
     "test:server": "cargo test -p doc-server",
     "test:api": "bun run build-server && bun test src/api-tests",
     "lint": "bun --bun eslint src",
-    "typecheck": "bun run --bun tsc --noEmit",
-    "db:migrate-from-postgres": "bun scripts/migrate-from-postgres.ts"
+    "typecheck": "bun run --bun tsc --noEmit"
   },
   "dependencies": {},
   "devDependencies": {
