@@ -18,9 +18,9 @@ const idp = startFakeProvider({ issuer: "https://auth.example.test" });
 let t: TestServer;
 
 const userBySub = async (sub: string): Promise<Record<string, any> | undefined> =>
-  selectOne(Query.table("users").filter(col("auth_sub").eq(sub)));
+  selectOne(Query.table("users").whole().filter(col("auth_sub").eq(sub)));
 const userByEmail = async (email: string): Promise<Record<string, any> | undefined> =>
-  selectOne(Query.table("users").filter(col("email").eq(email)));
+  selectOne(Query.table("users").whole().filter(col("email").eq(email)));
 const me = async (client: Client) => (await client.get("/me")).body.data.user;
 const enter = (person: Person, options: SignInOptions = {}) => signIn(t.base, idp, person, options);
 
@@ -55,8 +55,8 @@ describe("on an empty database, with single sign-on the only way in", () => {
   test("a sign-in that is refused for want of an email sets nothing up", async () => {
     expectTurnedAway(await enter({ sub: "usr_early", username: "early", email: null, role: "owner" }), "no_email");
     expect((await t.client().get("/setup")).body).toEqual({ data: { needsSetup: true } });
-    expect(await select(Query.table("users").columns(["id"]))).toHaveLength(0);
-    expect(await select(Query.table("groups").columns(["id"]))).toHaveLength(0);
+    expect(await select(Query.table("users").whole().columns(["id"]))).toHaveLength(0);
+    expect(await select(Query.table("groups").whole().columns(["id"]))).toHaveLength(0);
   });
 
   test("the first person to sign in sets up the workspace, with the provider's role", async () => {
@@ -113,7 +113,7 @@ describe("on an empty database, with single sign-on the only way in", () => {
     expect((await client.get("/groups")).body.data).toEqual([expect.objectContaining({ name: "Everyone", memberCount: 2 })]);
     expect((await client.get("/spaces")).body.data).toEqual([]);
     expect((await aliceClient.get("/me")).body.data.workspace.name).toBe("My workspace");
-    expect(await select(Query.table("spaces").columns(["id"]))).toHaveLength(1);
+    expect(await select(Query.table("spaces").whole().columns(["id"]))).toHaveLength(1);
   });
 
   test.each([
@@ -213,7 +213,7 @@ describe("on an empty database, with single sign-on the only way in", () => {
       expect(await me(client)).toMatchObject({ id, name: "Caroline", role: "admin", email: "caroline@example.com", ssoManagedEmail: true });
       const back = await enter({ ...carol, role: "owner" });
       expect(await me(back.client)).toMatchObject({ id, name: "Carol", role: "owner", email: "carol@example.com" });
-      expect(await select(Query.table("users").filter(col("email").inList(list(["carol@example.com", "caroline@example.com"]))).columns(["id"]))).toHaveLength(1);
+      expect(await select(Query.table("users").whole().filter(col("email").inList(list(["carol@example.com", "caroline@example.com"]))).columns(["id"]))).toHaveLength(1);
     });
 
     test("with nothing changed leaves the account's row as it is", async () => {
@@ -276,9 +276,9 @@ describe("on an empty database, with single sign-on the only way in", () => {
     release();
     const finished = await Promise.all(finishing);
     expect(finished.map((f) => f.location)).toEqual(["/", "/"]);
-    const users = await select(Query.table("users").filter(col("auth_sub").eq("usr_twin")).columns(["id"]));
+    const users = await select(Query.table("users").whole().filter(col("auth_sub").eq("usr_twin")).columns(["id"]));
     expect(users).toHaveLength(1);
-    expect(await select(Query.table("sessions").filter(col("user_id").eq(users[0]!.id)).columns(["id"]))).toHaveLength(2);
+    expect(await select(Query.table("sessions").whole().filter(col("user_id").eq(users[0]!.id)).columns(["id"]))).toHaveLength(2);
     expect((await me(browsers[0]!)).id).toBe((await me(browsers[1]!)).id);
   });
 
@@ -297,7 +297,7 @@ describe("on an empty database, with single sign-on the only way in", () => {
     release();
     const finished = await Promise.all(finishing);
     expect(finished.map((f) => f.location).sort()).toEqual(["/", "/login?sso_error=account_exists"]);
-    expect(await select(Query.table("users").filter(col("email").eq("shared@example.com")).columns(["id"]))).toHaveLength(1);
+    expect(await select(Query.table("users").whole().filter(col("email").eq("shared@example.com")).columns(["id"]))).toHaveLength(1);
   });
 });
 
@@ -324,12 +324,12 @@ describe("two first sign-ins on an empty database at the same moment", () => {
     release();
     expect((await Promise.all(finishing)).map((f) => f.location)).toEqual(["/", "/"]);
 
-    expect(await select(Query.table("workspace").columns(["name"]))).toEqual([{ name: "My workspace" }]);
-    expect(await select(Query.table("groups").columns(["name", "is_default"]))).toEqual([{ name: "Everyone", is_default: true }]);
-    expect(await select(Query.table("spaces").columns(["name", "slug"]))).toEqual([{ name: "General", slug: "general" }]);
-    expect(await select(Query.table("group_members").columns(["user_id"]))).toHaveLength(2);
+    expect(await select(Query.table("workspace").whole().columns(["name"]))).toEqual([{ name: "My workspace" }]);
+    expect(await select(Query.table("groups").whole().columns(["name", "is_default"]))).toEqual([{ name: "Everyone", is_default: true }]);
+    expect(await select(Query.table("spaces").whole().columns(["name", "slug"]))).toEqual([{ name: "General", slug: "general" }]);
+    expect(await select(Query.table("group_members").whole().columns(["user_id"]))).toHaveLength(2);
     // Whoever came first administers General; the roles are the provider's either way.
-    expect(await select(Query.table("space_members").filter(col("role").eq("admin")).columns(["id"]))).toHaveLength(1);
+    expect(await select(Query.table("space_members").whole().filter(col("role").eq("admin")).columns(["id"]))).toHaveLength(1);
     expect((await me(browsers[0]!)).role).toBe("admin");
     expect((await me(browsers[1]!)).role).toBe("member");
   });
@@ -453,7 +453,7 @@ describe("accounts that existed before single sign-on", () => {
     const row = (await userBySub("usr_gina"))!;
     expect(row).toMatchObject({ id: local["gina@example.com"], name: "Gina G", role: "admin", email_from_provider: true });
     expect(row.deactivated_at).not.toBeNull();
-    expect(await select(Query.table("sessions").filter(col("user_id").eq(row.id)).columns(["id"]))).toHaveLength(0);
+    expect(await select(Query.table("sessions").whole().filter(col("user_id").eq(row.id)).columns(["id"]))).toHaveLength(0);
     // Refused again now that it is linked.
     expectTurnedAway(await enter(gina), "deactivated");
     expect((await owner.post("/members/activate", { userId: row.id })).status).toBe(200);

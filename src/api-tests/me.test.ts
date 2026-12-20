@@ -487,7 +487,7 @@ describe("POST /me/avatar", () => {
     expect([...readFileSync(imagePath(t, url))]).toEqual([...bytes]);
     expect(
       await select(
-        Query.table("files")
+        Query.table("files").whole()
           .filter(col("uploader_id").eq(user.id))
           .columns(["purpose", "page_id", "space_id", "uploader_id", "name", "mime", "size", "storage_key"]),
       ),
@@ -534,7 +534,7 @@ describe("POST /me/avatar", () => {
     }
     expect((await client.get("/me")).body.data.user.avatarUrl).toBe(kept);
     expect(imageStored(t, kept)).toBe(true);
-    expect(await select(Query.table("files").filter(col("uploader_id").eq(user.id)).select("n", count()))).toEqual([{ n: 1 }]);
+    expect(await select(Query.table("files").whole().filter(col("uploader_id").eq(user.id)).select("n", count()))).toEqual([{ n: 1 }]);
   });
 
   test("a new avatar replaces the old one, whose file and record are removed", async () => {
@@ -545,7 +545,7 @@ describe("POST /me/avatar", () => {
     expect(second).toMatch(/\.jpg$/);
     expect(imageStored(t, first)).toBe(false);
     expect(imageStored(t, second)).toBe(true);
-    expect(await select(Query.table("files").filter(col("uploader_id").eq(user.id)).columns(["name"]))).toEqual([{ name: second.split("/").pop() }]);
+    expect(await select(Query.table("files").whole().filter(col("uploader_id").eq(user.id)).columns(["name"]))).toEqual([{ name: second.split("/").pop() }]);
     expectError(await t.client().get(first.slice("/api".length)), 404, "not_found", "Image not found");
     expect((await t.client().fetch(second)).status).toBe(200);
   });
@@ -570,7 +570,7 @@ describe("POST /me/avatar/remove", () => {
     expectBody(res, 200, { data: { user: userShape({ id: user.id, avatarUrl: null }) } });
     expectApiHeaders(res.headers);
     expect(imageStored(t, url)).toBe(false);
-    expect(await select(Query.table("files").filter(col("uploader_id").eq(user.id)).columns(["id"]))).toEqual([]);
+    expect(await select(Query.table("files").whole().filter(col("uploader_id").eq(user.id)).columns(["id"]))).toEqual([]);
     expectError(await t.client().get(url.slice("/api".length)), 404, "not_found", "Image not found");
     expectBody(await client.post("/me/avatar/remove"), 200, { data: { user: userShape({ id: user.id, avatarUrl: null }) } });
   });

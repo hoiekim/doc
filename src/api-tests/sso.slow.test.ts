@@ -54,7 +54,7 @@ describe.skipIf(process.env.API_TEST_SKIP_SLOW === "1")("single sign-on, over ti
   const enter = (person: Person) => signIn(t.base, idp, person);
   const refreshesOf = (token: string) => idp.seen("token").filter((request) => request.form.get("refresh_token") === token).length;
   const due = (client: Client, minutesAgo: number) =>
-    t.db.update(Update.table("sessions").filter(col("token_hash").eq(sha256Hex(client.cookie!))).set("auth_recheck_at", now().sub(minutes(minutesAgo))));
+    t.db.update(Update.table("sessions").whole().filter(col("token_hash").eq(sha256Hex(client.cookie!))).set("auth_recheck_at", now().sub(minutes(minutesAgo))));
   const until = async (time: number) => {
     const left = time - Date.now();
     if (left > 0) await Bun.sleep(left);
@@ -83,9 +83,9 @@ describe.skipIf(process.env.API_TEST_SKIP_SLOW === "1")("single sign-on, over ti
     for (const name of ["deleted", "deactivated", "event", "refused", "rechecked", "kept", "password"]) sockets[name] = await connect(clients[name]!);
 
     // As another copy of the server would: in the database only.
-    await t.db.delete(Delete.from("sessions").filter(col("token_hash").eq(sha256Hex(clients.deleted!.cookie!))));
-    await t.db.update(Update.table("users").filter(col("auth_sub").eq("usr_deactivated")).set("deactivated_at", now()));
-    await t.db.delete(Delete.from("sessions").filter(col("token_hash").eq(sha256Hex(clients.password!.cookie!))));
+    await t.db.delete(Delete.from("sessions").whole().filter(col("token_hash").eq(sha256Hex(clients.deleted!.cookie!))));
+    await t.db.update(Update.table("users").whole().filter(col("auth_sub").eq("usr_deactivated")).set("deactivated_at", now()));
+    await t.db.delete(Delete.from("sessions").whole().filter(col("token_hash").eq(sha256Hex(clients.password!.cookie!))));
     // The provider's event reaches the other copy.
     const event = await copy.client().raw("POST", "/auth/events", { body: idp.eventToken({ "user.disabled": { sub: "usr_event" } }) });
     expect(event.status).toBe(202);
@@ -126,7 +126,7 @@ describe.skipIf(process.env.API_TEST_SKIP_SLOW === "1")("single sign-on, over ti
       // The session for the last step, while the provider still answers.
       const session = await signIn(patient.base, slow, { sub: "usr_patient", username: "patient" });
       await patient.db.update(
-        Update.table("sessions").filter(col("token_hash").eq(sha256Hex(session.client.cookie!))).set("auth_recheck_at", now().sub(minutes(1))),
+        Update.table("sessions").whole().filter(col("token_hash").eq(sha256Hex(session.client.cookie!))).set("auth_recheck_at", now().sub(minutes(1))),
       );
       await timed("token", "token", async () => {
         const client = patient.client();

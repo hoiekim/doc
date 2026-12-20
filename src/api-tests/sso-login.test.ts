@@ -384,7 +384,7 @@ describe("with single sign-on on", () => {
 
       // The session: tied to the provider's session and refresh token, to be re-checked in 10 minutes.
       const session = (await sessionRow(t.db, browser))!;
-      const user = (await selectOne(Query.table("users").filter(col("auth_sub").eq("usr_alice"))))!;
+      const user = (await selectOne(Query.table("users").whole().filter(col("auth_sub").eq("usr_alice"))))!;
       expect(session.token_hash).toBe(sha256Hex(browser.cookie!));
       expect(session.user_id).toBe(user.id);
       expect(session.auth_sid).toBe("ses_alice");
@@ -791,8 +791,8 @@ describe("with single sign-on on", () => {
     beforeAll(async () => {
       // The keys are fetched once here, so that every case below is refused on its own account.
       expect((await signIn(t.base, idp, alice)).location).toBe("/");
-      usersBefore = (await selectOne(Query.table("users").select("n", count())))!.n;
-      sessionsBefore = (await selectOne(Query.table("sessions").select("n", count())))!.n;
+      usersBefore = (await selectOne(Query.table("users").whole().select("n", count())))!.n;
+      sessionsBefore = (await selectOne(Query.table("sessions").whole().select("n", count())))!.n;
     });
 
     const expectRejected = async (options: SignInOptions, reason: string) => {
@@ -816,9 +816,9 @@ describe("with single sign-on on", () => {
     });
 
     test("none of the refused sign-ins above left an account or a session", async () => {
-      expect(await select(Query.table("users").select("n", count()))).toEqual([{ n: usersBefore }]);
-      expect(await select(Query.table("sessions").select("n", count()))).toEqual([{ n: sessionsBefore }]);
-      expect(await select(Query.table("users").filter(col("auth_sub").like("usr_new_%")).columns(["auth_sub"]))).toHaveLength(0);
+      expect(await select(Query.table("users").whole().select("n", count()))).toEqual([{ n: usersBefore }]);
+      expect(await select(Query.table("sessions").whole().select("n", count()))).toEqual([{ n: sessionsBefore }]);
+      expect(await select(Query.table("users").whole().filter(col("auth_sub").like("usr_new_%")).columns(["auth_sub"]))).toHaveLength(0);
     });
 
     test.each([
@@ -981,7 +981,7 @@ describe("the provider's keys at first use", () => {
       const attempt = await signInTo(server, { sub: "usr_keyless", username: "keyless" });
       expect(attempt.location).toBe("/login?sso_error=unavailable");
       expect(attempt.setCookies).toEqual([CLEARED_LOGIN_COOKIE]);
-      expect(await select(Query.table("users").filter(col("auth_sub").eq("usr_keyless")).columns(["id"]), server.db)).toHaveLength(0);
+      expect(await select(Query.table("users").whole().filter(col("auth_sub").eq("usr_keyless")).columns(["id"]), server.db)).toHaveLength(0);
     });
   });
 

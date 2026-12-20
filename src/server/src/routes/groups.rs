@@ -21,6 +21,7 @@ fn group_query() -> Query {
     );
     Query::table("groups")
         .alias("g")
+        .whole()
         .columns(["g.id", "g.name", "g.description", "g.is_default"])
         .select("member_count", member_count)
 }

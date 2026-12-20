@@ -228,7 +228,7 @@ describe("POST /spaces", () => {
         .alias("s")
         .key([space.id])
         .columns(["created_by"])
-        .select("added_by", scalar(Query.table("space_members").filter(col("space_id").eq(col("s.id"))).columns(["added_by"]))),
+        .select("added_by", scalar(Query.table("space_members").whole().filter(col("space_id").eq(col("s.id"))).columns(["added_by"]))),
     );
     expect(row).toEqual({ created_by: outsider.id, added_by: outsider.id });
     data(await outsider.client.post(`/spaces/${space.id}/delete`));
@@ -293,7 +293,7 @@ describe("POST /spaces", () => {
     expectError(await owner.post("/spaces", { name: "Other", slug: "taken-slug" }), 409, "slug_taken", "That slug is already in use");
     expectError(await writer.client.post("/spaces", { name: "Other", slug: "TAKEN-SLUG" }), 409, "slug_taken", "That slug is already in use");
     expectError(await owner.post("/spaces", { name: "Other", slug: "general" }), 409, "slug_taken", "That slug is already in use");
-    const { n } = (await selectOne(Query.table("spaces").filter(col("slug").lower().eq("taken-slug")).select("n", count())))!;
+    const { n } = (await selectOne(Query.table("spaces").whole().filter(col("slug").lower().eq("taken-slug")).select("n", count())))!;
     expect(n).toBe(1);
   });
 
@@ -446,8 +446,8 @@ describe("POST /spaces/:id/update", () => {
     expect(data(await owner.get(`/pages/${page.id}/share`))).toEqual({ share: null, inheritedFrom: null });
     expect(data(await owner.get(`/pages/${child.id}/share`))).toEqual({ share: null, inheritedFrom: null });
     const { n } = (await selectOne(
-      Query.table("shares")
-        .filter(col("page_id").inList(listOf(Query.table("pages").filter(col("space_id").eq(space.id)).columns(["id"]))))
+      Query.table("shares").whole()
+        .filter(col("page_id").inList(listOf(Query.table("pages").whole().filter(col("space_id").eq(space.id)).columns(["id"]))))
         .select("n", count()),
     ))!;
     expect(n).toBe(0);
@@ -497,7 +497,7 @@ describe("POST /spaces/:id/icon and /icon/remove", () => {
       const name = iconUrl.slice("/api/images/".length);
       expect(await Bun.file(path.join(t.storageDir, "images", name)).bytes()).toEqual(bytes);
       const row = await selectOne(
-        Query.table("files")
+        Query.table("files").whole()
           .filter(col("name").eq(name))
           .columns(["purpose", "space_id", "page_id", "uploader_id", "name", "mime", "size", "storage_key"]),
       );
@@ -510,7 +510,7 @@ describe("POST /spaces/:id/icon and /icon/remove", () => {
       if (previous) {
         expect(existsSync(path.join(t.storageDir, "images", previous))).toBe(false);
         expect((await t.client().fetch(`/api/images/${previous}`)).status).toBe(404);
-        const { n } = (await selectOne(Query.table("files").filter(col("name").eq(previous)).select("n", count())))!;
+        const { n } = (await selectOne(Query.table("files").whole().filter(col("name").eq(previous)).select("n", count())))!;
         expect(n).toBe(0);
       }
       previous = name;
@@ -522,7 +522,7 @@ describe("POST /spaces/:id/icon and /icon/remove", () => {
     expect(removed.status).toBe(200);
     expect(removed.body).toEqual({ data: { space: { ...space, iconUrl: null, memberCount: 3 } } });
     expect(existsSync(path.join(t.storageDir, "images", previous!))).toBe(false);
-    const { n } = (await selectOne(Query.table("files").filter(col("space_id").eq(space.id)).select("n", count())))!;
+    const { n } = (await selectOne(Query.table("files").whole().filter(col("space_id").eq(space.id)).select("n", count())))!;
     expect(n).toBe(0);
     // Removing when there is none is fine.
     expect(data(await owner.post(`/spaces/${space.id}/icon/remove`)).space.iconUrl).toBeNull();
@@ -542,7 +542,7 @@ describe("POST /spaces/:id/icon and /icon/remove", () => {
     expect([broken.status, await broken.json()]).toEqual([400, { error: { code: "invalid_input", message: "Malformed multipart body" } }]);
     expect(data(await owner.get(`/spaces/${space.id}`)).space.iconUrl).toBeNull();
     expect(readdirSync(t.storageDir).includes("images") ? readdirSync(path.join(t.storageDir, "images")).length : 0).toBe(
-      (await selectOne(Query.table("files").filter(col("purpose").ne("page")).select("n", count())))!.n,
+      (await selectOne(Query.table("files").whole().filter(col("purpose").ne("page")).select("n", count())))!.n,
     );
   });
 
@@ -642,7 +642,7 @@ describe("POST /spaces/:id/members/add", () => {
       ["admin", ownerUser.id],
       ["writer", writer.id],
     ]);
-    const added = await select(Query.table("space_members").filter(col("space_id").eq(space.id)).columns(["added_by"]));
+    const added = await select(Query.table("space_members").whole().filter(col("space_id").eq(space.id)).columns(["added_by"]));
     expect(added.map((r: any) => r.added_by)).toEqual([ownerUser.id, ownerUser.id, ownerUser.id]);
     expect(data(await writer.client.get(`/spaces/${space.id}`)).space).toMatchObject({ role: "writer", memberCount: 3 });
   });
@@ -1012,21 +1012,21 @@ describe("POST /spaces/:id/delete", () => {
     const counts = await selectOne(
       Query.row()
         .select("spaces", scalar(Query.table("spaces").key([space.id]).select("n", count())))
-        .select("pages", scalar(Query.table("pages").filter(col("space_id").eq(space.id)).select("n", count())))
-        .select("members", scalar(Query.table("space_members").filter(col("space_id").eq(space.id)).select("n", count())))
+        .select("pages", scalar(Query.table("pages").whole().filter(col("space_id").eq(space.id)).select("n", count())))
+        .select("members", scalar(Query.table("space_members").whole().filter(col("space_id").eq(space.id)).select("n", count())))
         .select(
           "files",
           scalar(
-            Query.table("files")
+            Query.table("files").whole()
               .filter(col("id").inList([file.id, trashedFile.id]).or(col("name").eq(icon)))
               .select("n", count()),
           ),
         )
-        .select("favorites", scalar(Query.table("favorites").filter(col("user_id").eq(reader.id)).select("n", count())))
-        .select("watchers", scalar(Query.table("watchers").filter(col("user_id").eq(reader.id)).select("n", count())))
-        .select("comments", scalar(Query.table("comments").filter(col("page_id").eq(page.id)).select("n", count())))
-        .select("shares", scalar(Query.table("shares").filter(col("page_id").eq(page.id)).select("n", count())))
-        .select("page_labels", scalar(Query.table("page_labels").filter(col("page_id").eq(page.id)).select("n", count()))),
+        .select("favorites", scalar(Query.table("favorites").whole().filter(col("user_id").eq(reader.id)).select("n", count())))
+        .select("watchers", scalar(Query.table("watchers").whole().filter(col("user_id").eq(reader.id)).select("n", count())))
+        .select("comments", scalar(Query.table("comments").whole().filter(col("page_id").eq(page.id)).select("n", count())))
+        .select("shares", scalar(Query.table("shares").whole().filter(col("page_id").eq(page.id)).select("n", count())))
+        .select("page_labels", scalar(Query.table("page_labels").whole().filter(col("page_id").eq(page.id)).select("n", count()))),
     );
     expect(counts).toEqual({ spaces: 0, pages: 0, members: 0, files: 0, favorites: 2, watchers: 0, comments: 0, shares: 0, page_labels: 0 });
 

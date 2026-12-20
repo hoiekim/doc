@@ -189,7 +189,7 @@ describe("POST /bases", () => {
       deleted_at: null,
       cover: null,
     });
-    expect<unknown>(await select(Query.table("watchers").filter(col("page_id").eq(page.id)).columns(["user_id"]))).toEqual([{ user_id: writerId }]);
+    expect<unknown>(await select(Query.table("watchers").whole().filter(col("page_id").eq(page.id)).columns(["user_id"]))).toEqual([{ user_id: writerId }]);
     // The page API shows it as a page that is a base.
     const fetched = ok(await owner.get(`/pages/${page.id}`)).page;
     expect(fetched).toMatchObject({ id: page.id, isBase: true, title: "Stored", docVersion: 0 });
@@ -326,7 +326,7 @@ describe("POST /bases", () => {
       }
       // Nothing was created by the refused requests.
       const { count: n } = (await selectOne(
-        Query.table("pages")
+        Query.table("pages").whole()
           .filter(col("space_id").eq(space).and(col("parent_id").inList([elsewhere.id, trashed.id])))
           .select("count", count()),
       ))!;
@@ -450,7 +450,7 @@ describe("POST /pages/:id/convert-to-base", () => {
     expectError(await owner.post(`/pages/${base.id}/convert-to-base`, {}), 409, "already_base", "This page already has base data");
     const row = (await selectOne(Query.table("pages").key([base.id]).columns(["is_base"])))!;
     expect(row.is_base).toBe(false);
-    const { count: n } = (await selectOne(Query.table("base_properties").filter(col("page_id").eq(base.id)).select("count", count())))!;
+    const { count: n } = (await selectOne(Query.table("base_properties").whole().filter(col("page_id").eq(base.id)).select("count", count())))!;
     expect(n).toBe(3);
   });
 
@@ -648,9 +648,9 @@ describe("access to the endpoints of a base", () => {
 
   /** What the database holds for a base, to prove a refused request changed nothing. */
   const snapshot = async (baseId: string) => ({
-    properties: await select(Query.table("base_properties").filter(col("page_id").eq(baseId)).orderBy(col("id")).columns(["id", "name", "type", "options", "position", "updated_at"])),
-    rows: await select(Query.table("base_rows").filter(col("page_id").eq(baseId)).orderBy(col("id")).columns(["id", "cells", "position", "updated_at"])),
-    views: await select(Query.table("base_views").filter(col("page_id").eq(baseId)).orderBy(col("id")).columns(["id", "name", "type", "config", "position", "updated_at"])),
+    properties: await select(Query.table("base_properties").whole().filter(col("page_id").eq(baseId)).orderBy(col("id")).columns(["id", "name", "type", "options", "position", "updated_at"])),
+    rows: await select(Query.table("base_rows").whole().filter(col("page_id").eq(baseId)).orderBy(col("id")).columns(["id", "cells", "position", "updated_at"])),
+    views: await select(Query.table("base_views").whole().filter(col("page_id").eq(baseId)).orderBy(col("id")).columns(["id", "name", "type", "config", "position", "updated_at"])),
   });
 
   test("every endpoint needs a session", async () => {

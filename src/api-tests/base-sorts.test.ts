@@ -164,7 +164,7 @@ describe("sorting choices", () => {
     // Only a direct write can leave such options and such a cell behind.
     await t.db.update(Update.table("base_properties").key([tb.base.id, tb.ids.S!]).set("options", { choices, choiceOrder: ["gone", "mm"] }));
     await t.db.update(
-      Update.table("base_rows")
+      Update.table("base_rows").whole()
         .filter(col("page_id").eq(tb.base.id).and(col("cells").jsonText([tb.title]).eq("odd")))
         .set("cells", col("cells").jsonMerge({ [tb.ids.S!]: "gone" })),
     );

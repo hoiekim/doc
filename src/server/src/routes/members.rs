@@ -34,7 +34,7 @@ async fn list(ctx: &mut Ctx) -> Result<Reply> {
     let q = query.optional_string("query", min_max(0, 100))?.unwrap_or_default().to_lowercase();
     let limit = query.integer("limit", 1, 500)?.unwrap_or(50);
     let offset = query.integer("offset", 0, 1_000_000)?.unwrap_or(0);
-    let mut users_query = Query::table("users").alias("u");
+    let mut users_query = Query::table("users").alias("u").whole();
     if !q.is_empty() {
         let like = db::text(&format!("%{}%", like_escape(&q)));
         users_query = users_query.filter(col("u.name").lower().like(like.clone()).or(col("u.email").lower().like(like)));
@@ -79,7 +79,7 @@ async fn role(ctx: &mut Ctx) -> Result<Reply> {
     let updated = begin(async |tx| -> Result<UserRow> {
         if target.role == "owner" && role != "owner" {
             let owners = tx
-                .first(Query::table("users").filter(col("role").eq("owner").and(col("deactivated_at").is_null())).select("owners", count()))
+                .first(Query::table("users").whole().filter(col("role").eq("owner").and(col("deactivated_at").is_null())).select("owners", count()))
                 .await?
                 .map_or(0, |row| row.i64("owners"));
             if owners <= 1 {
@@ -124,7 +124,7 @@ async fn delete(ctx: &mut Ctx) -> Result<Reply> {
     let target = target_user(ctx.user(), &user_id, false).await?;
     if target.role == "owner" {
         let owners = db()
-            .first(Query::table("users").filter(col("role").eq("owner")).select("owners", count()))
+            .first(Query::table("users").whole().filter(col("role").eq("owner")).select("owners", count()))
             .await?
             .map_or(0, |row| row.i64("owners"));
         if owners <= 1 {

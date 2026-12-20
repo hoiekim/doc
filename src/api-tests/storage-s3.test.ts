@@ -89,7 +89,7 @@ const newPage = async (title: string, extra: Record<string, unknown> = {}) => {
 
 const storageKey = async (fileId: string): Promise<string> => (await selectOne(Query.table("files").key([fileId]).columns(["storage_key"])))!.storage_key;
 
-const fileRows = async () => (await selectOne(Query.table("files").select("n", count())))!.n as number;
+const fileRows = async () => (await selectOne(Query.table("files").whole().select("n", count())))!.n as number;
 
 const onSmall = (client: Client) => {
   const copy = small.client();
@@ -424,7 +424,7 @@ describe("deleting", () => {
     expect(s3.objects.has(`files/${a.id}/a.txt`)).toBe(false);
     expect(s3.objects.has(`files/${b.id}/b.bin`)).toBe(false);
     expect(s3.objects.has(`files/${other.id}/survivor.txt`)).toBe(true);
-    const { n } = (await selectOne(Query.table("files").filter(col("id").inList([a.id, b.id])).select("n", count())))!;
+    const { n } = (await selectOne(Query.table("files").whole().filter(col("id").inList([a.id, b.id])).select("n", count())))!;
     expect(n).toBe(0);
   }, 30_000);
 
@@ -467,7 +467,7 @@ describe("duplicating a page with files", () => {
       };
       const source = await newPage("Original document", { content });
       // The files belong to the page that is duplicated.
-      await t.db.update(Update.table("files").filter(col("id").inList([smallFile.id, largeFile.id])).set("page_id", source.id));
+      await t.db.update(Update.table("files").whole().filter(col("id").inList([smallFile.id, largeFile.id])).set("page_id", source.id));
 
       const keysBefore = s3.keys();
       const res = await owner.post(`/pages/${source.id}/duplicate`, {});
@@ -488,7 +488,7 @@ describe("duplicating a page with files", () => {
       expect(s3.pendingUploads()).toEqual([]);
 
       const rows = await select(
-        Query.table("files")
+        Query.table("files").whole()
           .filter(col("page_id").eq(copy.id))
           .orderBy(col("name"))
           .columns(["id", "page_id", "name", "mime", "size", "storage_key"]),
@@ -515,7 +515,7 @@ describe("duplicating a page with files", () => {
     expect((await post(owner, { pageId: page.id, replaceId: file.id }, "two", "text/plain")).status).toBe(200);
     const res = await owner.post(`/pages/${page.id}/duplicate`, {});
     expect(res.status).toBe(200);
-    const row = (await selectOne(Query.table("files").filter(col("page_id").eq(res.body.data.page.id)).columns(["id", "storage_key"])))!;
+    const row = (await selectOne(Query.table("files").whole().filter(col("page_id").eq(res.body.data.page.id)).columns(["id", "storage_key"])))!;
     expect(row.storage_key).toBe(`files/${row.id}/replaced.txt`);
     expect(new TextDecoder().decode(s3.read(row.storage_key)!)).toBe("two");
   });
@@ -593,7 +593,7 @@ describe("exporting with files", () => {
         ],
       };
       const exported = await newPage("Export me", { content });
-      await t.db.update(Update.table("files").filter(col("id").inList([smallFile.id, largeFile.id, lostFile.id])).set("page_id", exported.id));
+      await t.db.update(Update.table("files").whole().filter(col("id").inList([smallFile.id, largeFile.id, lostFile.id])).set("page_id", exported.id));
       s3.objects.delete(`files/${lostFile.id}/lost.png`);
 
       const res = await owner.raw("GET", `/pages/${exported.id}/export?files=1`);
@@ -725,7 +725,7 @@ describe("when the store cannot be reached", () => {
   test("duplicating a page with files fails with 500 and makes no page", async () => {
     const res = await client.post(`/pages/${page.id}/duplicate`, {});
     expect([res.status, res.body]).toEqual([500, INTERNAL]);
-    const { n } = (await selectOne(Query.table("pages").filter(col("title").eq("Copy of Offline")).select("n", count())))!;
+    const { n } = (await selectOne(Query.table("pages").whole().filter(col("title").eq("Copy of Offline")).select("n", count())))!;
     expect(n).toBe(0);
     // A page without files does not need the store.
     const plain = await newPage("Offline without files");

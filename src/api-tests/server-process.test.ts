@@ -284,7 +284,7 @@ describe("configuration", () => {
       const client = server.client({ ip: "203.0.113.7" });
       const login = await client.post("/auth/login", { email: "owner@example.com", password: "owner-password" });
       expect(login.status).toBe(200);
-      const row = await selectOne(Query.table("sessions").orderBy(col("created_at").desc()).columns(["ip"]), server.db);
+      const row = await selectOne(Query.table("sessions").whole().orderBy(col("created_at").desc()).columns(["ip"]), server.db);
       return row!.ip as string;
     };
     // Not trusted: the address is the one the connection came from, this machine's.

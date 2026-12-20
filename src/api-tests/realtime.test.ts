@@ -161,7 +161,7 @@ describe("opening the socket", () => {
 
     const expired = await t.addMember(owner, "expired@example.com");
     await (await open(expired.client)).close();
-    await t.db.update(Update.table("sessions").filter(col("user_id").eq(expired.user.id)).set("expires_at", now().sub(seconds(1))));
+    await t.db.update(Update.table("sessions").whole().filter(col("user_id").eq(expired.user.id)).set("expires_at", now().sub(seconds(1))));
     expect((await expired.client.raw("GET", "/ws", { headers: handshake() })).status).toBe(401);
     await expect(connect(expired.client)).rejects.toThrow();
 

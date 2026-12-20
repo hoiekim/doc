@@ -280,7 +280,7 @@ pub async fn revoke_user_sessions(user_id: &str, except_session_id: Option<&str>
 
 pub async fn purge_expired_sessions() -> Result<()> {
     db().delete(Delete::from("sessions").index("sessions_expires_idx", KeyRange::new(Bound::Unbounded, Bound::excluded([now()])))).await?;
-    db().delete(Delete::from("user_tokens").filter(col("expires_at").lt(now()))).await?;
+    db().delete(Delete::from("user_tokens").index("user_tokens_expires_idx", KeyRange::new(Bound::Unbounded, Bound::excluded([now()])))).await?;
     // Every grant of a client ends before the client is forgotten (`mcp::grants`).
     db().delete(Delete::from("oauth_consents").index("oauth_consents_expires_idx", KeyRange::new(Bound::Unbounded, Bound::excluded([now()])))).await?;
     db().delete(Delete::from("oauth_clients").index("oauth_clients_expires_idx", KeyRange::new(Bound::Unbounded, Bound::excluded([now()])))).await?;

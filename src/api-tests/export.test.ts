@@ -890,7 +890,7 @@ describe("bases in an export", () => {
 
   test("an untitled base is `Untitled base` in the document and `Untitled` as a file", async () => {
     const base = await newBase(null);
-    await t.db.delete(Delete.from("base_rows").filter(col("page_id").eq(base.id)));
+    await t.db.delete(Delete.from("base_rows").whole().filter(col("page_id").eq(base.id)));
     const markdown = await download(`/pages/${base.id}/export`);
     expect(markdown.text).toBe("# Untitled base\n\n| Title | Text 1 | Text 2 |\n| --- | --- | --- |\n");
     expect(markdown.headers.get("content-disposition")).toBe("attachment; filename=\"Untitled.md\"; filename*=UTF-8''Untitled.md");
@@ -901,7 +901,7 @@ describe("bases in an export", () => {
   test("cells are escaped for a Markdown table: pipes, backslashes and line breaks", async () => {
     const base = await newBase("Escapes");
     const [title, first, second] = base.properties as [Property, Property, Property];
-    await t.db.delete(Delete.from("base_rows").filter(col("page_id").eq(base.id)));
+    await t.db.delete(Delete.from("base_rows").whole().filter(col("page_id").eq(base.id)));
     expect((await owner.post(`/bases/${base.id}/properties/${first.id}/update`, { name: "A | B" })).status).toBe(200);
     expect((await owner.post(`/bases/${base.id}/rows`, { cells: { [title.id]: "a | b || c", [first.id]: "back\\slash \\| both", [second.id]: "line one\nline two\r\nline three" } })).status).toBe(200);
     expect((await download(`/pages/${base.id}/export`)).text).toBe(
@@ -915,7 +915,7 @@ describe("bases in an export", () => {
   test("every type of property is written as text", async () => {
     const base = await newBase("Every type");
     const [title, first, second] = base.properties as [Property, Property, Property];
-    await t.db.delete(Delete.from("base_rows").filter(col("page_id").eq(base.id)));
+    await t.db.delete(Delete.from("base_rows").whole().filter(col("page_id").eq(base.id)));
     const member = await t.addMember(owner, "export-person@example.com");
     const related = await newPage("Related page");
     const untitledPage = await newPage(null);
@@ -1007,7 +1007,7 @@ describe("limits and configuration of exports", () => {
   test("a base is exported with at most 10,000 rows", async () => {
     const created = await owner.post("/bases", { spaceId, title: "Huge base" });
     const base = created.body.data.page as PageRef;
-    await t.db.delete(Delete.from("base_rows").filter(col("page_id").eq(base.id)));
+    await t.db.delete(Delete.from("base_rows").whole().filter(col("page_id").eq(base.id)));
     await t.db.exclusive(async (tx) => {
       for (let start = 1; start <= 10001; start += 1000) {
         let ins = Insert.into("base_rows").columns(["page_id", "cells", "position"]);

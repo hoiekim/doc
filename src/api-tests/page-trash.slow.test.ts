@@ -46,7 +46,7 @@ describe.skipIf(process.env.API_TEST_SKIP_SLOW === "1")("trash retention", () =>
       const liveOld = await createPage(owner, { spaceId: space.id, title: "Old but never trashed" });
       await first.db.update(Update.table("pages").key([liveOld.id]).set("created_at", now().sub(days(400))).set("updated_at", now().sub(days(400))));
       const remaining = async () =>
-        (await select(Query.table("pages").filter(col("space_id").eq(space.id)).orderBy(col("title")).columns(["title"]), first.db)).map((r) => r.title);
+        (await select(Query.table("pages").whole().filter(col("space_id").eq(space.id)).orderBy(col("title")).columns(["title"]), first.db)).map((r) => r.title);
       const onDisk = (file: any) => existsSync(path.join(first.storageDir, "files", file.id, file.name));
       expect(await remaining()).toHaveLength(8);
 

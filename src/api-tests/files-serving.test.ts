@@ -147,7 +147,7 @@ describe("GET /files/:id/:name: the answer", () => {
   test("an avatar or icon is not served here", async () => {
     const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0]);
     expect((await owner.upload("/me/avatar", { file: new File([png], "me.png", { type: "image/png" }) })).status).toBe(200);
-    const row = (await selectOne(Query.table("files").filter(col("purpose").eq("avatar")).orderBy(col("created_at").desc()).columns(["id", "name"])))!;
+    const row = (await selectOne(Query.table("files").whole().filter(col("purpose").eq("avatar")).orderBy(col("created_at").desc()).columns(["id", "name"])))!;
     const res = await owner.get(`/files/${row.id}/${row.name}`);
     expect([res.status, res.body]).toEqual([404, FILE_NOT_FOUND]);
   });

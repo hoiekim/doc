@@ -109,7 +109,7 @@ describe("POST /pages/:id/labels", () => {
   test("names that come to the same label are one label; names that come to nothing are dropped", async () => {
     const page = await newPage("Merged");
     expect(names(await addLabels(owner, page.id, ["Dup", "dup", "  DUP  ", "d u p", "D  U\tP", "-", "---", "- -"]))).toEqual(["d-u-p", "dup"]);
-    const { n } = (await selectOne(Query.table("labels").filter(col("name").inList(["dup", "d-u-p", ""])).select("n", count())))!;
+    const { n } = (await selectOne(Query.table("labels").whole().filter(col("name").inList(["dup", "d-u-p", ""])).select("n", count())))!;
     expect(n).toBe(2);
     expectInvalid(await addLabels(owner, page.id, ["-", " -- "]), "names is required");
   });
@@ -120,7 +120,7 @@ describe("POST /pages/:id/labels", () => {
     const first = data(await addLabels(owner, a.id, ["Shared Label"]));
     const second = data(await addLabels(writer.client, b.id, ["shared-label", "only-b"]));
     expect(second.find((l: any) => l.name === "shared-label")).toEqual(first[0]);
-    const { n } = (await selectOne(Query.table("labels").filter(col("name").eq("shared-label")).select("n", count())))!;
+    const { n } = (await selectOne(Query.table("labels").whole().filter(col("name").eq("shared-label")).select("n", count())))!;
     expect(n).toBe(1);
   });
 

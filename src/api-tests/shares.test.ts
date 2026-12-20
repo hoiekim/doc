@@ -101,7 +101,7 @@ describe("POST /pages/:id/share: creating a share", () => {
     expect(res.headers.get("cache-control")).toBe("no-store");
 
     const row = (await selectOne(
-      Query.table("shares")
+      Query.table("shares").whole()
         .filter(col("page_id").eq(page.id))
         .columns(["id", "key", "page_id", "include_children", "search_indexing", "created_by", "created_at", "updated_at"]),
     ))!;
@@ -178,9 +178,9 @@ describe("POST /pages/:id/share: updating a share", () => {
     expect(await flags({ includeChildren: true, searchIndexing: true })).toEqual([true, true]);
     expect(await flags({ includeChildren: false, searchIndexing: false })).toEqual([false, false]);
 
-    const { n } = (await selectOne(Query.table("shares").filter(col("page_id").eq(page.id)).select("n", count())))!;
+    const { n } = (await selectOne(Query.table("shares").whole().filter(col("page_id").eq(page.id)).select("n", count())))!;
     expect(n).toBe(1);
-    const row = (await selectOne(Query.table("shares").filter(col("page_id").eq(page.id)).columns(["created_at", "updated_at", "created_by"])))!;
+    const row = (await selectOne(Query.table("shares").whole().filter(col("page_id").eq(page.id)).columns(["created_at", "updated_at", "created_by"])))!;
     expect(row.updated_at.getTime()).toBeGreaterThan(row.created_at.getTime());
   });
 
@@ -190,7 +190,7 @@ describe("POST /pages/:id/share: updating a share", () => {
     const res = await writer.post(`/pages/${page.id}/share`, { includeChildren: true });
     expect(res.status).toBe(200);
     expect(res.body.data.share).toEqual({ ...created, includeChildren: true });
-    const row = (await selectOne(Query.table("shares").filter(col("page_id").eq(page.id)).columns(["created_by"])))!;
+    const row = (await selectOne(Query.table("shares").whole().filter(col("page_id").eq(page.id)).columns(["created_by"])))!;
     expect(row.created_by).toBe(ownerId);
   });
 
@@ -346,7 +346,7 @@ describe("the share URL", () => {
     const created = await owner.post(`/pages/${page.id}/share`, {});
     expect([created.status, created.body]).toEqual([500, internal]);
     // The share was made all the same, and every answer that describes it fails too.
-    const row = (await selectOne(Query.table("shares").filter(col("page_id").eq(page.id)).columns(["key"])))!;
+    const row = (await selectOne(Query.table("shares").whole().filter(col("page_id").eq(page.id)).columns(["key"])))!;
     expect(row.key).toMatch(KEY);
     const state = await owner.get(`/pages/${page.id}/share`);
     expect([state.status, state.body]).toEqual([500, internal]);
@@ -450,7 +450,7 @@ describe("POST /pages/:id/share/delete", () => {
     expect(res.status).toBe(200);
     expect(res.body).toEqual({ data: {} });
     expect((await owner.get(`/pages/${page.id}/share`)).body).toEqual({ data: { share: null, inheritedFrom: null } });
-    const { n } = (await selectOne(Query.table("shares").filter(col("key").eq(key)).select("n", count())))!;
+    const { n } = (await selectOne(Query.table("shares").whole().filter(col("key").eq(key)).select("n", count())))!;
     expect(n).toBe(0);
     expect((await owner.post(`/pages/${page.id}/share/delete`)).body).toEqual({ data: {} });
     const never = await newPage("Never shared");
@@ -533,7 +533,7 @@ describe("who may see and manage a share", () => {
     const created = await writer.post(`/pages/${own.id}/share`, {});
     expect(created.status).toBe(200);
     const writerId = (await writer.get("/me")).body.data.user.id;
-    const row = (await selectOne(Query.table("shares").filter(col("page_id").eq(own.id)).columns(["created_by"])))!;
+    const row = (await selectOne(Query.table("shares").whole().filter(col("page_id").eq(own.id)).columns(["created_by"])))!;
     expect(row.created_by).toBe(writerId);
     expect((await writer.post(`/pages/${own.id}/share`, { searchIndexing: true })).body.data.share.searchIndexing).toBe(true);
     expect((await writer.post(`/pages/${own.id}/share/delete`)).body).toEqual({ data: {} });
@@ -567,7 +567,7 @@ describe("shares and the trash", () => {
     const childKey = (await owner.post(`/pages/${child.id}/share`, {})).body.data.share.key as string;
     const siblingShare = (await owner.post(`/pages/${sibling.id}/share`, {})).body.data.share;
     expect((await owner.post(`/pages/${root.id}/delete`)).status).toBe(200);
-    const { n } = (await selectOne(Query.table("shares").filter(col("key").inList([rootKey, childKey])).select("n", count())))!;
+    const { n } = (await selectOne(Query.table("shares").whole().filter(col("key").inList([rootKey, childKey])).select("n", count())))!;
     expect(n).toBe(0);
 
     // A reader may still ask about the trashed page: nothing is shared.
@@ -605,7 +605,7 @@ describe("shares and the trash", () => {
     expect((await owner.get(`/spaces/${spaceId}/shares`)).body.data.map((s: { key: string }) => s.key)).not.toContain("trashedkey");
     const deleted = await owner.post(`/pages/${page.id}/share/delete`);
     expect([deleted.status, deleted.body]).toEqual([200, { data: {} }]);
-    const { n } = (await selectOne(Query.table("shares").filter(col("key").eq("trashedkey")).select("n", count())))!;
+    const { n } = (await selectOne(Query.table("shares").whole().filter(col("key").eq("trashedkey")).select("n", count())))!;
     expect(n).toBe(0);
     // A reader still may not.
     const asReader = await reader.post(`/pages/${page.id}/share/delete`);
@@ -618,7 +618,7 @@ describe("shares and the trash", () => {
     // Arranged: trashing would already have removed the share.
     await t.db.update(Update.table("pages").key([page.id]).set("deleted_at", now()));
     expect((await owner.post(`/pages/${page.id}/delete-permanently`)).status).toBe(200);
-    const { n } = (await selectOne(Query.table("shares").filter(col("key").eq(key)).select("n", count())))!;
+    const { n } = (await selectOne(Query.table("shares").whole().filter(col("key").eq(key)).select("n", count())))!;
     expect(n).toBe(0);
   });
 
@@ -697,7 +697,7 @@ describe("sharing disabled for a space", () => {
     expect(updated.body.data.space.settings).toEqual({ sharingDisabled: true });
     const { n } = (await selectOne(
       Query.table("shares")
-        .alias("sh")
+        .alias("sh").whole()
         .join(Query.table("pages").alias("p").key([col("sh.page_id")]).filter(col("p.space_id").eq(space)))
         .select("n", count()),
     ))!;
@@ -751,7 +751,7 @@ describe("sharing disabled for a space", () => {
     expect((await owner.post(`/pages/${root.id}/move-to-space`, { spaceId: closed })).status).toBe(200);
     expect((await owner.get(`/pages/${root.id}/share`)).body).toEqual({ data: { share: null, inheritedFrom: null } });
     expect((await owner.get(`/pages/${child.id}/share`)).body).toEqual({ data: { share: null, inheritedFrom: null } });
-    const { n } = (await selectOne(Query.table("shares").filter(col("key").inList([rootShare.key, childShare.key])).select("n", count())))!;
+    const { n } = (await selectOne(Query.table("shares").whole().filter(col("key").inList([rootShare.key, childShare.key])).select("n", count())))!;
     expect(n).toBe(0);
   });
 });

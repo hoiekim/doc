@@ -221,7 +221,7 @@ export interface LeaseRow {
 /** The lease row(s) of the copy that leads realtime. */
 export const leaseRows = async (db: DbClient): Promise<LeaseRow[]> => {
   const rows = await select(
-    Query.table("realtime_leader")
+    Query.table("realtime_leader").whole()
       .columns(["id", "holder", "expires_at"])
       .select("remaining_us", col("expires_at").sub(now())),
     db,

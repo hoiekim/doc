@@ -71,7 +71,7 @@ const editAfterBothLeave = () => leaveEdited(t, owner, spaceId);
 
 const versionsOf = (pageId: string) =>
   select(
-    Query.table("page_versions")
+    Query.table("page_versions").whole()
       .filter(col("page_id").eq(pageId))
       .orderBy(col("created_at"))
       .orderBy(col("id"))
@@ -81,7 +81,7 @@ const versionsOf = (pageId: string) =>
 
 const notificationsOf = (pageId: string) =>
   select(
-    Query.table("notifications")
+    Query.table("notifications").whole()
       .filter(col("page_id").eq(pageId))
       .orderBy(col("created_at"))
       .orderBy(col("kind"))
@@ -95,7 +95,7 @@ const untilNotified = (pageId: string, userId: string, kind: string, expected = 
   until(
     async () => {
       const row = await selectOne(
-        Query.table("notifications")
+        Query.table("notifications").whole()
           .filter(col("page_id").eq(pageId).and(col("user_id").eq(userId)).and(col("kind").eq(kind)))
           .select("n", count()),
         t.db,
@@ -108,7 +108,7 @@ const untilNotified = (pageId: string, userId: string, kind: string, expected = 
 
 const watchersOf = async (pageId: string): Promise<string[]> =>
   (
-    await select(Query.table("watchers").filter(col("page_id").eq(pageId)).orderBy(col("user_id")).columns(["user_id"]), t.db)
+    await select(Query.table("watchers").whole().filter(col("page_id").eq(pageId)).orderBy(col("user_id")).columns(["user_id"]), t.db)
   ).map((r) => r.user_id as string);
 
 const mailsAbout = (title: string) => t.outbox.filter((m) => m.subject.includes(title));
@@ -301,7 +301,7 @@ describe("what a save stores", () => {
     const source = await page();
     const linksOf = async () =>
       (
-        await select(Query.table("page_links").filter(col("source_id").eq(source.id)).orderBy(col("target_id")).columns(["target_id"]), t.db)
+        await select(Query.table("page_links").whole().filter(col("source_id").eq(source.id)).orderBy(col("target_id")).columns(["target_id"]), t.db)
       ).map((r) => r.target_id as string);
     const link = (href: string) => ({ type: "link", attrs: { href } });
     const pageMention = (attrs: Record<string, unknown>) => ({ n: { type: "mention", attrs: { entityType: "page", ...attrs } } });
@@ -345,7 +345,7 @@ describe("what a save stores", () => {
     const target = await page();
     const blocksOf = () =>
       select(
-        Query.table("synced_blocks").filter(col("page_id").eq(target.id)).orderBy(col("block_id")).columns(["block_id", "content", "updated_at"]),
+        Query.table("synced_blocks").whole().filter(col("page_id").eq(target.id)).orderBy(col("block_id")).columns(["block_id", "content", "updated_at"]),
         t.db,
       );
     const source = (id: unknown, value: string) => [{ o: "transclusionSource", a: { id } }, { o: "paragraph" }, { t: value }, { c: 1 }, { c: 1 }];
@@ -395,7 +395,7 @@ describe("what a save stores", () => {
 });
 
 describe("version snapshots", () => {
-  const backdate = (pageId: string, age: Expr) => t.db.update(Update.table("page_versions").filter(col("page_id").eq(pageId)).set("created_at", now().sub(age)));
+  const backdate = (pageId: string, age: Expr) => t.db.update(Update.table("page_versions").whole().filter(col("page_id").eq(pageId)).set("created_at", now().sub(age)));
 
   test("the first save of a page snapshots it; further saves within a minute do not", async () => {
     const target = await page(doc("hello"), { title: "Snapshots", icon: "📸" });
@@ -578,7 +578,7 @@ describe("watching and notifications after a save", () => {
     const countFor = async (userId: string) =>
       (
         await selectOne(
-          Query.table("notifications")
+          Query.table("notifications").whole()
             .filter(col("page_id").eq(target.id).and(col("user_id").eq(userId)))
             .select("n", count()),
           t.db,
@@ -586,7 +586,7 @@ describe("watching and notifications after a save", () => {
       )!.n as number;
     const age = (userId: string, span: Expr) =>
       t.db.update(
-        Update.table("notifications")
+        Update.table("notifications").whole()
           .filter(col("page_id").eq(target.id).and(col("user_id").eq(userId)))
           .set("created_at", now().sub(span)),
       );
@@ -694,7 +694,7 @@ describe("watching and notifications after a save", () => {
     const countKind = async (kind: string) =>
       (
         await selectOne(
-          Query.table("notifications")
+          Query.table("notifications").whole()
             .filter(col("page_id").eq(target.id).and(col("user_id").eq(readerId)).and(col("kind").eq(kind)))
             .select("n", count()),
           t.db,
@@ -793,7 +793,7 @@ describe("watching and notifications after a save", () => {
   test("a failure after the save is stored does not make the next save a conflict", async () => {
     const target = await page();
     // Adding the editor as a watcher is the first thing after the save itself.
-    const saved = await select(Query.table("watchers"), t.db);
+    const saved = await select(Query.table("watchers").whole(), t.db);
     await t.db.dropTable("watchers");
     try {
       await edit(owner, target, 0, [insertText(6, "!")]);

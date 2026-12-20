@@ -48,7 +48,7 @@ const shown = async (pageId: string) => data(await owner.get(`/pages/${pageId}`)
 const pasted = (markdown: string) => markdownToDoc(markdown);
 
 const grantConnector = async (clientId: string) => {
-  const [row] = await select(Query.table("sessions").filter(col("client_id").eq(clientId)).columns(["connector"]));
+  const [row] = await select(Query.table("sessions").whole().filter(col("client_id").eq(clientId)).columns(["connector"]));
   return row!.connector;
 };
 

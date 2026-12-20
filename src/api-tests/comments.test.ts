@@ -241,7 +241,7 @@ describe("replies", () => {
   test("comments made at the same moment are listed by id", async () => {
     const page = await newPage();
     const made = [await say(owner, page.id, "a"), await say(owner, page.id, "b"), await say(owner, page.id, "c")];
-    await t.db.update(Update.table("comments").filter(col("page_id").eq(page.id)).set("created_at", new Date("2025-02-02T02:02:02Z")));
+    await t.db.update(Update.table("comments").whole().filter(col("page_id").eq(page.id)).set("created_at", new Date("2025-02-02T02:02:02Z")));
     expect((await listed(owner, page.id)).map((c) => c.id)).toEqual(made.map((c) => c.id).sort());
     expect((await listed(owner, page.id))[0].createdAt).toBe("2025-02-02T02:02:02.000Z");
   });

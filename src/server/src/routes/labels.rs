@@ -88,6 +88,7 @@ async fn list(ctx: &mut Ctx) -> Result<Reply> {
     let q = normalize_label(&Input::query(ctx).optional_string("query", min_max(0, 100))?.unwrap_or_default());
     let mut query = Query::table("labels")
         .alias("l")
+        .whole()
         .join(Query::table("page_labels").alias("pl").index("page_labels_label_idx", KeyRange::eq([col("l.id")])))
         .join(
             Query::table("pages")

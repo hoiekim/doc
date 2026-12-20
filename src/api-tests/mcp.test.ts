@@ -639,7 +639,7 @@ describe("the grant among its person's sessions", () => {
     const c = await connected(client);
     // Grants carry a token hash nobody holds the value of; give this one a known value to present.
     const value = "x".repeat(43);
-    await t.db.update(Update.table("sessions").filter(col("client_id").eq(c.clientId)).set("token_hash", sha256(value)));
+    await t.db.update(Update.table("sessions").whole().filter(col("client_id").eq(c.clientId)).set("token_hash", sha256(value)));
     const visitor = t.client();
     visitor.cookie = value;
     expect((await visitor.get("/me")).status).toBe(401);
@@ -650,7 +650,7 @@ describe("the grant among its person's sessions", () => {
   test("an expired access token is refused", async () => {
     const client = t.client();
     const c = await connected(client);
-    await t.db.update(Update.table("sessions").filter(col("client_id").eq(c.clientId)).set("access_expires_at", now().sub(seconds(1))));
+    await t.db.update(Update.table("sessions").whole().filter(col("client_id").eq(c.clientId)).set("access_expires_at", now().sub(seconds(1))));
     expect((await rpc(client, c.access, { jsonrpc: "2.0", id: 1, method: "ping" })).status).toBe(401);
   });
 

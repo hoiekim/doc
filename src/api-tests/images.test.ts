@@ -53,7 +53,7 @@ const fetchImage = async (name: string, init: RequestInit = {}, client: Client =
 
 const imageRow = async (name: string): Promise<any> =>
   (await selectOne(
-    Query.table("files")
+    Query.table("files").whole()
       .filter(col("name").eq(name))
       .columns(["purpose", "page_id", "space_id", "uploader_id", "name", "mime", "size", "storage_key"]),
   )) ?? null;
@@ -396,13 +396,13 @@ describe("GET /images/:name", () => {
 
   test("the type comes from the extension in the name", async () => {
     // The stored row plays no part: an object put under another extension is served as that type.
-    const row = (await selectOne(Query.table("files").filter(col("name").eq(png)).columns(["mime"])))!;
+    const row = (await selectOne(Query.table("files").whole().filter(col("name").eq(png)).columns(["mime"])))!;
     expect(row.mime).toBe("image/png");
-    await t.db.update(Update.table("files").filter(col("name").eq(png)).set("mime", "image/gif"));
+    await t.db.update(Update.table("files").whole().filter(col("name").eq(png)).set("mime", "image/gif"));
     try {
       expect((await fetchImage(png)).headers.get("content-type")).toBe("image/png");
     } finally {
-      await t.db.update(Update.table("files").filter(col("name").eq(png)).set("mime", "image/png"));
+      await t.db.update(Update.table("files").whole().filter(col("name").eq(png)).set("mime", "image/png"));
     }
   });
 

@@ -543,7 +543,7 @@ pub async fn purge_trash() -> Result<i64> {
     let workspace = db().first(Query::table("workspace").key([1i64]).columns(["settings"])).await?;
     let days_val = js_number_opt(workspace.map(|w| w.json("settings")).as_ref().and_then(|s| s.get("trashRetentionDays")));
     let retention = if days_val.is_finite() && days_val == days_val.trunc() && days_val >= 1.0 { days_val as i64 } else { 30 };
-    delete_subtrees(Query::table("pages").filter(col("deleted_at").is_not_null()).filter(col("deleted_at").lt(now() - days(retention)))).await
+    delete_subtrees(Query::table("pages").index("pages_deleted_at_idx", KeyRange::new(Bound::Unbounded, Bound::excluded([now() - days(retention)])))).await
 }
 
 /// Moves a page and its non-deleted descendants to the trash and removes their shares.

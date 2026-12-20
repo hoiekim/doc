@@ -304,7 +304,7 @@ describe("POST /members/deactivate", () => {
     expect(await socket.closed).toEqual({ code: 4001, reason: "signed out" });
     expectBody(await client.get("/me"), 401, UNAUTHORIZED);
     expectBody(await second.get("/me"), 401, UNAUTHORIZED);
-    expect(await select(Query.table("sessions").filter(col("user_id").eq(user.id)).columns(["id"]))).toEqual([]);
+    expect(await select(Query.table("sessions").whole().filter(col("user_id").eq(user.id)).columns(["id"]))).toEqual([]);
     expectError(await t.client().post("/auth/login", { email, password: "member-password" }), 401, "invalid_credentials", "Invalid email or password");
     const entry = await listed(user.id);
     expect(entry).toEqual(userShape({ id: user.id, email, name: user.name, deactivatedAt: expect.stringMatching(ISO) }));
@@ -313,7 +313,7 @@ describe("POST /members/deactivate", () => {
     expectBody(await owner.post("/members/deactivate", { userId: user.id.toUpperCase() }), 200, { data: {} });
     expect((await listed(user.id)).deactivatedAt).toBe(entry.deactivatedAt);
     // Everything else about them stays: their group memberships, for one.
-    expect(await select(Query.table("group_members").filter(col("user_id").eq(user.id)).select("n", count()))).toEqual([{ n: 1 }]);
+    expect(await select(Query.table("group_members").whole().filter(col("user_id").eq(user.id)).select("n", count()))).toEqual([{ n: 1 }]);
   });
 
   test("admins deactivate members and other admins, owners anyone but themselves", async () => {
@@ -410,10 +410,10 @@ describe("POST /members/delete", () => {
     expect((await owner.get("/members")).body.data.total).toBe(before - 1);
 
     expect(await select(Query.table("users").key([user.id]).columns(["id"]))).toEqual([]);
-    expect(await select(Query.table("sessions").filter(col("user_id").eq(user.id)).columns(["id"]))).toEqual([]);
-    expect(await select(Query.table("group_members").filter(col("user_id").eq(user.id)).columns(["user_id"]))).toEqual([]);
+    expect(await select(Query.table("sessions").whole().filter(col("user_id").eq(user.id)).columns(["id"]))).toEqual([]);
+    expect(await select(Query.table("group_members").whole().filter(col("user_id").eq(user.id)).columns(["user_id"]))).toEqual([]);
     expect(imageStored(t, avatar)).toBe(false);
-    expect(await select(Query.table("files").filter(col("storage_key").eq(`images/${avatar.split("/").pop()}`)).columns(["id"]))).toEqual([]);
+    expect(await select(Query.table("files").whole().filter(col("storage_key").eq(`images/${avatar.split("/").pop()}`)).columns(["id"]))).toEqual([]);
     expectError(await t.client().get(avatar.slice("/api".length)), 404, "not_found", "Image not found");
     // People they invited stay.
     expect(await select(Query.table("users").key([invitedByThem.user.id]).columns(["invited_by"]))).toEqual([{ invited_by: null }]);

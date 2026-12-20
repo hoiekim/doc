@@ -186,7 +186,7 @@ describe("2. single sign-on as the only way in", () => {
     // Nothing was sent, and the reset link was not used up.
     await t.smtp.settle();
     expect(t.outbox).toEqual([]);
-    expect(await select(Query.table("user_tokens").filter(col("token_hash").eq(sha256Hex(kept.quinnReset!))).columns(["id"]))).toHaveLength(1);
+    expect(await select(Query.table("user_tokens").whole().filter(col("token_hash").eq(sha256Hex(kept.quinnReset!))).columns(["id"]))).toHaveLength(1);
     // The setup question itself is still answered.
     expect((await anonymous.get("/setup")).body).toEqual({ data: { needsSetup: false } });
   });
@@ -221,7 +221,7 @@ describe("2. single sign-on as the only way in", () => {
     }
     await t.smtp.settle();
     expect(t.outbox).toEqual([]);
-    expect(await select(Query.table("users").filter(col("email").eq("invited@example.com")).columns(["id"]))).toHaveLength(0);
+    expect(await select(Query.table("users").whole().filter(col("email").eq("invited@example.com")).columns(["id"]))).toHaveLength(0);
   });
 
   test("who may invite is checked before the refusal", async () => {
@@ -292,7 +292,7 @@ describe("3. single sign-on with passwords kept (AUTH_LOCAL_LOGIN)", () => {
     await t.smtp.waitFor(1);
     await t.smtp.settle();
     expect(t.outbox.map((mail) => mail.to)).toEqual(["olga@example.com"]);
-    expect(await select(Query.table("user_tokens").filter(col("user_id").eq(ids.owner!)).columns(["id"]))).toHaveLength(0);
+    expect(await select(Query.table("user_tokens").whole().filter(col("user_id").eq(ids.owner!)).columns(["id"]))).toHaveLength(0);
   });
 
   test("a password session ends once its account is linked, and a reset link sent before that stops working", async () => {
@@ -314,7 +314,7 @@ describe("3. single sign-on with passwords kept (AUTH_LOCAL_LOGIN)", () => {
     expect(refused.body).toEqual({ error: { code: "invalid_input", message: "This reset link is invalid or has expired" } } as never);
     expect(anonymous.cookie).toBeNull();
     // Not used up: it works again once single sign-on is off (below).
-    expect(await select(Query.table("user_tokens").filter(col("token_hash").eq(sha256Hex(kept.quinnReset!))).columns(["id"]))).toHaveLength(1);
+    expect(await select(Query.table("user_tokens").whole().filter(col("token_hash").eq(sha256Hex(kept.quinnReset!))).columns(["id"]))).toHaveLength(1);
     expect((await passwordLogin("quinn@example.com", "member-password")).res.status).toBe(401);
   });
 
@@ -340,7 +340,7 @@ describe("3. single sign-on with passwords kept (AUTH_LOCAL_LOGIN)", () => {
     const none = await kept.kimSso.post("/auth/change-password", { currentPassword: "anything", newPassword: "kim-password-1" });
     expect(none.status).toBe(400);
     expect(none.body).toEqual({ error: { code: "invalid_password", message: "Current password is incorrect" } } as never);
-    expect((await selectOne(Query.table("users").filter(col("auth_sub").eq("usr_kim")).columns(["password_hash"])))!.password_hash).toBeNull();
+    expect((await selectOne(Query.table("users").whole().filter(col("auth_sub").eq("usr_kim")).columns(["password_hash"])))!.password_hash).toBeNull();
   });
 
   test("signing out of a password session answers as without single sign-on, and asks nothing of the provider", async () => {
@@ -524,13 +524,13 @@ describe("3. single sign-on with passwords kept (AUTH_LOCAL_LOGIN)", () => {
     });
 
     test("the role of a linked member cannot be changed here, their own included", async () => {
-      const kimRow = (await selectOne(Query.table("users").filter(col("auth_sub").eq("usr_kim")).columns(["id"])))!;
+      const kimRow = (await selectOne(Query.table("users").whole().filter(col("auth_sub").eq("usr_kim")).columns(["id"])))!;
       for (const userId of [kimRow.id, ids.owner]) {
         const res = await kept.ownerSso!.post("/members/role", { userId, role: "admin" });
         expect(res.status).toBe(403);
         expect(res.body).toEqual({ error: { code: "sso_managed", message: "This member's role is managed by the identity provider" } } as never);
       }
-      expect((await selectOne(Query.table("users").filter(col("auth_sub").eq("usr_kim")).columns(["role"])))!.role).toBe("member");
+      expect((await selectOne(Query.table("users").whole().filter(col("auth_sub").eq("usr_kim")).columns(["role"])))!.role).toBe("member");
       expect((await selectOne(Query.table("users").key([ids.owner!]).columns(["role"])))!.role).toBe("owner");
     });
 
@@ -542,7 +542,7 @@ describe("3. single sign-on with passwords kept (AUTH_LOCAL_LOGIN)", () => {
     });
 
     test("the other checks of a role change come first", async () => {
-      const kimRow = (await selectOne(Query.table("users").filter(col("auth_sub").eq("usr_kim")).columns(["id"])))!;
+      const kimRow = (await selectOne(Query.table("users").whole().filter(col("auth_sub").eq("usr_kim")).columns(["id"])))!;
       const invalid = await kept.ownerSso!.post("/members/role", { userId: kimRow.id, role: "king" });
       expect(invalid.status).toBe(400);
       const asMember = await kept.kimSso!.post("/members/role", { userId: ids["quinn@example.com"], role: "admin" });
@@ -599,7 +599,7 @@ describe("4. single sign-on turned off again", () => {
   });
 
   test("a linked person's name, email and role are the workspace's again", async () => {
-    const kimRow = (await selectOne(Query.table("users").filter(col("auth_sub").eq("usr_kim")).columns(["id"])))!;
+    const kimRow = (await selectOne(Query.table("users").whole().filter(col("auth_sub").eq("usr_kim")).columns(["id"])))!;
     const role = await kept.ownerPassword!.post("/members/role", { userId: kimRow.id, role: "admin" });
     expect(role.status).toBe(200);
     expect(role.body.data.user.role).toBe("admin");

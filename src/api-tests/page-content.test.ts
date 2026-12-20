@@ -475,7 +475,7 @@ describe("a document with every kind of node and mark", () => {
       ].join("\n"),
     );
     expect(data(await owner.get(`/pages/${page.id}/links`)).map((p: any) => p.id)).toEqual([linked.id, target.id]);
-    const blocks = await select(Query.table("synced_blocks").filter(col("page_id").eq(page.id)).columns(["block_id", "content"]), t.db);
+    const blocks = await select(Query.table("synced_blocks").whole().filter(col("page_id").eq(page.id)).columns(["block_id", "content"]), t.db);
     expect(blocks).toEqual([{ block_id: "sync-1", content: synced }]);
     expect(data(await owner.post("/synced-blocks/lookup", { refs: [{ pageId: page.id, blockId: "sync-1" }] }))).toEqual([{ pageId: page.id, blockId: "sync-1", content: synced }]);
     // Search finds it by words from any block.
@@ -629,7 +629,7 @@ describe("the links indexed from a document", () => {
       ),
     });
     expect(data(await owner.get(`/pages/${source.id}/links`)).map((p: any) => p.title)).toEqual(["Self-aware", "T0", "T1"]);
-    const n = (await selectOne(Query.table("page_links").filter(col("source_id").eq(source.id)).select("n", count()), t.db))!.n;
+    const n = (await selectOne(Query.table("page_links").whole().filter(col("source_id").eq(source.id)).select("n", count()), t.db))!.n;
     expect(n).toBe(3);
     // A duplicate of a page that links to the original is how a link to "itself" arises: the copy links to the original, not to itself.
     const selfLinking = await createPage(owner, { spaceId: space.id, title: "Loop", content: docOf(paragraph(mention({ entityType: "page", entityId: source.id }))) });
@@ -672,7 +672,7 @@ describe("the synced blocks indexed from a document", () => {
       ),
     });
     const rows = await select(
-      Query.table("synced_blocks").filter(col("page_id").eq(page.id)).orderBy(col("block_id")).columns(["block_id", "content"]),
+      Query.table("synced_blocks").whole().filter(col("page_id").eq(page.id)).orderBy(col("block_id")).columns(["block_id", "content"]),
       t.db,
     );
     expect(rows).toEqual([

@@ -794,7 +794,7 @@ export const forgeLogin = (
 /** The row of the session a client's cookie stands for, or undefined once it has ended. */
 export const sessionRow = async (db: DbClient, client: Client): Promise<Record<string, any> | undefined> => {
   if (!client.cookie) return undefined;
-  return selectOne(Query.table("sessions").filter(col("token_hash").eq(sha256Hex(client.cookie))), db);
+  return selectOne(Query.table("sessions").whole().filter(col("token_hash").eq(sha256Hex(client.cookie))), db);
 };
 
 /**

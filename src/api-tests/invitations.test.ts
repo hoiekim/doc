@@ -102,7 +102,7 @@ describe("POST /invitations", () => {
     const res = await admin.post("/invitations", { emails: ["  Mixed.Case@Example.COM ", "second-of-list@example.com", "mixed.case@example.com", "MIXED.CASE@EXAMPLE.COM"], role: "member" });
     expect(res.status).toBe(200);
     expect(res.body.data.map((i: any) => i.email)).toEqual(["mixed.case@example.com", "second-of-list@example.com"]);
-    expect(await select(Query.table("invitations").filter(col("email").lower().eq("mixed.case@example.com")).columns(["invited_by"]))).toEqual([{ invited_by: adminUser.id }]);
+    expect(await select(Query.table("invitations").whole().filter(col("email").lower().eq("mixed.case@example.com")).columns(["invited_by"]))).toEqual([{ invited_by: adminUser.id }]);
     const [mail] = await waitForMailsTo(t, "mixed.case@example.com");
     expect(mail!.subject).toBe("admin invited you to Acme");
     await flushMail(t, owner);
@@ -128,7 +128,7 @@ describe("POST /invitations", () => {
     const res = await owner.post("/invitations", { emails: valid.map(([given]) => given) });
     expect(res.status).toBe(200);
     expect(res.body.data.map((i: any) => i.email)).toEqual(valid.map(([, stored]) => stored));
-    await t.db.delete(Delete.from("invitations").filter(col("id").inList(list(res.body.data.map((i: any) => Uuid.parse(i.id))))));
+    await t.db.delete(Delete.from("invitations").whole().filter(col("id").inList(list(res.body.data.map((i: any) => Uuid.parse(i.id))))));
 
     const invalid = [
       "plain",
@@ -176,7 +176,7 @@ describe("POST /invitations", () => {
     const fifty = await owner.post("/invitations", { emails: Array.from({ length: 50 }, (_, i) => `fifty-${i}@example.com`) });
     expect(fifty.status).toBe(200);
     expect(fifty.body.data).toHaveLength(50);
-    await t.db.delete(Delete.from("invitations").filter(col("email").like("fifty-%")));
+    await t.db.delete(Delete.from("invitations").whole().filter(col("email").like("fifty-%")));
   });
 
   test("the role is member unless it says admin; owner cannot be invited", async () => {
@@ -358,7 +358,7 @@ describe("GET /invitations", () => {
     expect(JSON.stringify(res.body)).not.toContain(newer.token);
     expect(Object.keys(res.body.data[0]).sort()).toEqual(["createdAt", "email", "groupIds", "id", "invitedBy", "role"]);
     await admin.post("/me/avatar/remove");
-    await t.db.update(Update.table("invitations").filter(col("id").inList(list([Uuid.parse(older.id), Uuid.parse(newer.id)]))).set("created_at", now()));
+    await t.db.update(Update.table("invitations").whole().filter(col("id").inList(list([Uuid.parse(older.id), Uuid.parse(newer.id)]))).set("created_at", now()));
   });
 
   test("members cannot list them", async () => {
@@ -542,8 +542,8 @@ describe("POST /invitations/accept", () => {
       { email, name: "Zoë 山田 🎉", role: "admin", invited_by: adminUser.id, password_hash: expect.stringMatching(ARGON2_HASH) },
     ]);
     expect(await Bun.password.verify("pässwörd 🔑", (await selectOne(Query.table("users").key([user.id]).columns(["password_hash"])))!.password_hash)).toBe(true);
-    expect(await select(Query.table("sessions").filter(col("user_id").eq(user.id)).columns(["user_agent", "ip"]))).toEqual([{ user_agent: "Joiner/1.0", ip: "203.0.113.50" }]);
-    const groups = (await select(Query.table("group_members").filter(col("user_id").eq(user.id)).columns(["group_id"]))).map((r) => r.group_id);
+    expect(await select(Query.table("sessions").whole().filter(col("user_id").eq(user.id)).columns(["user_agent", "ip"]))).toEqual([{ user_agent: "Joiner/1.0", ip: "203.0.113.50" }]);
+    const groups = (await select(Query.table("group_members").whole().filter(col("user_id").eq(user.id)).columns(["group_id"]))).map((r) => r.group_id);
     expect(groups.sort()).toEqual([everyoneId, one].sort());
     expect((await pending()).some((i) => i.id === created.id)).toBe(false);
     expect((await t.client().post("/auth/login", { email, password: "pässwörd 🔑" })).status).toBe(200);
@@ -561,7 +561,7 @@ describe("POST /invitations/accept", () => {
     const created = await invite();
     const res = await accept({ id: created.id.toUpperCase(), token: created.token, name: "x", password: "12345678" });
     expectBody(res, 200, { data: { user: userShape({ email: created.email, name: "x", role: "member", lastLoginAt: null }) } });
-    expect(await select(Query.table("group_members").filter(col("user_id").eq(res.body.data.user.id)).columns(["group_id"]))).toEqual([{ group_id: everyoneId }]);
+    expect(await select(Query.table("group_members").whole().filter(col("user_id").eq(res.body.data.user.id)).columns(["group_id"]))).toEqual([{ group_id: everyoneId }]);
   });
 
   test("the link works once", async () => {
