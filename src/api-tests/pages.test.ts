@@ -264,7 +264,7 @@ describe("POST /pages", () => {
     const page = await createPage(writer.client, { spaceId: team.id, title: "Mentions at birth", content });
     expect(data(await writer.client.get(`/pages/${page.id}/watch`))).toEqual({ watching: true });
     expect(data(await owner.get(`/pages/${page.id}/watch`))).toEqual({ watching: false });
-    const watchers = await select(Query.table("watchers").filter(col("page_id").eq(page.id)).columns(["user_id"]), t.db);
+    const watchers = await select(Query.table("watchers").whole().filter(col("page_id").eq(page.id)).columns(["user_id"]), t.db);
     expect(watchers.map((w: any) => w.user_id)).toEqual([writer.id]);
     expect(data(await reader.client.get("/notifications"))).toEqual([]);
   });
@@ -820,7 +820,7 @@ describe("GET /pages/:id/files", () => {
     const list = data(await owner.get(`/pages/${page.id}/files`));
     expect(list).toHaveLength(500);
     expect([list[0].name, list[0].size, list[499].name]).toEqual(["f501.txt", 501, "f2.txt"]);
-    await t.db.delete(Delete.from("files").filter(col("page_id").eq(page.id)));
+    await t.db.delete(Delete.from("files").whole().filter(col("page_id").eq(page.id)));
   });
 });
 
@@ -858,7 +858,7 @@ describe("GET /pages/:id/backlinks and /links", () => {
     }
     expect(data(await owner.get(`/pages/${target.id}/links`))).toEqual([]);
     expect(data(await owner.get(`/pages/${source.id}/backlinks`))).toEqual([]);
-    const rows = await select(Query.table("page_links").filter(col("source_id").eq(source.id)).columns(["target_id"]), t.db);
+    const rows = await select(Query.table("page_links").whole().filter(col("source_id").eq(source.id)).columns(["target_id"]), t.db);
     expect(rows.map((r: any) => r.target_id).sort()).toEqual([target.id, bySlug.id, byHref.id].sort());
   });
 
@@ -1001,7 +1001,7 @@ describe("page routes and notifications", () => {
     for (const who of [owner, writer.client, reader.client, spaceAdmin.client]) {
       expect(data(await who.get("/notifications"))).toEqual([]);
     }
-    const n = (await selectOne(Query.table("notifications").select("n", count()), t.db))!.n;
+    const n = (await selectOne(Query.table("notifications").whole().select("n", count()), t.db))!.n;
     expect(n).toBe(0);
     expect(general.slug).toBe("general");
   });

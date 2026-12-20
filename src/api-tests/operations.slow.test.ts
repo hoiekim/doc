@@ -108,7 +108,7 @@ describe.skipIf(process.env.API_TEST_SKIP_SLOW === "1")("with a minute's patienc
     }
     const last = await untilStored(a, page.id, 26, 8000);
     const snapshots = await select(
-      Query.table("page_versions").filter(col("page_id").eq(page.id)).orderBy(col("created_at")).columns(["content", "created_at"]),
+      Query.table("page_versions").whole().filter(col("page_id").eq(page.id)).orderBy(col("created_at")).columns(["content", "created_at"]),
       a.db,
     );
     return { first, last, snapshots };
@@ -169,7 +169,7 @@ describe.skipIf(process.env.API_TEST_SKIP_SLOW === "1")("with a minute's patienc
 
     // The session runs out.
     const expired = await open(members.expires!.client);
-    await a.db.update(Update.table("sessions").filter(col("user_id").eq(members.expires!.user.id)).set("expires_at", now().sub(seconds(1))));
+    await a.db.update(Update.table("sessions").whole().filter(col("user_id").eq(members.expires!.user.id)).set("expires_at", now().sub(seconds(1))));
 
     // Someone who just keeps their session.
     const kept = await open(members.stays!.client);
@@ -243,7 +243,7 @@ describe.skipIf(process.env.API_TEST_SKIP_SLOW === "1")("with a minute's patienc
   /** Trash, sessions and tokens of every age wait for the housekeeping of the three copies. */
   const housekeepingScenario = async (second: Promise<TestServer>, third: Promise<TestServer>) => {
     const fileOf = async (pageId: string) => {
-      const row = await selectOne(Query.table("files").filter(col("page_id").eq(pageId)).columns(["storage_key"]), a.db);
+      const row = await selectOne(Query.table("files").whole().filter(col("page_id").eq(pageId)).columns(["storage_key"]), a.db);
       return row ? path.join(a.storageDir, row.storage_key as string) : null;
     };
     /** A page trashed `age` ago, with an uploaded file and a child page. */
@@ -262,7 +262,7 @@ describe.skipIf(process.env.API_TEST_SKIP_SLOW === "1")("with a minute's patienc
       const result: Record<string, string> = {};
       for (const page of pages) {
         const rows = await select(Query.table("pages").keys([[page.id], [page.childId]]).columns(["id"]), a.db);
-        const files = await select(Query.table("files").filter(col("page_id").eq(page.id)).columns(["id"]), a.db);
+        const files = await select(Query.table("files").whole().filter(col("page_id").eq(page.id)).columns(["id"]), a.db);
         result[page.label] = rows.length === 2 && files.length === 1 && existsSync(page.file) ? "kept" : rows.length === 0 && files.length === 0 && !existsSync(page.file) ? "gone" : "partly gone";
       }
       return result;
@@ -279,12 +279,12 @@ describe.skipIf(process.env.API_TEST_SKIP_SLOW === "1")("with a minute's patienc
     const live = await createPage(owner, spaceId, doc("not in the trash"));
     await a.db.update(Update.table("pages").key([live.id]).set("created_at", now().sub(days(365))).set("updated_at", now().sub(days(365))));
     // A password-reset token that has run out, and one that has not.
-    await a.db.update(Update.table("user_tokens").filter(col("user_id").eq(members["expired-token"]!.user.id)).set("expires_at", now().sub(seconds(1))));
+    await a.db.update(Update.table("user_tokens").whole().filter(col("user_id").eq(members["expired-token"]!.user.id)).set("expires_at", now().sub(seconds(1))));
     const tokens = async () =>
       (
         await select(
           Query.table("user_tokens")
-            .alias("t")
+            .alias("t").whole()
             .join(Query.table("users").alias("u").key([col("t.user_id")]))
             .orderBy(col("u.email"))
             .select("email", col("u.email")),
@@ -292,8 +292,8 @@ describe.skipIf(process.env.API_TEST_SKIP_SLOW === "1")("with a minute's patienc
         )
       ).map((r) => r.email as string);
     const tokensBefore = await tokens();
-    const expiredSessions = async () => (await selectOne(Query.table("sessions").filter(col("expires_at").lt(now())).select("n", count()), a.db))!.n as number;
-    const liveSessions = async () => (await selectOne(Query.table("sessions").filter(col("expires_at").ge(now())).select("n", count()), a.db))!.n as number;
+    const expiredSessions = async () => (await selectOne(Query.table("sessions").whole().filter(col("expires_at").lt(now())).select("n", count()), a.db))!.n as number;
+    const liveSessions = async () => (await selectOne(Query.table("sessions").whole().filter(col("expires_at").ge(now())).select("n", count()), a.db))!.n as number;
 
     // The first copy's run, a minute after it started.
     await at(58_000);
@@ -316,7 +316,7 @@ describe.skipIf(process.env.API_TEST_SKIP_SLOW === "1")("with a minute's patienc
     const secondRun = { ranAfter: new Date(secondLog.t).getTime() - startTime(await second), log: secondLog, pages: await left(pages) };
 
     // For the third copy's run the stored setting is not a whole number of days: it counts as unset.
-    await a.db.update(Update.table("workspace").set("settings", col("settings").jsonMerge({ trashRetentionDays: 2.5 })));
+    await a.db.update(Update.table("workspace").whole().set("settings", col("settings").jsonMerge({ trashRetentionDays: 2.5 })));
     const more = [await trashed("twenty days", days(20)), await trashed("forty days", days(40))];
     const thirdLog = await purgeLog(await third);
     const thirdRun = { log: thirdLog, pages: await left([...pages, ...more]) };

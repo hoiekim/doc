@@ -115,8 +115,8 @@ describe("first-run setup on an empty database", () => {
 
   test("nothing was created by the refused attempts", async () => {
     expectBody(await s.client().get("/setup"), 200, { data: { needsSetup: true } });
-    expect(await select(Query.table("users").columns(["id"]), s.db)).toHaveLength(0);
-    expect(await select(Query.table("workspace").columns(["id"]), s.db)).toHaveLength(0);
+    expect(await select(Query.table("users").whole().columns(["id"]), s.db)).toHaveLength(0);
+    expect(await select(Query.table("workspace").whole().columns(["id"]), s.db)).toHaveLength(0);
   });
 
   test("setup creates the owner and signs them in; names are trimmed, the email is lower-cased, the password is kept as typed", async () => {
@@ -179,7 +179,7 @@ describe("first-run setup on an empty database", () => {
     expect(spaceMembers.body.data).toEqual([expect.objectContaining({ role: "admin", user: expect.objectContaining({ id: user.id, name }) })]);
 
     const row = (await selectOne(
-      Query.table("users").columns(["email", "name", "password_hash", "role", "invited_by", "deactivated_at", "auth_sub", "email_from_provider"]),
+      Query.table("users").whole().columns(["email", "name", "password_hash", "role", "invited_by", "deactivated_at", "auth_sub", "email_from_provider"]),
       s.db,
     ))!;
     expect(row).toEqual({
@@ -193,7 +193,7 @@ describe("first-run setup on an empty database", () => {
       email_from_provider: false,
     });
     expect(await Bun.password.verify(password, row.password_hash)).toBe(true);
-    const session = (await selectOne(Query.table("sessions").columns(["user_id", "token_hash", "user_agent", "ip"]), s.db))!;
+    const session = (await selectOne(Query.table("sessions").whole().columns(["user_id", "token_hash", "user_agent", "ip"]), s.db))!;
     expect(session).toEqual({ user_id: user.id, token_hash: sha256(owner.cookie!), user_agent: "Setup/1.0", ip: "203.0.113.5" });
 
     expectBody(await s.client().get("/setup"), 200, { data: { needsSetup: false } });
@@ -216,8 +216,8 @@ describe("first-run setup on an empty database", () => {
     // The same email is refused the same way, and the body is still validated first.
     expectError(await s.client().post("/setup", { ...valid, email: "owner.name+tag@example.com" }), 403, "forbidden", "Setup has already been completed");
     expectInvalid(await s.client().post("/setup", { ...valid, password: "short" }), "password is too short");
-    expect(await select(Query.table("users").columns(["email"]), s.db)).toEqual([{ email: "owner.name+tag@example.com" }]);
-    expect((await selectOne(Query.table("workspace").columns(["name"]), s.db))!.name).toBe(workspaceName);
+    expect(await select(Query.table("users").whole().columns(["email"]), s.db)).toEqual([{ email: "owner.name+tag@example.com" }]);
+    expect((await selectOne(Query.table("workspace").whole().columns(["name"]), s.db))!.name).toBe(workspaceName);
   });
 });
 
@@ -241,11 +241,11 @@ describe("several setups at the same moment", () => {
     expect(attempts.map((res) => res.status).sort()).toEqual([200, 403, 403, 403]);
     for (const res of attempts.filter((r) => r.status === 403)) expectError(res, 403, "forbidden", "Setup has already been completed");
     const winner = attempts.find((res) => res.status === 200)!.body.data.user;
-    expect(await select(Query.table("users").columns(["id", "role"]), s.db)).toEqual([{ id: winner.id, role: "owner" }]);
-    expect(await select(Query.table("workspace").columns(["name"]), s.db)).toEqual([{ name: `Workspace ${winner.email[0]}` }]);
-    expect(await select(Query.table("groups").columns(["name"]), s.db)).toEqual([{ name: "Everyone" }]);
-    expect(await select(Query.table("spaces").columns(["slug"]), s.db)).toEqual([{ slug: "general" }]);
-    expect(await select(Query.table("sessions").columns(["user_id"]), s.db)).toEqual([{ user_id: winner.id }]);
+    expect(await select(Query.table("users").whole().columns(["id", "role"]), s.db)).toEqual([{ id: winner.id, role: "owner" }]);
+    expect(await select(Query.table("workspace").whole().columns(["name"]), s.db)).toEqual([{ name: `Workspace ${winner.email[0]}` }]);
+    expect(await select(Query.table("groups").whole().columns(["name"]), s.db)).toEqual([{ name: "Everyone" }]);
+    expect(await select(Query.table("spaces").whole().columns(["slug"]), s.db)).toEqual([{ slug: "general" }]);
+    expect(await select(Query.table("sessions").whole().columns(["user_id"]), s.db)).toEqual([{ user_id: winner.id }]);
   });
 });
 
@@ -263,7 +263,7 @@ describe("sign-in, sessions and passwords", () => {
     await t.close();
   });
 
-  const sessionRow = async (client: Client) => (await selectOne(Query.table("sessions").filter(col("token_hash").eq(sha256(client.cookie!)))))!;
+  const sessionRow = async (client: Client) => (await selectOne(Query.table("sessions").whole().filter(col("token_hash").eq(sha256(client.cookie!)))))!;
 
   describe("GET /auth/config and the single sign-on endpoints, with single sign-on off", () => {
     test("the configuration says passwords only", async () => {
@@ -480,7 +480,7 @@ describe("sign-in, sessions and passwords", () => {
     });
 
     test("passwords are stored as argon2id hashes that Bun's own verifier accepts", async () => {
-      const userRows = await select(Query.table("users").columns(["password_hash"]));
+      const userRows = await select(Query.table("users").whole().columns(["password_hash"]));
       expect(userRows.length).toBeGreaterThan(1);
       for (const row of userRows) expect(row.password_hash).toMatch(ARGON2_HASH);
       const ownerRow = (await selectOne(Query.table("users").key([ownerUser.id]).columns(["password_hash"])))!;
@@ -542,7 +542,7 @@ describe("sign-in, sessions and passwords", () => {
       expectBody(await client.post("/auth/login", { email: "owner@example.com", password: "owner-password" }), 429, RATE_LIMITED);
       // The session it already has still works.
       expect((await client.get("/me")).status).toBe(200);
-      await t.db.delete(Delete.from("sessions").filter(col("ip").eq("198.51.100.23")));
+      await t.db.delete(Delete.from("sessions").whole().filter(col("ip").eq("198.51.100.23")));
     });
   });
 
@@ -556,7 +556,7 @@ describe("sign-in, sessions and passwords", () => {
       expectApiHeaders(res.headers);
       expect(res.headers.getSetCookie()).toEqual([CLEARED_COOKIE]);
       expect(first.cookie).toBeNull();
-      expect(await select(Query.table("sessions").filter(col("token_hash").eq(sha256(value))).columns(["id"]))).toHaveLength(0);
+      expect(await select(Query.table("sessions").whole().filter(col("token_hash").eq(sha256(value))).columns(["id"]))).toHaveLength(0);
 
       const replay = t.client();
       replay.cookie = value;
@@ -582,7 +582,7 @@ describe("sign-in, sessions and passwords", () => {
     test("without single sign-on there is no provider to sign out of, even for a session that has a provider session id", async () => {
       const client = await signIn(t, "owner@example.com", "owner-password");
       await t.db.update(
-        Update.table("sessions").filter(col("token_hash").eq(sha256(client.cookie!))).set("auth_sid", "provider-session").set("auth_refresh_token", "refresh"),
+        Update.table("sessions").whole().filter(col("token_hash").eq(sha256(client.cookie!))).set("auth_sid", "provider-session").set("auth_refresh_token", "refresh"),
       );
       expect((await client.get("/me")).status).toBe(200);
       const res = await client.post("/auth/logout");
@@ -627,7 +627,7 @@ describe("sign-in, sessions and passwords", () => {
       // Nobody else's sessions are in it.
       const others = (await owner.get("/auth/sessions")).body.data;
       expect(others.some((s: any) => [idA, idB, idC].includes(s.id))).toBe(false);
-      expect((await selectOne(Query.table("sessions").filter(col("user_id").eq(user.id)).select("n", count())))!.n).toBe(4);
+      expect((await selectOne(Query.table("sessions").whole().filter(col("user_id").eq(user.id)).select("n", count())))!.n).toBe(4);
     });
 
     test("needs a session", async () => {
@@ -731,7 +731,7 @@ describe("sign-in, sessions and passwords", () => {
 
       // Only the token's hash is stored, for 30 minutes.
       const tokenRows = await select(
-        Query.table("user_tokens").filter(col("user_id").eq(user.id)).columns(["purpose", "token_hash", "created_at", "expires_at"]),
+        Query.table("user_tokens").whole().filter(col("user_id").eq(user.id)).columns(["purpose", "token_hash", "created_at", "expires_at"]),
       );
       expect(tokenRows).toHaveLength(1);
       expect(tokenRows[0]!.purpose).toBe("password-reset");
@@ -739,7 +739,7 @@ describe("sign-in, sessions and passwords", () => {
       expect(tokenRows[0]!.expires_at.getTime()).toBeGreaterThan(Date.now());
       expect(
         await select(
-          Query.table("user_tokens")
+          Query.table("user_tokens").whole()
             .filter(col("user_id").eq(user.id).and(col("expires_at").eq(col("created_at").add(minutes(30)))))
             .columns(["id"]),
         ),
@@ -763,7 +763,7 @@ describe("sign-in, sessions and passwords", () => {
       const mails = await waitForMailsTo(t, "forgot-twice@example.com", 3);
       const [first, second] = [resetToken(mails[1]!), resetToken(mails[2]!)];
       expect(first).not.toBe(second);
-      expect(await select(Query.table("user_tokens").filter(col("user_id").eq(user.id)).columns(["token_hash"]))).toEqual([{ token_hash: sha256(second) }]);
+      expect(await select(Query.table("user_tokens").whole().filter(col("user_id").eq(user.id)).columns(["token_hash"]))).toEqual([{ token_hash: sha256(second) }]);
       expectBody(await t.client().post("/auth/reset-password", { token: first, password: "brand-new-password" }), 400, INVALID_RESET);
       expect((await t.client().post("/auth/reset-password", { token: second, password: "brand-new-password" })).status).toBe(200);
     });
@@ -806,7 +806,7 @@ describe("sign-in, sessions and passwords", () => {
       await flushMail(t, owner);
       expect(mailsTo(t, "forgot-off@example.com")).toHaveLength(1);
       expect(mailsTo(t, "nobody@example.com")).toHaveLength(0);
-      expect(await select(Query.table("user_tokens").filter(col("user_id").eq(user.id)).columns(["id"]))).toHaveLength(0);
+      expect(await select(Query.table("user_tokens").whole().filter(col("user_id").eq(user.id)).columns(["id"]))).toHaveLength(0);
     });
 
     const invalid: [string, Record<string, unknown>, string][] = [
@@ -870,7 +870,7 @@ describe("sign-in, sessions and passwords", () => {
       expectBody(await before.get("/me"), 401, UNAUTHORIZED);
       expectBody(await other.get("/me"), 401, UNAUTHORIZED);
       // The only session left is the new one, recorded like a sign-in.
-      expect(await select(Query.table("sessions").filter(col("user_id").eq(user.id)).columns(["token_hash", "user_agent", "ip"]))).toEqual([
+      expect(await select(Query.table("sessions").whole().filter(col("user_id").eq(user.id)).columns(["token_hash", "user_agent", "ip"]))).toEqual([
         { token_hash: sha256(fresh.cookie!), user_agent: "Resetter", ip: "203.0.113.40" },
       ]);
       expect((await fresh.get("/me")).body.data.user.lastLoginAt).toBe(res.body.data.user.lastLoginAt);
@@ -880,7 +880,7 @@ describe("sign-in, sessions and passwords", () => {
       const row = (await selectOne(Query.table("users").key([user.id]).columns(["password_hash"])))!;
       expect(row.password_hash).toMatch(ARGON2_HASH);
       expect(await Bun.password.verify("brand-new-password", row.password_hash)).toBe(true);
-      expect(await select(Query.table("user_tokens").filter(col("user_id").eq(user.id)).columns(["id"]))).toHaveLength(0);
+      expect(await select(Query.table("user_tokens").whole().filter(col("user_id").eq(user.id)).columns(["id"]))).toHaveLength(0);
 
       // Nobody else is signed out.
       ownerSocket.send({ t: "ping" });
@@ -900,11 +900,11 @@ describe("sign-in, sessions and passwords", () => {
 
     test("a link stops working 30 minutes after it was sent", async () => {
       const { user, token } = await memberWithToken("reset-late@example.com");
-      await t.db.update(Update.table("user_tokens").filter(col("user_id").eq(user.id)).set("expires_at", now().sub(seconds(1))));
+      await t.db.update(Update.table("user_tokens").whole().filter(col("user_id").eq(user.id)).set("expires_at", now().sub(seconds(1))));
       expectBody(await t.client().post("/auth/reset-password", { token, password: "brand-new-password" }), 400, INVALID_RESET);
       expect((await t.client().post("/auth/login", { email: "reset-late@example.com", password: "member-password" })).status).toBe(200);
       // A minute before the end it still works.
-      await t.db.update(Update.table("user_tokens").filter(col("user_id").eq(user.id)).set("expires_at", now().add(minutes(1))));
+      await t.db.update(Update.table("user_tokens").whole().filter(col("user_id").eq(user.id)).set("expires_at", now().add(minutes(1))));
       expect((await t.client().post("/auth/reset-password", { token, password: "brand-new-password" })).status).toBe(200);
     });
 

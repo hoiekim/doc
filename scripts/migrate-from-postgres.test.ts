@@ -154,7 +154,7 @@ describeDb("migrateFromPostgres against hoie-database", () => {
     try {
       // Clear any rows left by earlier tests (rolled back in finally).
       for (const table of [...LIVE_TABLES].reverse()) {
-        await tx.delete(Delete.rows(Query.table(table)));
+        await tx.delete(Delete.from(table).whole());
       }
       const ts = "2026-10-15T12:34:56.789123Z";
       const u1 = "10000000-0000-4000-8000-000000000001";

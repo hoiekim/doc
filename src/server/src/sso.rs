@@ -261,6 +261,7 @@ async fn create_user(claims: &AccessClaims, email: &str) -> Result<std::result::
                     .columns(["group_id", "user_id"])
                     .from_query(
                         Query::table("groups")
+                            .whole()
                             .filter(col("is_default").eq(true))
                             .select("group_id", col("id"))
                             .select("user_id", &user.id),

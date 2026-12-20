@@ -26,7 +26,7 @@ const newGroup = async (name = `Group ${++serial}`, description?: string | null)
 };
 
 /** Everyone is in the default group, so its size is the number of users. */
-const userCount = async (): Promise<number> => (await selectOne(Query.table("users").select("n", count())))!.n;
+const userCount = async (): Promise<number> => (await selectOne(Query.table("users").whole().select("n", count())))!.n;
 
 const group = async (id: string, client: Client = owner) => (await client.get("/groups")).body.data.find((g: any) => g.id === id);
 
@@ -193,7 +193,7 @@ describe("POST /groups/:id/delete", () => {
     expectBody(res, 200, { data: {} });
     expectApiHeaders(res.headers);
     expect(await group(g.id)).toBeUndefined();
-    expect(await select(Query.table("group_members").filter(col("group_id").eq(g.id)).columns(["user_id"]))).toEqual([]);
+    expect(await select(Query.table("group_members").whole().filter(col("group_id").eq(g.id)).columns(["user_id"]))).toEqual([]);
     expectError(await owner.get(`/groups/${g.id}/members`), 404, "not_found", "Group not found");
     expectError(await owner.post(`/groups/${g.id}/delete`), 404, "not_found", "Group not found");
     expect((await member.get("/me")).status).toBe(200);

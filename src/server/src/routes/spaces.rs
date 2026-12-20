@@ -2,7 +2,7 @@
 
 use std::sync::OnceLock;
 
-use hoie_database_client::{call, coalesce, col, count, excluded, list_of, now, null, scalar, val, when, Delete, Func, Insert, KeyRange, Query, Update};
+use hoie_database_client::{call, coalesce, col, count, excluded, now, null, scalar, val, when, Delete, Func, Insert, KeyRange, Query, Update};
 use regex::Regex;
 use serde_json::{json, Map, Value};
 
@@ -177,8 +177,16 @@ async fn update(ctx: &mut Ctx) -> Result<Reply> {
         }
         tx.update(stmt).await?;
         if sharing_disabled {
-            let space_pages = Query::table("pages").index("pages_tree_idx", KeyRange::eq([space_id.as_str()])).select("id", col("id"));
-            tx.delete(Delete::from("shares").filter(col("page_id").in_list(list_of(space_pages)))).await?;
+            let page_ids: Vec<String> = tx
+                .query(Query::table("pages").index("pages_tree_idx", KeyRange::eq([space_id.as_str()])).select("id", col("id")))
+                .await?
+                .iter()
+                .map(|r| r.str("id"))
+                .collect();
+            if !page_ids.is_empty() {
+                tx.delete(Delete::from("shares").index_ranges("shares_page_id_key", page_ids.iter().map(|id| KeyRange::eq([id.as_str()]))))
+                    .await?;
+            }
         }
         Ok(())
     })
@@ -202,16 +210,31 @@ async fn delete(ctx: &mut Ctx) -> Result<Reply> {
         .collect();
     let affected = affected_users(&members).await?;
     let storage_keys = begin(async |tx| -> Result<Vec<String>> {
-        let space_pages = Query::table("pages").index("pages_tree_idx", KeyRange::eq([space_id.as_str()])).select("id", col("id"));
-        let removed_files = tx
-            .delete(
-                Delete::from("files")
-                    .filter(col("space_id").eq(space_id.as_str()).or(col("page_id").in_list(list_of(space_pages))))
-                    .returning(["storage_key"]),
-            )
-            .await?;
+        let page_ids: Vec<String> = tx
+            .query(Query::table("pages").index("pages_tree_idx", KeyRange::eq([space_id.as_str()])).select("id", col("id")))
+            .await?
+            .iter()
+            .map(|r| r.str("id"))
+            .collect();
+        let mut keys: Vec<String> = tx
+            .delete(Delete::from("files").index("files_space_idx", KeyRange::eq([space_id.as_str()])).returning(["storage_key"]))
+            .await?
+            .rows
+            .iter()
+            .map(|r| r.str("storage_key"))
+            .collect();
+        if !page_ids.is_empty() {
+            let page_files = tx
+                .delete(
+                    Delete::from("files")
+                        .index_ranges("files_page_idx", page_ids.iter().map(|id| KeyRange::eq([id.as_str()])))
+                        .returning(["storage_key"]),
+                )
+                .await?;
+            keys.extend(page_files.rows.iter().map(|r| r.str("storage_key")));
+        }
         tx.delete(Delete::from("spaces").key([space_id.as_str()])).await?;
-        Ok(removed_files.rows.iter().map(|r| r.str("storage_key")).collect())
+        Ok(keys)
     })
     .await?;
     storage::remove_many(&storage_keys).await?;
@@ -387,7 +410,7 @@ async fn add_members(ctx: &mut Ctx) -> Result<Reply> {
     let mut changed = user_ids;
     if !group_ids.is_empty() {
         let group_users = db()
-            .query(Query::table("group_members").filter(col("group_id").in_list(db::uuids(&group_ids))).select("user_id", col("user_id")))
+            .query(Query::table("group_members").whole().filter(col("group_id").in_list(db::uuids(&group_ids))).select("user_id", col("user_id")))
             .await?;
         changed.extend(group_users.iter().map(|r| r.str("user_id")));
     }

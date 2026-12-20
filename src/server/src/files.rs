@@ -3,7 +3,7 @@
 use std::sync::OnceLock;
 
 use chrono::{TimeZone, Utc};
-use hoie_database_client::{col, Delete, Insert, Value as DbValue};
+use hoie_database_client::{Delete, Insert, KeyRange, Value as DbValue};
 use hyper::{HeaderMap, Response};
 use regex::Regex;
 
@@ -151,7 +151,7 @@ pub async fn save_image(file: &FormFile, purpose: &str, uploader_id: &str, space
 pub async fn remove_image(name: Option<&str>) -> Result<()> {
     let Some(name) = name.filter(|n| !n.is_empty()) else { return Ok(()) };
     let key = format!("images/{name}");
-    db().delete(Delete::from("files").filter(col("storage_key").eq(key.as_str()))).await?;
+    db().delete(Delete::from("files").index("files_storage_key_idx", KeyRange::eq([key.as_str()]))).await?;
     storage::remove(&key).await?;
     Ok(())
 }

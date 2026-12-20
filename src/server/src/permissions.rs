@@ -67,6 +67,7 @@ pub fn role_rank(space_column: &str, user_id: &str) -> Expr {
 fn readable_space_ids_query(user_id: &str) -> Query {
     Query::table("space_members")
         .alias("sm")
+        .whole()
         .filter(col("sm.user_id").eq(user_id).or(col("sm.group_id").in_list(user_group_ids(user_id))))
         .select("space_id", col("sm.space_id"))
 }

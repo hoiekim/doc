@@ -30,11 +30,11 @@ const person = (changes: Partial<Person> = {}): Person => {
 
 const enter = (who: Person, options: SignInOptions = {}) => signIn(t.base, idp, who, options);
 const userBySub = async (sub: string): Promise<Record<string, any> | undefined> =>
-  selectOne(Query.table("users").filter(col("auth_sub").eq(sub)));
+  selectOne(Query.table("users").whole().filter(col("auth_sub").eq(sub)));
 
 /** Makes the session's re-check due `minutesAgo` minutes ago. */
 const due = (client: Client, minutesAgo: number) =>
-  t.db.update(Update.table("sessions").filter(col("token_hash").eq(sha256Hex(client.cookie!))).set("auth_recheck_at", now().sub(minutes(minutesAgo))));
+  t.db.update(Update.table("sessions").whole().filter(col("token_hash").eq(sha256Hex(client.cookie!))).set("auth_recheck_at", now().sub(minutes(minutesAgo))));
 
 const refreshes = () => idp.seen("token").filter((request) => request.form.get("grant_type") === "refresh_token");
 
@@ -295,7 +295,7 @@ describe("POST /auth/events", () => {
     const user = (await userBySub(sub))!;
     // Ended, not deactivated or deleted: the provider refuses their sign-in itself.
     expect(user.deactivated_at).toBeNull();
-    expect(await select(Query.table("sessions").filter(col("user_id").eq(user.id)).columns(["id"]))).toHaveLength(0);
+    expect(await select(Query.table("sessions").whole().filter(col("user_id").eq(user.id)).columns(["id"]))).toHaveLength(0);
   };
 
   test("session.ended ends the sessions started from that provider session, and closes their sockets", async () => {
@@ -746,7 +746,7 @@ describe("members linked to the provider", () => {
     expect((await alice.post("/members/deactivate", { userId: id })).body).toEqual({ data: {} });
     expect(await socket.closed).toEqual({ code: 4001, reason: "signed out" });
     expect((await client.get("/me")).status).toBe(401);
-    expect(await select(Query.table("sessions").filter(col("user_id").eq(id)).columns(["id"]))).toHaveLength(0);
+    expect(await select(Query.table("sessions").whole().filter(col("user_id").eq(id)).columns(["id"]))).toHaveLength(0);
     const refused = await enter(who);
     expect(refused.location).toBe("/login?sso_error=deactivated");
     expect(refused.client.cookie).toBeNull();

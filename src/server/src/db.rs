@@ -88,13 +88,53 @@ pub fn json(value: &serde_json::Value) -> Value {
     Value::Json(clean_json(value))
 }
 
-fn clean_json(value: &serde_json::Value) -> serde_json::Value {
+fn clean_json(value: &serde_json::Value) -> hoie_database_client::Json {
+    use hoie_database_client::{Json, JsonNumber};
     use serde_json::Value as J;
     match value {
-        J::String(s) => J::String(crate::jsutil::to_text(s).into_owned()),
-        J::Array(items) => J::Array(items.iter().map(clean_json).collect()),
-        J::Object(map) => J::Object(map.iter().map(|(k, v)| (crate::jsutil::to_text(k).into_owned(), clean_json(v))).collect()),
-        other => other.clone(),
+        J::Null => Json::Null,
+        J::Bool(b) => Json::Bool(*b),
+        J::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                Json::Number(JsonNumber::from(i))
+            } else if let Some(u) = n.as_u64() {
+                Json::Number(JsonNumber::from(u))
+            } else if let Some(f) = n.as_f64() {
+                JsonNumber::from_f64(f).map(Json::Number).unwrap_or(Json::Null)
+            } else {
+                Json::Null
+            }
+        }
+        J::String(s) => Json::String(crate::jsutil::to_text(s).into_owned()),
+        J::Array(items) => Json::Array(items.iter().map(clean_json).collect()),
+        J::Object(map) => Json::Object(
+            map.iter()
+                .map(|(k, v)| (crate::jsutil::to_text(k).into_owned(), clean_json(v)))
+                .collect(),
+        ),
+    }
+}
+
+fn json_to_serde(value: hoie_database_client::Json) -> serde_json::Value {
+    use hoie_database_client::Json;
+    use serde_json::Value as J;
+    match value {
+        Json::Null => J::Null,
+        Json::Bool(b) => J::Bool(b),
+        Json::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                J::Number(serde_json::Number::from(i))
+            } else if let Some(u) = n.as_u64() {
+                J::Number(serde_json::Number::from(u))
+            } else if let Some(f) = n.as_f64() {
+                serde_json::Number::from_f64(f).map(J::Number).unwrap_or(J::Null)
+            } else {
+                J::Null
+            }
+        }
+        Json::String(s) => J::String(s),
+        Json::Array(items) => J::Array(items.into_iter().map(json_to_serde).collect()),
+        Json::Object(map) => J::Object(map.into_iter().map(|(k, v)| (k, json_to_serde(v))).collect()),
     }
 }
 
@@ -160,7 +200,8 @@ impl From<Value> for Cell {
             Value::Uuid(bytes) => Cell::Text(uuid::Uuid::from_bytes(bytes).hyphenated().to_string()),
             Value::Timestamp(t) => Cell::Time(t),
             Value::Date(days) => Cell::Time(i64::from(days) * DAY_MICROS),
-            Value::Json(mut json) => {
+            Value::Json(json) => {
+                let mut json = json_to_serde(json);
                 normalize_numbers(&mut json);
                 Cell::Json(json)
             }

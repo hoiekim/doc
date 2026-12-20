@@ -73,7 +73,7 @@ const emailedAt = async (pageId: string) =>
     (
       await select(
         Query.table("notifications")
-          .alias("n")
+          .alias("n").whole()
           .filter(col("n.page_id").eq(pageId))
           .join(Query.table("users").alias("u").key([col("n.user_id")]))
           .columns(["u.name", "n.kind", "n.emailed_at"]),
@@ -135,7 +135,7 @@ describe("a new comment", () => {
     for (const who of [bob, ex, gina, dave, owner]) expect(await about(who, page)).toEqual([]);
     const rows = await select(
       Query.table("notifications")
-        .alias("n")
+        .alias("n").whole()
         .filter(col("n.page_id").eq(page.id))
         .join(Query.table("users").alias("u").key([col("n.user_id")]))
         .orderBy(col("u.name"))
@@ -183,7 +183,7 @@ describe("a new comment", () => {
     for (const who of [bob, dave]) expect(await about(who, page)).toEqual([]);
     const rows = await select(
       Query.table("notifications")
-        .alias("n")
+        .alias("n").whole()
         .filter(col("n.page_id").eq(page.id))
         .join(Query.table("users").alias("u").key([col("n.user_id")]))
         .orderBy(col("u.name"))
@@ -273,7 +273,7 @@ describe("editing, resolving and deleting comments", () => {
     expect((await mailed("Quiet changes", 2)).map((mail) => mail.to)).toEqual(["owner@example.com", "owner@example.com"]);
     data(await alice.client.post(`/comments/${first.id}/delete`));
     expect(await about(owner, page)).toEqual([notification("comment.created", alice.user, page, second)]);
-    const { n } = (await selectOne(Query.table("notifications").filter(col("page_id").eq(page.id)).select("n", count())))!;
+    const { n } = (await selectOne(Query.table("notifications").whole().filter(col("page_id").eq(page.id)).select("n", count())))!;
     expect(n).toBe(1);
   });
 });
@@ -338,7 +338,7 @@ describe("notification emails", () => {
       notification("comment.reply", bob.user, page, reply),
     ]);
     const stamps = await select(
-      Query.table("notifications")
+      Query.table("notifications").whole()
         .filter(col("user_id").eq(noComments.id).and(col("page_id").eq(page.id)))
         .orderBy(col("created_at"))
         .columns(["kind"])
@@ -490,7 +490,7 @@ describe("GET /notifications", () => {
     const all = await inbox(many, "?limit=100");
     expect(all).toHaveLength(32);
     const expected = (
-      await select(Query.table("notifications").filter(col("user_id").eq(many.id)).orderBy(col("created_at").desc()).orderBy(col("id")).columns(["id"]))
+      await select(Query.table("notifications").whole().filter(col("user_id").eq(many.id)).orderBy(col("created_at").desc()).orderBy(col("id")).columns(["id"]))
     ).map((r) => r.id);
     expect(all.map((n) => n.id)).toEqual(expected);
     expect(firstPage.map((n) => n.id)).toEqual(expected.slice(0, 30));
@@ -520,7 +520,7 @@ describe("GET /notifications", () => {
     });
 
     test("read marks the given notifications of the user as read, once", async () => {
-      const othersId = (await selectOne(Query.table("notifications").filter(col("user_id").ne(lister.id).and(col("read_at").isNull())).columns(["id"])))!.id;
+      const othersId = (await selectOne(Query.table("notifications").whole().filter(col("user_id").ne(lister.id).and(col("read_at").isNull())).columns(["id"])))!.id;
       const res = await lister.client.post("/notifications/read", { ids: [ids.created, ids.created!.toUpperCase(), ids.reply, othersId, NO_SUCH_ID] });
       expect(res.status).toBe(200);
       expect(res.body).toEqual({ data: {} });
@@ -552,7 +552,7 @@ describe("GET /notifications", () => {
 
     test("read-all marks everything of the user as read, and nothing of anyone else", async () => {
       const { before } = (await selectOne(
-        Query.table("notifications").filter(col("user_id").ne(lister.id).and(col("read_at").isNull())).select("before", count()),
+        Query.table("notifications").whole().filter(col("user_id").ne(lister.id).and(col("read_at").isNull())).select("before", count()),
       ))!;
       const res = await lister.client.post("/notifications/read-all");
       expect(res.status).toBe(200);
@@ -564,7 +564,7 @@ describe("GET /notifications", () => {
       expect(all.find((n) => n.id === ids.updated).readAt).toBe("2025-06-02T08:30:00.987Z");
       for (const n of all) expect(n.readAt).toEqual(anyTime());
       const { after } = (await selectOne(
-        Query.table("notifications").filter(col("user_id").ne(lister.id).and(col("read_at").isNull())).select("after", count()),
+        Query.table("notifications").whole().filter(col("user_id").ne(lister.id).and(col("read_at").isNull())).select("after", count()),
       ))!;
       expect(after).toBe(before);
       expect(before).toBeGreaterThan(0);

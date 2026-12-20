@@ -714,12 +714,12 @@ describe("POST /pages/:id/delete-permanently", () => {
       pages: await countOf(Query.table("pages").keys([[root.id], [child.id], [trashedChild.id]])),
       files: await countOf(Query.table("files").keys([[rootFile.id], [childFile.id], [trashedFile.id]])),
       kept_files: await countOf(Query.table("files").key([keptFile.id])),
-      comments: await countOf(Query.table("comments").filter(col("page_id").eq(child.id))),
-      labels: await countOf(Query.table("page_labels").filter(col("page_id").eq(child.id))),
-      favorites: await countOf(Query.table("favorites").filter(col("page_id").eq(child.id))),
-      versions: await countOf(Query.table("page_versions").filter(col("page_id").eq(child.id))),
-      watchers: await countOf(Query.table("watchers").filter(col("page_id").inList([Uuid.parse(root.id), Uuid.parse(child.id)]))),
-      links: await countOf(Query.table("page_links").filter(col("target_id").eq(root.id))),
+      comments: await countOf(Query.table("comments").whole().filter(col("page_id").eq(child.id))),
+      labels: await countOf(Query.table("page_labels").whole().filter(col("page_id").eq(child.id))),
+      favorites: await countOf(Query.table("favorites").whole().filter(col("page_id").eq(child.id))),
+      versions: await countOf(Query.table("page_versions").whole().filter(col("page_id").eq(child.id))),
+      watchers: await countOf(Query.table("watchers").whole().filter(col("page_id").inList([Uuid.parse(root.id), Uuid.parse(child.id)]))),
+      links: await countOf(Query.table("page_links").whole().filter(col("target_id").eq(root.id))),
     };
     expect(counts).toEqual({ pages: 0, files: 0, kept_files: 1, comments: 0, labels: 0, favorites: 0, versions: 0, watchers: 0, links: 0 });
     expect(data(await owner.get(`/pages/${bystander.id}/links`))).toEqual([]);
@@ -1113,14 +1113,14 @@ describe("POST /pages/:id/duplicate", () => {
       }
     });
     const copy = data(await owner.post(`/pages/${root.id}/duplicate`)).page;
-    const n = (await selectOne(Query.table("pages").filter(col("parent_id").eq(copy.id)).select("n", count()), t.db))!.n;
+    const n = (await selectOne(Query.table("pages").whole().filter(col("parent_id").eq(copy.id)).select("n", count()), t.db))!.n;
     expect(n).toBe(1999);
     // A page without content is copied without content.
-    const kid = await selectOne(Query.table("pages").filter(col("parent_id").eq(copy.id)).columns(["content", "text_content"]), t.db);
+    const kid = await selectOne(Query.table("pages").whole().filter(col("parent_id").eq(copy.id)).columns(["content", "text_content"]), t.db);
     expect(kid).toEqual({ content: null, text_content: "" });
     await createPage(owner, { spaceId: space.id, parentId: root.id, title: "One too many" });
     expectError(await owner.post(`/pages/${root.id}/duplicate`), 413, "too_large", "Cannot duplicate more than 2000 pages at once");
-    const total = (await selectOne(Query.table("pages").filter(col("space_id").eq(space.id)).select("total", count()), t.db))!.total;
+    const total = (await selectOne(Query.table("pages").whole().filter(col("space_id").eq(space.id)).select("total", count()), t.db))!.total;
     expect(total).toBe(2001 + 2000);
   }, 20_000);
 });

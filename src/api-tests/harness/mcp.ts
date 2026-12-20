@@ -134,4 +134,4 @@ export const pageSummary = (page: Record<string, unknown>) =>
   );
 
 export const grantRows = (clientId: string) =>
-  select(Query.table("sessions").filter(col("client_id").eq(clientId)).columns(["id", "code_hash", "access_hash", "refresh_hash", "expires_at"]));
+  select(Query.table("sessions").whole().filter(col("client_id").eq(clientId)).columns(["id", "code_hash", "access_hash", "refresh_hash", "expires_at"]));

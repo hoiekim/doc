@@ -20,6 +20,7 @@ pub fn space_query(user_id: &str) -> Query {
     );
     Query::table("spaces")
         .alias("s")
+        .whole()
         .columns(["s.id", "s.name", "s.slug", "s.description", "s.icon", "s.settings", "s.created_at"])
         .select("rank", role_rank("s.id", user_id))
         .select("member_count", member_count)

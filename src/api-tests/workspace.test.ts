@@ -135,7 +135,7 @@ describe("POST /workspace/update", () => {
       const res = await update({ emailDomains: ["Example.COM", "@acme.io", "  sub.example.co.uk ", "example.com", "@EXAMPLE.com", "xn--bcher-kva.example", "1st.example", "a-b.example"] });
       expect(res.status).toBe(200);
       expect(res.body.data.workspace.emailDomains).toEqual(["example.com", "acme.io", "sub.example.co.uk", "xn--bcher-kva.example", "1st.example", "a-b.example"]);
-      expect((await selectOne(Query.table("workspace").columns(["email_domains"])))!.email_domains).toEqual(["example.com", "acme.io", "sub.example.co.uk", "xn--bcher-kva.example", "1st.example", "a-b.example"]);
+      expect((await selectOne(Query.table("workspace").whole().columns(["email_domains"])))!.email_domains).toEqual(["example.com", "acme.io", "sub.example.co.uk", "xn--bcher-kva.example", "1st.example", "a-b.example"]);
       expect((await workspace(member)).emailDomains).toEqual(res.body.data.workspace.emailDomains);
     });
 
@@ -221,7 +221,7 @@ describe("POST /workspace/update", () => {
       // Absent leaves them, and members read them with the workspace.
       expect((await update({ name: "Acme" })).body.data.workspace.settings).toEqual(steps[steps.length - 1]![1]);
       expect((await workspace(member)).settings).toEqual(steps[steps.length - 1]![1]);
-      expect((await selectOne(Query.table("workspace").columns(["settings"])))!.settings).toEqual(steps[steps.length - 1]![1]);
+      expect((await selectOne(Query.table("workspace").whole().columns(["settings"])))!.settings).toEqual(steps[steps.length - 1]![1]);
     });
 
     test("a number written as 30.0 or 1e2 is an integer", async () => {
@@ -306,7 +306,7 @@ describe("POST /workspace/logo and /workspace/logo/remove", () => {
     expect([...readFileSync(imagePath(t, url))]).toEqual([...bytes]);
     expect(
       await select(
-        Query.table("files")
+        Query.table("files").whole()
           .filter(col("purpose").eq("workspace-logo"))
           .columns(["purpose", "page_id", "space_id", "uploader_id", "name", "mime", "size", "storage_key"]),
       ),
@@ -341,7 +341,7 @@ describe("POST /workspace/logo and /workspace/logo/remove", () => {
     expectError(await owner.upload("/workspace/logo", { file: imageFile(big) }), 413, "payload_too_large", "Images must be at most 10 MB");
     expect((await workspace()).logoUrl).toBe(url);
     expect(imageStored(t, url)).toBe(true);
-    expect(await select(Query.table("files").filter(col("purpose").eq("workspace-logo")).select("n", count()))).toEqual([{ n: 1 }]);
+    expect(await select(Query.table("files").whole().filter(col("purpose").eq("workspace-logo")).select("n", count()))).toEqual([{ n: 1 }]);
   });
 
   test("members can neither upload nor remove the logo", async () => {
@@ -360,7 +360,7 @@ describe("POST /workspace/logo and /workspace/logo/remove", () => {
     expectBody(res, 200, { data: { workspace: { ...(await workspace()), logoUrl: null } } });
     expectApiHeaders(res.headers);
     expect(imageStored(t, url)).toBe(false);
-    expect(await select(Query.table("files").filter(col("purpose").eq("workspace-logo")).columns(["id"]))).toEqual([]);
+    expect(await select(Query.table("files").whole().filter(col("purpose").eq("workspace-logo")).columns(["id"]))).toEqual([]);
     expectError(await t.client().get(url.slice("/api".length)), 404, "not_found", "Image not found");
     expectBody(await t.client().get("/workspace/public"), 200, { data: { name: "Acme", logoUrl: null } });
     expectBody(await owner.post("/workspace/logo/remove"), 200, { data: { workspace: await workspace() } });

@@ -48,7 +48,7 @@ fn updated_at() -> ColumnDef {
 
 /// A JSON column that starts as `{}`.
 fn object(name: &str) -> ColumnDef {
-    ColumnDef::new(name, Type::Json).default(Value::Json(json!({})))
+    ColumnDef::new(name, Type::Json).default(Value::Json(hoie_database_client::Json::Object(Default::default())))
 }
 
 /// A list column that starts empty.
@@ -133,6 +133,7 @@ pub fn tables() -> Vec<TableDef> {
         .primary_key(["id"])
         .unique("user_tokens_token_hash_key", ["token_hash"])
         .index(IndexDef::new("user_tokens_user_idx").on(["user_id", "purpose"]))
+        .index(IndexDef::new("user_tokens_expires_idx").on(["expires_at"]))
         .foreign_key(["user_id"], "users", OnDelete::Cascade);
 
     // MCP connectors registered through dynamic client registration (`mcp::grants`).
@@ -274,6 +275,7 @@ pub fn tables() -> Vec<TableDef> {
         .index(IndexDef::new("pages_parent_idx").on(["parent_id", "position", "id"]))
         .index(IndexDef::new("pages_updated_idx").on_desc("updated_at").on(["id"]).filter(col("deleted_at").is_null()))
         .index(IndexDef::new("pages_deleted_idx").on(["space_id", "deleted_at"]).filter(col("deleted_at").is_not_null()))
+        .index(IndexDef::new("pages_deleted_at_idx").on(["deleted_at"]).filter(col("deleted_at").is_not_null()))
         // Titles weigh more than text, as Postgres' weights A and B did.
         .index(IndexDef::new("pages_search").full_text(
             TextConfig::Simple,
@@ -335,6 +337,8 @@ pub fn tables() -> Vec<TableDef> {
         .column(updated_at())
         .primary_key(["id"])
         .index(IndexDef::new("files_page_idx").on(["page_id"]))
+        .index(IndexDef::new("files_space_idx").on(["space_id"]))
+        .index(IndexDef::new("files_storage_key_idx").on(["storage_key"]))
         .foreign_key(["page_id"], "pages", OnDelete::SetNull)
         .foreign_key(["space_id"], "spaces", OnDelete::SetNull)
         .foreign_key(["uploader_id"], "users", OnDelete::SetNull)

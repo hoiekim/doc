@@ -71,7 +71,7 @@ describe("POST /bases/:id/views", () => {
     expect(((await bare.json()) as any).data).toEqual({ id: expect.stringMatching(UUID), name: "View", type: "table", config: {}, position: "a2" });
     const views = (await getBase(owner, base.id)).views;
     expect(views).toEqual([base.views[0]!, res.body.data, expect.objectContaining({ position: "a2" })]);
-    const rows = await select(Query.table("base_views").filter(col("page_id").eq(base.id)).orderBy(col("position")).columns(["creator_id"]));
+    const rows = await select(Query.table("base_views").whole().filter(col("page_id").eq(base.id)).orderBy(col("position")).columns(["creator_id"]));
     expect(rows.map((r) => r.creator_id)).toEqual([ownerId, writerId, ownerId]);
     // The new view goes after the largest position.
     ok(await update(base.id, base.views[0]!.id, { position: "z" }));

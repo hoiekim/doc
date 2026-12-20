@@ -42,6 +42,7 @@ async fn suggest(ctx: &mut Ctx) -> Result<Reply> {
         db().query(
             Query::table("users")
                 .alias("u")
+                .whole()
                 .filter(col("u.deactivated_at").is_null())
                 .filter(col("u.name").lower().like(db::text(&contains)).or(col("u.email").lower().like(db::text(&contains))))
                 .order_by(col("u.name").lower().like(db::text(&prefix)).desc())

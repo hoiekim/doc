@@ -221,7 +221,7 @@ describe("two copies of the server, one after the other leading realtime", () =>
   test("a leader whose lease is taken closes its sockets with 1013, and leads again once the lease is free", async () => {
     const editor = await connect(onSecond);
     await join(editor, page.id, 4);
-    await second.db.update(Update.table("realtime_leader").set("holder", "someone else").set("expires_at", now().add(hours(1))));
+    await second.db.update(Update.table("realtime_leader").whole().set("holder", "someone else").set("expires_at", now().add(hours(1))));
     // The editor sends nothing: it is turned away at the next renewal, not at its next message.
     const closed = await Promise.race([editor.closed, Bun.sleep(6000).then(() => "still open")]);
     expect(closed).toEqual({ code: 1013, reason: "not the realtime leader" });
@@ -235,7 +235,7 @@ describe("two copies of the server, one after the other leading realtime", () =>
     // The row is left alone while someone else holds it.
     expect((await leaseRows(second.db)).map((row) => row.holder)).toEqual(["someone else"]);
 
-    await second.db.delete(Delete.from("realtime_leader"));
+    await second.db.delete(Delete.from("realtime_leader").whole());
     expect(await untilLeading(onSecond, 4000)).toBeLessThan(3000);
     expect(msgs(second).filter((m) => m === "leading realtime")).toHaveLength(2);
   }, 20_000);

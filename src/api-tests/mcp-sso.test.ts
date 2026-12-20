@@ -110,7 +110,7 @@ describe("Allow with single sign-on", () => {
       expect.stringMatching(/^__Host-login=[A-Za-z0-9_-]+; Path=\/; Secure; HttpOnly; SameSite=Lax; Max-Age=300$/),
       expect.stringMatching(/^__Host-mcp-consent=consent\.[0-9a-f-]{36}\.[A-Za-z0-9_-]{43}; Path=\/; Secure; HttpOnly; SameSite=Lax; Max-Age=300$/),
     ]);
-    const held = await select(Query.table("oauth_consents").filter(col("client_id").eq(c.clientId)).columns(["login_state"]));
+    const held = await select(Query.table("oauth_consents").whole().filter(col("client_id").eq(c.clientId)).columns(["login_state"]));
     expect(held).toEqual([{ login_state: provider.searchParams.get("state") }]);
 
     const who = person({ sid: "ses_connect" });
@@ -122,14 +122,14 @@ describe("Allow with single sign-on", () => {
     expect(back).toEqual({ code: expect.stringMatching(tokenOf("code")), state: "st-1", iss: BASE });
     // The browser itself is not signed in, and the consent is spent.
     expect(browser.cookie).toBeNull();
-    expect(await select(Query.table("oauth_consents").filter(col("client_id").eq(c.clientId)).columns(["id"]))).toEqual([]);
+    expect(await select(Query.table("oauth_consents").whole().filter(col("client_id").eq(c.clientId)).columns(["id"]))).toEqual([]);
 
     const tokens = await json(await exchange(app, c, back.code!));
     expect(tokens.status).toBe(200);
     expect(await json(await ping(app, tokens.body.access_token))).toEqual({ status: 200, body: { jsonrpc: "2.0", id: 1, result: {} } });
     // The grant keeps the provider's session, to follow it.
     const [grant] = await select(
-      Query.table("sessions").filter(col("client_id").eq(c.clientId)).columns(["auth_sid", "auth_refresh_token", "auth_recheck_at", "connector"]),
+      Query.table("sessions").whole().filter(col("client_id").eq(c.clientId)).columns(["auth_sid", "auth_refresh_token", "auth_recheck_at", "connector"]),
     );
     expect(grant).toEqual({
       auth_sid: "ses_connect",
@@ -137,8 +137,8 @@ describe("Allow with single sign-on", () => {
       auth_recheck_at: expect.any(Date),
       connector: { client: "Agent", redirectUri: REDIRECT, state: "st-1", challenge: c.params.code_challenge, redirectGiven: true, access: "read", via: "sso" },
     });
-    const [user] = await select(Query.table("users").filter(col("auth_sub").eq(who.sub)).columns(["id"]));
-    expect(await select(Query.table("sessions").filter(col("user_id").eq(user!.id)).columns(["client_id"]))).toEqual([{ client_id: c.clientId }]);
+    const [user] = await select(Query.table("users").whole().filter(col("auth_sub").eq(who.sub)).columns(["id"]));
+    expect(await select(Query.table("sessions").whole().filter(col("user_id").eq(user!.id)).columns(["client_id"]))).toEqual([{ client_id: c.clientId }]);
   });
 
   test("the access the person chose is held through the provider's sign-in and granted", async () => {
@@ -147,7 +147,7 @@ describe("Allow with single sign-on", () => {
     const browser = t.client();
     const res = await decideSso(browser, c, { access: "write" });
     expect(res.status).toBe(302);
-    const [held] = await select(Query.table("oauth_consents").filter(col("client_id").eq(c.clientId)).columns(["request"]));
+    const [held] = await select(Query.table("oauth_consents").whole().filter(col("client_id").eq(c.clientId)).columns(["request"]));
     expect(held!.request.access).toBe("write");
     const back = backAtClient((await comeBack(browser, new URL(res.headers.get("location")!), person())).location);
     const tokens = await json(await exchange(app, c, back.code!));
@@ -161,7 +161,7 @@ describe("Allow with single sign-on", () => {
         scope: "doc.read doc.write",
       },
     });
-    const [grant] = await select(Query.table("sessions").filter(col("client_id").eq(c.clientId)).columns(["connector"]));
+    const [grant] = await select(Query.table("sessions").whole().filter(col("client_id").eq(c.clientId)).columns(["connector"]));
     expect(grant!.connector.access).toBe("write");
   });
 
@@ -201,7 +201,7 @@ describe("Allow with single sign-on", () => {
   test("a deactivated account cannot connect", async () => {
     const who = person();
     await signIn(t.base, idp, who);
-    const [user] = await select(Query.table("users").filter(col("auth_sub").eq(who.sub)).columns(["id"]));
+    const [user] = await select(Query.table("users").whole().filter(col("auth_sub").eq(who.sub)).columns(["id"]));
     expect((await owner.post("/members/deactivate", { userId: user!.id })).status).toBe(200);
     const c = await connector(t.client());
     const browser = t.client();
@@ -222,7 +222,7 @@ describe("Allow with single sign-on", () => {
       const c = await connector(t.client());
       const browser = t.client();
       const { provider } = await startConsent(browser, c);
-      await t.db.update(Update.table("oauth_consents").filter(col("client_id").eq(c.clientId)).set("expires_at", now().sub(minutes(1))));
+      await t.db.update(Update.table("oauth_consents").whole().filter(col("client_id").eq(c.clientId)).set("expires_at", now().sub(minutes(1))));
       const res = await browser.fetch(idp.authorize(provider, person()).callback);
       expect(res.status).toBe(400);
       expect(res.headers.getSetCookie()).toEqual([CLEARED_CONSENT, CLEARED_LOGIN]);
@@ -264,7 +264,7 @@ describe("Allow with single sign-on", () => {
     const browser = t.client();
     const { provider } = await startConsent(browser, c);
     const back = backAtClient((await comeBack(browser, provider, person())).location);
-    await t.db.update(Update.table("sessions").filter(col("client_id").eq(c.clientId)).set("auth_recheck_at", now().sub(minutes(1))));
+    await t.db.update(Update.table("sessions").whole().filter(col("client_id").eq(c.clientId)).set("auth_recheck_at", now().sub(minutes(1))));
     idp.refreshTokens.clear();
     expect(await json(await exchange(app, c, back.code!))).toEqual({
       status: 400,
@@ -302,7 +302,7 @@ describe("a grant made through the provider", () => {
   test("ends when the re-check of access finds the provider refuses it", async () => {
     const who = person();
     const { app, c, access } = await connectAs(who);
-    await t.db.update(Update.table("sessions").filter(col("client_id").eq(c.clientId)).set("auth_recheck_at", now().sub(minutes(1))));
+    await t.db.update(Update.table("sessions").whole().filter(col("client_id").eq(c.clientId)).set("auth_recheck_at", now().sub(minutes(1))));
     // The provider no longer honours the refresh token the grant holds.
     idp.refreshTokens.clear();
     expect((await ping(app, access)).status).toBe(401);
@@ -311,7 +311,7 @@ describe("a grant made through the provider", () => {
 
   test("is not refreshed once the re-check finds the provider refuses it", async () => {
     const { app, c, refresh } = await connectAs(person());
-    await t.db.update(Update.table("sessions").filter(col("client_id").eq(c.clientId)).set("auth_recheck_at", now().sub(minutes(1))));
+    await t.db.update(Update.table("sessions").whole().filter(col("client_id").eq(c.clientId)).set("auth_recheck_at", now().sub(minutes(1))));
     idp.refreshTokens.clear();
     expect(await json(await tokenRequest(app, { grant_type: "refresh_token", refresh_token: refresh, client_id: c.clientId }))).toEqual({
       status: 400,
@@ -323,9 +323,9 @@ describe("a grant made through the provider", () => {
   test("goes on when the re-check succeeds", async () => {
     const who = person();
     const { app, c, access } = await connectAs(who);
-    await t.db.update(Update.table("sessions").filter(col("client_id").eq(c.clientId)).set("auth_recheck_at", now().sub(minutes(1))));
+    await t.db.update(Update.table("sessions").whole().filter(col("client_id").eq(c.clientId)).set("auth_recheck_at", now().sub(minutes(1))));
     expect((await ping(app, access)).status).toBe(200);
-    const [row] = await select(Query.table("sessions").filter(col("client_id").eq(c.clientId)).columns(["auth_recheck_at"]));
+    const [row] = await select(Query.table("sessions").whole().filter(col("client_id").eq(c.clientId)).columns(["auth_recheck_at"]));
     expect(row!.auth_recheck_at.getTime()).toBeGreaterThan(Date.now());
   });
 });

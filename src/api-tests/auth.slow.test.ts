@@ -41,13 +41,13 @@ describe.skipIf(process.env.API_TEST_SKIP_SLOW === "1")("about a minute after th
       const revoked = await fresh();
       const revokedSocket = await connect(revoked);
       const keeperSocket = await connect(keeper);
-      const revokedId = (await selectOne(Query.table("sessions").filter(col("token_hash").eq(sha256(revoked.cookie!))).columns(["id"])))!.id;
+      const revokedId = (await selectOne(Query.table("sessions").whole().filter(col("token_hash").eq(sha256(revoked.cookie!))).columns(["id"])))!.id;
       await keeper.post("/auth/sessions/revoke", { id: revokedId });
 
       // A session that expires.
       const expiring = await fresh();
       const expiringSocket = await connect(expiring);
-      await t.db.update(Update.table("sessions").filter(col("token_hash").eq(sha256(expiring.cookie!))).set("expires_at", now().sub(seconds(1))));
+      await t.db.update(Update.table("sessions").whole().filter(col("token_hash").eq(sha256(expiring.cookie!))).set("expires_at", now().sub(seconds(1))));
 
       // The other session of someone who changes their password.
       const { client: changer } = await t.addMember(owner, "slow-changer@example.com");
@@ -78,16 +78,16 @@ describe.skipIf(process.env.API_TEST_SKIP_SLOW === "1")("about a minute after th
       expect(ended).toEqual(Array(4).fill({ code: 4001, reason: "signed out" }));
 
       await until(
-        async () => !(await selectOne(Query.table("sessions").filter(col("token_hash").eq("expired-session")).columns(["id"]))),
+        async () => !(await selectOne(Query.table("sessions").whole().filter(col("token_hash").eq("expired-session")).columns(["id"]))),
         20_000,
         "the expired session to be deleted",
       );
       await until(
-        async () => !(await selectOne(Query.table("user_tokens").filter(col("token_hash").eq("expired-link")).columns(["id"]))),
+        async () => !(await selectOne(Query.table("user_tokens").whole().filter(col("token_hash").eq("expired-link")).columns(["id"]))),
         20_000,
         "the expired reset link to be deleted",
       );
-      expect(await select(Query.table("sessions").filter(col("token_hash").eq(sha256(expiring.cookie!))).columns(["id"]))).toEqual([]);
+      expect(await select(Query.table("sessions").whole().filter(col("token_hash").eq(sha256(expiring.cookie!))).columns(["id"]))).toEqual([]);
 
       // What is live was left alone: sessions, their sockets and the reset link.
       for (const socket of [keeperSocket, changerSocket]) {
@@ -97,7 +97,7 @@ describe.skipIf(process.env.API_TEST_SKIP_SLOW === "1")("about a minute after th
       }
       expect((await keeper.get("/me")).status).toBe(200);
       expect((await owner.get("/me")).status).toBe(200);
-      expect(await select(Query.table("user_tokens").filter(col("token_hash").eq(sha256(liveToken))).columns(["id"]))).toHaveLength(1);
+      expect(await select(Query.table("user_tokens").whole().filter(col("token_hash").eq(sha256(liveToken))).columns(["id"]))).toHaveLength(1);
       expect((await t.client().post("/auth/reset-password", { token: liveToken, password: "third-password" })).status).toBe(200);
     },
     120_000,

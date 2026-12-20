@@ -717,13 +717,13 @@ describe("the session cookie", () => {
     const long = t.client();
     long.cookie = at101;
     expectBody(await long.get("/me"), 401, UNAUTHORIZED);
-    await t.db.delete(Delete.from("sessions").filter(col("token_hash").inList([sha256(at100), sha256(at101)])));
+    await t.db.delete(Delete.from("sessions").whole().filter(col("token_hash").inList([sha256(at100), sha256(at101)])));
   });
 
   test("the database holds the SHA-256 of the cookie, never the cookie", async () => {
     const client = await signIn(t, "member@example.com", "member-password");
     expect(client.cookie).toMatch(TOKEN);
-    const rows = await select(Query.table("sessions").filter(col("user_id").eq(memberUser.id)).columns(["token_hash"]));
+    const rows = await select(Query.table("sessions").whole().filter(col("user_id").eq(memberUser.id)).columns(["token_hash"]));
     expect(rows.map((row) => row.token_hash)).toContain(sha256(client.cookie!));
     expect(rows.every((row) => /^[0-9a-f]{64}$/.test(row.token_hash))).toBe(true);
     // The hash itself is not a session.
@@ -734,12 +734,12 @@ describe("the session cookie", () => {
 
   test("an expired session is no session; the cookie is not cleared for it", async () => {
     const client = await signIn(t, "member@example.com", "member-password");
-    await t.db.update(Update.table("sessions").filter(col("token_hash").eq(sha256(client.cookie!))).set("expires_at", now().sub(seconds(1))));
+    await t.db.update(Update.table("sessions").whole().filter(col("token_hash").eq(sha256(client.cookie!))).set("expires_at", now().sub(seconds(1))));
     const res = await client.get("/me");
     expectBody(res, 401, UNAUTHORIZED);
     expect(res.headers.getSetCookie()).toEqual([]);
     // Nothing brings it back but a new expiry.
-    await t.db.update(Update.table("sessions").filter(col("token_hash").eq(sha256(client.cookie!))).set("expires_at", now().add(hours(1))));
+    await t.db.update(Update.table("sessions").whole().filter(col("token_hash").eq(sha256(client.cookie!))).set("expires_at", now().add(hours(1))));
     expect((await client.get("/me")).status).toBe(200);
   });
 
@@ -759,7 +759,7 @@ describe("the session cookie", () => {
     const hash = sha256(client.cookie!);
     const socket = await connect(client);
     await t.db.update(
-      Update.table("sessions")
+      Update.table("sessions").whole()
         .filter(col("token_hash").eq(hash))
         .set("auth_sid", "provider-session")
         .set("auth_recheck_at", now().add(minutes(10))),
@@ -768,23 +768,23 @@ describe("the session cookie", () => {
     expectBody(res, 401, UNAUTHORIZED);
     expect(res.headers.getSetCookie()).toEqual([]);
     expect(await socket.closed).toEqual({ code: 4001, reason: "signed out" });
-    expect(await select(Query.table("sessions").filter(col("token_hash").eq(hash)).columns(["id"]))).toHaveLength(0);
+    expect(await select(Query.table("sessions").whole().filter(col("token_hash").eq(hash)).columns(["id"]))).toHaveLength(0);
   });
 
   test("a session that was used within the last minute is not refreshed", async () => {
     const client = await signIn(t, "member@example.com", "member-password");
     const hash = sha256(client.cookie!);
     await t.db.update(
-      Update.table("sessions")
+      Update.table("sessions").whole()
         .filter(col("token_hash").eq(hash))
         .set("last_seen_at", now().sub(seconds(45)))
         .set("expires_at", now().add(days(10))),
     );
-    const before = await selectOne(Query.table("sessions").filter(col("token_hash").eq(hash)).columns(["last_seen_at", "expires_at"]));
+    const before = await selectOne(Query.table("sessions").whole().filter(col("token_hash").eq(hash)).columns(["last_seen_at", "expires_at"]));
     const res = await client.get("/me");
     expect(res.status).toBe(200);
     expect(res.headers.getSetCookie()).toEqual([]);
-    const after = await selectOne(Query.table("sessions").filter(col("token_hash").eq(hash)).columns(["last_seen_at", "expires_at"]));
+    const after = await selectOne(Query.table("sessions").whole().filter(col("token_hash").eq(hash)).columns(["last_seen_at", "expires_at"]));
     expect(after).toEqual(before);
   });
 
@@ -793,7 +793,7 @@ describe("the session cookie", () => {
     const value = client.cookie!;
     const hash = sha256(value);
     await t.db.update(
-      Update.table("sessions")
+      Update.table("sessions").whole()
         .filter(col("token_hash").eq(hash))
         .set("last_seen_at", now().sub(seconds(75)))
         .set("expires_at", now().add(days(10))),
@@ -803,7 +803,7 @@ describe("the session cookie", () => {
     const finished = Date.now();
     expect(res.status).toBe(200);
     expect(res.headers.getSetCookie()).toEqual([`session=${value}; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000`]);
-    const row = (await selectOne(Query.table("sessions").filter(col("token_hash").eq(hash)).columns(["last_seen_at", "expires_at"])))!;
+    const row = (await selectOne(Query.table("sessions").whole().filter(col("token_hash").eq(hash)).columns(["last_seen_at", "expires_at"])))!;
     expect(new Date(row.last_seen_at).getTime()).toBeGreaterThanOrEqual(started - 1000);
     expect(new Date(row.last_seen_at).getTime()).toBeLessThanOrEqual(finished + 1000);
     expect(new Date(row.expires_at).getTime()).toBeGreaterThanOrEqual(started + 30 * DAY - 1000);
@@ -816,7 +816,7 @@ describe("the session cookie", () => {
     const client = await signIn(t, "member@example.com", "member-password");
     const hash = sha256(client.cookie!);
     const expected = [`session=${client.cookie}; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000`];
-    const stale = () => t.db.update(Update.table("sessions").filter(col("token_hash").eq(hash)).set("last_seen_at", now().sub(seconds(75))));
+    const stale = () => t.db.update(Update.table("sessions").whole().filter(col("token_hash").eq(hash)).set("last_seen_at", now().sub(seconds(75))));
 
     await stale();
     expect((await client.get("/health")).headers.getSetCookie()).toEqual(expected);
@@ -840,7 +840,7 @@ describe("the session cookie", () => {
     const hash = sha256(client.cookie!);
     for (const request of [() => client.get("/nope"), () => client.post("/members/role", { role: "nope" }), () => client.post("/workspace/update", { name: "X" })]) {
       await t.db.update(
-        Update.table("sessions")
+        Update.table("sessions").whole()
           .filter(col("token_hash").eq(hash))
           .set("last_seen_at", now().sub(seconds(75)))
           .set("expires_at", now().add(days(10))),
@@ -849,7 +849,7 @@ describe("the session cookie", () => {
       const res = await request();
       expect(res.status).toBeGreaterThanOrEqual(400);
       expect(res.headers.getSetCookie()).toEqual([]);
-      const row = (await selectOne(Query.table("sessions").filter(col("token_hash").eq(hash)).columns(["last_seen_at", "expires_at"])))!;
+      const row = (await selectOne(Query.table("sessions").whole().filter(col("token_hash").eq(hash)).columns(["last_seen_at", "expires_at"])))!;
       expect(new Date(row.last_seen_at).getTime()).toBeGreaterThanOrEqual(started - 1000);
       expect(new Date(row.expires_at).getTime()).toBeGreaterThanOrEqual(started + 30 * DAY - 1000);
     }
@@ -858,7 +858,7 @@ describe("the session cookie", () => {
   test("signing out with a session that is due to slide only clears the cookie", async () => {
     const client = await signIn(t, "member@example.com", "member-password");
     const value = client.cookie!;
-    await t.db.update(Update.table("sessions").filter(col("token_hash").eq(sha256(value))).set("last_seen_at", now().sub(seconds(75))));
+    await t.db.update(Update.table("sessions").whole().filter(col("token_hash").eq(sha256(value))).set("last_seen_at", now().sub(seconds(75))));
     const res = await client.post("/auth/logout");
     expect(res.status).toBe(200);
     // Both are sent, the refreshed one first, so the cleared one is what the browser keeps.
@@ -957,7 +957,7 @@ describe("a server with other settings: no trusted proxy, an https APP_URL and r
     expect(value).toMatch(TOKEN);
     expect(res.headers.getSetCookie()).toEqual([`session=${value}; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000; Secure`]);
 
-    await alt.db.update(Update.table("sessions").filter(col("token_hash").eq(sha256(value))).set("last_seen_at", now().sub(seconds(75))));
+    await alt.db.update(Update.table("sessions").whole().filter(col("token_hash").eq(sha256(value))).set("last_seen_at", now().sub(seconds(75))));
     expect((await client.get("/me")).headers.getSetCookie()).toEqual([`session=${value}; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000; Secure`]);
 
     const out = await client.post("/auth/logout");
@@ -968,7 +968,7 @@ describe("a server with other settings: no trusted proxy, an https APP_URL and r
     const { client } = await signInAlt({ "X-Forwarded-For": "203.0.113.77" });
     const sessions = await client.get("/auth/sessions");
     expect(LOOPBACK).toContain(sessions.body.data.find((s: any) => s.current).ip);
-    const row = (await selectOne(Query.table("sessions").filter(col("token_hash").eq(sha256(client.cookie!))).columns(["ip"]), alt.db))!;
+    const row = (await selectOne(Query.table("sessions").whole().filter(col("token_hash").eq(sha256(client.cookie!))).columns(["ip"]), alt.db))!;
     expect(LOOPBACK).toContain(row.ip);
     await client.post("/auth/logout");
   });

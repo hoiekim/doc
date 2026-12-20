@@ -94,7 +94,7 @@ describe("favorites", () => {
     const again = await favorites(me.client);
     expect(again.pages.map((p: any) => p.title)).toEqual(["Elsewhere", "Parent", "Child"]);
     expect(again.spaces.map((s: any) => s.name)).toEqual(["Second space", "Team"]);
-    const { n } = (await selectOne(Query.table("favorites").filter(col("user_id").eq(me.id)).select("n", count())))!;
+    const { n } = (await selectOne(Query.table("favorites").whole().filter(col("user_id").eq(me.id)).select("n", count())))!;
     expect(n).toBe(5);
   });
 
@@ -184,7 +184,7 @@ describe("favorites", () => {
     expect((await favorites(me.client)).pages).toEqual([]);
     // Deleted for good, the favorite goes with the page.
     data(await owner.post(`/pages/${a.id}/delete-permanently`));
-    const { n } = (await selectOne(Query.table("favorites").filter(col("user_id").eq(me.id)).select("n", count())))!;
+    const { n } = (await selectOne(Query.table("favorites").whole().filter(col("user_id").eq(me.id)).select("n", count())))!;
     expect(n).toBe(1);
   });
 
@@ -218,7 +218,7 @@ describe("watching a page", () => {
     // Switching on twice keeps one watch; off twice is fine too.
     data(await me.client.post(`/pages/${page.slugId}/watch`, { watching: true }));
     const watchCount = async () =>
-      (await selectOne(Query.table("watchers").filter(col("user_id").eq(me.id).and(col("page_id").eq(page.id))).select("n", count())))!.n;
+      (await selectOne(Query.table("watchers").whole().filter(col("user_id").eq(me.id).and(col("page_id").eq(page.id))).select("n", count())))!.n;
     expect(await watchCount()).toBe(1);
     expect(data(await me.client.post(`/pages/${page.id.toUpperCase()}/watch`, { watching: false }))).toEqual({});
     expect(await state(me.client)).toEqual({ data: { watching: false } });
@@ -296,7 +296,7 @@ describe("watching a space", () => {
     expect(data(await me.client.get(`/spaces/${team.id.toUpperCase()}/watch`))).toEqual({ watching: true });
     expect(data(await reader.client.get(`/spaces/${team.id}/watch`))).toEqual({ watching: false });
     expect(data(await me.client.get(`/pages/${page.id}/watch`))).toEqual({ watching: false });
-    const rows = await select(Query.table("watchers").filter(col("user_id").eq(me.id)).columns(["page_id", "space_id"]));
+    const rows = await select(Query.table("watchers").whole().filter(col("user_id").eq(me.id)).columns(["page_id", "space_id"]));
     expect(rows).toEqual([{ page_id: null, space_id: team.id }]);
     expect(data(await me.client.post(`/spaces/${team.id}/watch`, { watching: false }))).toEqual({});
     expect(data(await me.client.post(`/spaces/${team.id}/watch`, { watching: false }))).toEqual({});

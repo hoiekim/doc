@@ -665,7 +665,7 @@ describe("a shared base", () => {
 
   test("a base without views (arranged) has a null view and every row", async () => {
     const base = await newBase("No views");
-    await t.db.delete(Delete.from("base_views").filter(col("page_id").eq(base.id)));
+    await t.db.delete(Delete.from("base_views").whole().filter(col("page_id").eq(base.id)));
     const shared = await share(base.id);
     const res = await visitor().get(`/public/shares/${shared.key}`);
     expect(res.body.data.page.base.view).toBeNull();

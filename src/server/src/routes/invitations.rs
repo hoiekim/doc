@@ -272,7 +272,7 @@ async fn accept(ctx: &mut Ctx) -> Result<Reply> {
         tx.insert(
             Insert::into("group_members")
                 .columns(["group_id", "user_id"])
-                .from_query(Query::table("groups").filter(group_filter).select("group_id", col("id")).select("user_id", &created.id))
+                .from_query(Query::table("groups").whole().filter(group_filter).select("group_id", col("id")).select("user_id", &created.id))
                 .on_conflict_do_nothing(),
         )
         .await?;

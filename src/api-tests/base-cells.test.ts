@@ -140,7 +140,7 @@ describe("text and longText cells", () => {
     const surrogate = await send(`{"${text.id}":"a\\ud83db"}`);
     expect(surrogate.status).toBe(200);
     expect(surrogate.body.data.cells).toEqual({ [text.id]: "a\ufffdb" });
-    const { count: n } = (await selectOne(Query.table("base_rows").filter(col("page_id").eq(base.id)).select("count", count())))!;
+    const { count: n } = (await selectOne(Query.table("base_rows").whole().filter(col("page_id").eq(base.id)).select("count", count())))!;
     expect(n).toBe(4);
   });
 });
