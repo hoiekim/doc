@@ -60,6 +60,7 @@ describe("GET /bases/:id/export.csv", () => {
     expect(res.headers.get("content-type")).toBe("text/csv; charset=utf-8");
     expect(res.headers.get("content-disposition")).toBe(`attachment; filename="Tasks.csv"; filename*=UTF-8''Tasks.csv`);
     expect(res.headers.get("cache-control")).toBe("no-store");
+    expect(res.headers.get("x-content-type-options")).toBe("nosniff");
     expect([...res.bytes.slice(0, 3)]).toEqual([0xef, 0xbb, 0xbf]);
     expect(res.text).toBe(`${BOM}Title,Text 1,Text 2\r\n,,\r\nFirst,one,\r\n`);
     expect((await exportCsv(owner, base.slugId)).text).toBe(res.text);
