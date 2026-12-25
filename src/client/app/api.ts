@@ -2,6 +2,8 @@ import type * as T from "client/common/api-types";
 import type * as B from "client/common/bases";
 import type { Node } from "client/common/editor/model";
 
+export const MAX_FILE_SIZE = 50 * 1024 * 1024;
+
 export class ApiError extends Error {
   constructor(
     readonly status: number,
@@ -188,8 +190,12 @@ export const api = {
   resolveComment: (id: string, resolved: boolean) => post<T.CommentResponse>(`/comments/${id}/resolve`, { resolved }),
   deleteComment: (id: string) => post<object>(`/comments/${id}/delete`),
 
-  uploadFile: (file: File, pageId: string, replaceId?: string) =>
-    request<T.UploadedFile>("POST", "/files", file, { pageId, name: file.name, replaceId }),
+  uploadFile: (file: File, pageId: string, replaceId?: string) => {
+    if (file.size > MAX_FILE_SIZE) {
+      return Promise.reject(new ApiError(413, "payload_too_large", "File is too large (max 50 MiB)"));
+    }
+    return request<T.UploadedFile>("POST", "/files", file, { pageId, name: file.name, replaceId });
+  },
 
   search: (query: { q: string; spaceId?: string; titleOnly?: boolean; limit?: number; offset?: number }) => get<T.SearchResult[]>("/search", query),
   suggest: (query: { q: string; spaceId?: string; users?: boolean; pages?: boolean; limit?: number }) => get<T.Suggestions>("/search/suggest", query),
