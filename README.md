@@ -52,7 +52,7 @@ services:
     depends_on:
       - database
   database:
-    image: hoie/database:0.2.0
+    image: hoie/database:0.3.0
     environment:
       DATABASE_ADMIN_PASSWORD: admin-secret
     volumes:
