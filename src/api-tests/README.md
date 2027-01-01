@@ -66,9 +66,8 @@ Answers left unchecked, on purpose:
   answer the policy does not describe. No test needs one today; keep it that way unless the reason is written
   next to it.
 
-The table is read from the server, and one entry is marked `KNOWN SERVER GAP`: the base CSV export is the only
-answer of a route without `X-Content-Type-Options: nosniff`. It is kept as the server sends it, since the suite
-does not change the server.
+The table is read from the server. Every answer of a route carries `X-Content-Type-Options: nosniff`, the base
+CSV export included.
 
 ### 3. Strict fakes: every request the server sends out
 

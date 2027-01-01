@@ -1174,6 +1174,7 @@ async fn export_csv(ctx: &mut Ctx) -> Result<Reply> {
         &[
             ("Content-Type", "text/csv; charset=utf-8"),
             ("Content-Disposition", &disposition),
+            ("X-Content-Type-Options", "nosniff"),
             ("Cache-Control", "no-store"),
         ],
         stream_body(stream),

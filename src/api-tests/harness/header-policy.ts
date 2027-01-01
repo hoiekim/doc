@@ -165,15 +165,10 @@ export const KINDS = {
     required: { "content-type": "application/zip", "content-disposition": disposition("attachment"), ...NOSNIFF, "cache-control": "no-store" },
     cookies: ["session"],
   },
-  /**
-   * A base exported as CSV, streamed (routes/bases.rs:1051-1058).
-   * KNOWN SERVER GAP: the only answer of a route without `X-Content-Type-Options: nosniff`; every other
-   * answer the server writes carries it. Left as the server sends it (the suite does not change the
-   * server); the day it is added, move it to `required` here.
-   */
+  /** A base exported as CSV, streamed (routes/bases.rs:1144). */
   "export-csv": {
-    where: "src/server/src/routes/bases.rs:1051 (export_csv)",
-    required: { "content-type": "text/csv; charset=utf-8", "content-disposition": disposition("attachment"), "cache-control": "no-store" },
+    where: "src/server/src/routes/bases.rs:1144 (export_csv)",
+    required: { "content-type": "text/csv; charset=utf-8", "content-disposition": disposition("attachment"), ...NOSNIFF, "cache-control": "no-store" },
     cookies: ["session"],
   },
   /**
