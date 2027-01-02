@@ -25,7 +25,7 @@ use super::leader::{is_leader, on_lead_lost, release_lease, stop_leading};
 use crate::auth::{live_sessions, AuthSession, AuthUser};
 use crate::common::ids::uuid;
 use crate::config::config;
-use crate::http::{empty_body, fail, header, response, Body, Result};
+use crate::http::{empty_body, fail, header, response, AppError, Body, Result};
 use crate::logger;
 use crate::permissions::list_readable_space_ids;
 
@@ -350,6 +350,15 @@ pub async fn check_socket_sessions() -> Result<()> {
     Ok(())
 }
 
+/// Records a failed session check and returns whether to log it at `error` (which alarms).
+/// A single transient database reachability failure logs at `warn` so a brief database
+/// restart does not page; a second consecutive failure, or any non-transient error, logs
+/// at `error`.
+fn note_session_check_failure(consecutive_failures: &mut u32, error: &AppError) -> bool {
+    *consecutive_failures = consecutive_failures.saturating_add(1);
+    !error.is_transient_db() || *consecutive_failures >= 2
+}
+
 static SESSION_CHECKS: Mutex<Option<tokio::task::JoinHandle<()>>> = Mutex::new(None);
 
 /// Registers the realtime listeners and starts the periodic session check.
@@ -360,10 +369,17 @@ pub fn start_session_checks() {
         *checks = Some(tokio::spawn(async {
             let mut interval = tokio::time::interval(SESSION_CHECK);
             interval.tick().await;
+            let mut consecutive_failures = 0u32;
             loop {
                 interval.tick().await;
-                if let Err(error) = check_socket_sessions().await {
-                    logger::error("checking socket sessions failed", &error);
+                match check_socket_sessions().await {
+                    Ok(()) => consecutive_failures = 0,
+                    Err(error) if note_session_check_failure(&mut consecutive_failures, &error) => {
+                        logger::error("checking socket sessions failed", &error);
+                    }
+                    Err(error) => {
+                        logger::warn("checking socket sessions failed", json!({ "error": error.to_string() }));
+                    }
                 }
             }
         }));
@@ -420,5 +436,55 @@ mod tests {
         finish_or_stop(quick, Duration::from_secs(5)).await;
         let mut finished = finished;
         assert_eq!(finished.try_recv(), Ok(()));
+    }
+
+    fn db_error(code: hoie_database_client::ErrorCode, message: &str) -> AppError {
+        AppError::Db(crate::db::DbError::Db(hoie_database_client::DbError::new(code, message)))
+    }
+
+    #[test]
+    fn single_transient_session_check_failure_warns_and_second_escalates() {
+        let mut consecutive = 0;
+        let conn = db_error(hoie_database_client::ErrorCode::Connection, "connection to the database lost: early eof");
+        let unavailable = db_error(hoie_database_client::ErrorCode::Unavailable, "server shutting down");
+
+        assert!(!note_session_check_failure(&mut consecutive, &conn));
+        assert_eq!(consecutive, 1);
+        assert!(note_session_check_failure(&mut consecutive, &conn));
+        assert_eq!(consecutive, 2);
+        assert!(note_session_check_failure(&mut consecutive, &unavailable));
+        assert_eq!(consecutive, 3);
+
+        // Recovery resets the counter so the next single transient failure warns again.
+        consecutive = 0;
+        assert!(!note_session_check_failure(&mut consecutive, &unavailable));
+        assert_eq!(consecutive, 1);
+        assert!(note_session_check_failure(&mut consecutive, &conn));
+        assert_eq!(consecutive, 2);
+    }
+
+    #[test]
+    fn non_transient_session_check_failure_escalates_immediately() {
+        let non_transient = [
+            db_error(hoie_database_client::ErrorCode::NotFound, "no such table: sessions"),
+            db_error(hoie_database_client::ErrorCode::Internal, "internal error"),
+            db_error(hoie_database_client::ErrorCode::AccessDenied, "access denied"),
+            AppError::Db(crate::db::DbError::Decode("missing column".into())),
+            AppError::other("unexpected failure"),
+            crate::http::http_error(500, "internal_error", "boom"),
+        ];
+        for error in non_transient {
+            let mut consecutive = 0;
+            assert!(note_session_check_failure(&mut consecutive, &error), "expected immediate escalation for {error}");
+            assert_eq!(consecutive, 1);
+        }
+
+        // A transient failure immediately following a non-transient one stays escalated.
+        let mut consecutive = 0;
+        let internal = db_error(hoie_database_client::ErrorCode::Internal, "internal error");
+        let conn = db_error(hoie_database_client::ErrorCode::Connection, "early eof");
+        assert!(note_session_check_failure(&mut consecutive, &internal));
+        assert!(note_session_check_failure(&mut consecutive, &conn));
+        assert_eq!(consecutive, 2);
     }
 }

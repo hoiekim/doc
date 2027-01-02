@@ -85,6 +85,11 @@ impl AppError {
     pub fn violates(&self, constraint: &str) -> bool {
         matches!(self, AppError::Db(e) if e.violates(constraint))
     }
+
+    /// Whether this is a transient database reachability error.
+    pub fn is_transient_db(&self) -> bool {
+        matches!(self, AppError::Db(e) if e.is_transient())
+    }
 }
 
 pub type Result<T> = std::result::Result<T, AppError>;
